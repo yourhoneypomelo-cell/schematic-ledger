@@ -32,6 +32,7 @@ from figkit.data import (  # noqa: E402
     audit_svg_panels_on_disk,
     build_data_panels,
     load_table,
+    resolve_data_edit_request,
     resolve_data_path,
     run_propagation_proof,
     verify_data_svg,
@@ -53,6 +54,7 @@ from figkit.patch import (  # noqa: E402
     build_patched_content_map,
     parse_patch_file,
     rebuild_from_raster_notice,
+    verify_workorder_edits_on_svg,
 )
 from figkit.report import (  # noqa: E402
     build_exceptions,
@@ -64,7 +66,13 @@ from figkit.report import (  # noqa: E402
     write_report_md,
 )
 from figkit.selfcheck import run_inrun_selfcheck, run_package_selftest  # noqa: E402
-from figkit.svgin import diff_svgs, format_svg_inventory, inspect_svg, readback_generated_svg  # noqa: E402
+from figkit.svgin import (  # noqa: E402
+    diff_svgs,
+    format_svg_inventory,
+    inspect_svg,
+    readback_generated_svg,
+    verify_svg_relations_and_legend,
+)
 from figkit.svgout import write_svg  # noqa: E402
 
 
@@ -391,9 +399,11 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     ledger_out = out_dir / "figure.ledger.txt"
     ledger_out.write_text(combined_ledger.rstrip() + "\n", encoding="utf-8")
 
-    # DF8 Read-back safeguard (RL3-RL5): parse finished SVG back into nodes, edges, nesting
+    # DF8 Read-back safeguard (RL3-RL5 + RL7 visible arrow/legend audit): parse finished SVG back from disk
     rb_res = readback_generated_svg(svg_path, active_ledger)
     rb_checks = list(rb_res["checks"])
+    rl7_only = [c for c in verify_svg_relations_and_legend(svg_path, ledger=None) if c.get("id") == "RL7"]
+    rb_checks.extend(rl7_only)
 
     dt_checks: list[dict[str, Any]] = []
     dt5_svg_after: str = ""
@@ -406,41 +416,16 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             data_errors=data_errs,
         )
     if bound_panels:
-        # Automatically run DT5 single-cell propagation proof (honoring workorder.edit_request when present!)
-        wo_er = contract.workorder.get("edit_request") if isinstance(contract.workorder.get("edit_request"), dict) else {}
-        er_row = wo_er.get("row") or wo_er.get("row_key") or wo_er.get("catalyst") or wo_er.get("key")
-        er_col = wo_er.get("column") or wo_er.get("col") or wo_er.get("field")
-        er_new: Optional[float] = None
-        for k_v in ("new_value", "after", "value", "updated_value"):
-            if wo_er.get(k_v) is not None:
-                try:
-                    er_new = float(str(wo_er[k_v]).strip())
-                    break
-                except ValueError:
-                    pass
-        # Also detect natural-language data update inside workorder.edit_request string
-        if er_row is None and isinstance(contract.workorder.get("edit_request"), str):
-            er_str = contract.workorder["edit_request"]
-            bp0 = bound_panels[0]
-            x_col0 = bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else "")
-            for rw in bp0.table.rows:
-                kv = rw.get(x_col0, "")
-                if kv and kv in er_str:
-                    er_row = kv
-                    break
-            m_to = __import__("re").search(r"(?:to|->|=)\s*(-?\d+(?:\.\d+)?)", er_str)
-            if m_to:
-                try:
-                    er_new = float(m_to.group(1))
-                except ValueError:
-                    pass
+        # Automatically run DT5 single-cell propagation proof with exact longest-first row-key resolution!
+        er_resolved = resolve_data_edit_request(contract.workorder, bound_panels)
         dt5_raw = run_propagation_proof(
             active_ledger,
             input_dir=data_in_dir,
             work_dir=work_dir,
-            row_key=str(er_row) if er_row is not None else None,
-            col_name=str(er_col) if er_col is not None else None,
-            new_value=er_new,
+            row_key=str(er_resolved["row_key"]) if er_resolved.get("row_key") is not None else None,
+            col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
+            new_value=er_resolved.get("new_value"),
+            error_reason=str(er_resolved.get("error") or ""),
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt_checks.append(dt5_raw)
@@ -552,12 +537,22 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         and any(p.is_file() and p.suffix.lower() in (".csv", ".tsv", ".xlsx") for p in data_in_dir.rglob("*"))
     )
     rendered_marks_n = len(__import__("re").findall(r'id="mark-[^"]+"', svg_path.read_text(encoding="utf-8", errors="replace")))
+    svg_edit_audit = verify_workorder_edits_on_svg(
+        svg_path,
+        contract.workorder,
+        versions_dir=versions_dir,
+        edit_record=edit_record,
+        ledger=active_ledger,
+        input_dir=data_in_dir,
+        work_dir=work_dir,
+    )
     cp_checks = evaluate_completeness_checks(
         contract=contract,
         ledger=active_ledger,
         layout=layout,
         bound_panels=bound_panels,
         edit_record=edit_record,
+        svg_edit_audit=svg_edit_audit,
         before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0,
         exports_ran=(not args.no_export),
         has_input_tables=has_in_tables,
@@ -842,12 +837,20 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         format_paths=format_paths,
     )
     edit_rec_pre = pres.to_edit_record(orig_svg, patched_svg)
+    svg_edit_audit = verify_workorder_edits_on_svg(
+        patched_svg,
+        contract.workorder,
+        original_svg_path=orig_copy,
+        versions_dir=versions_dir,
+        edit_record=edit_rec_pre,
+    )
     cp_checks = evaluate_completeness_checks(
         contract=contract,
         ledger=None,
         layout=None,
         patched_texts=[t["text"] for t in inv_after["texts"]],
         edit_record=edit_rec_pre,
+        svg_edit_audit=svg_edit_audit,
         before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0,
         exports_ran=(not args.no_export),
     )
@@ -1055,18 +1058,56 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         elif cid in ("EX3", "EX4", "EX5") and pdf_dirty:
             live_overrides[cid] = mc
 
-    # Live disk panel / mark / legend / error-bar audit directly on saved figure.svg
-    disk_dt_checks = audit_svg_panels_on_disk(svg_p, expected_panels=expected_panels)
+    # Load saved ledger on disk if present (for live RL3-RL5/RL7, DT4 paired-error/table audit, and CP5 data-edit audit)
+    saved_ledger: Optional[Ledger] = None
+    for cand_lp in (out_dir / "figure.ledger.txt", work_dir / "ledger.txt"):
+        if cand_lp.is_file():
+            try:
+                saved_ledger = parse_ledger_files([cand_lp])
+                if saved_ledger.edits:
+                    saved_ledger, _ = apply_ledger_edits(saved_ledger)
+                break
+            except Exception:
+                saved_ledger = None
+
+    # Live disk relation, visible-arrow & legend audit directly on saved figure.svg (RL3-RL5 + RL7)
+    for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
+        live_overrides[rlc["id"]] = rlc
+
+    # Live disk evidence/judgement re-audit when saved ledger & evidence_units exist on disk
+    units_path_chk = work_dir / "evidence_units.json"
+    if saved_ledger is not None and units_path_chk.is_file():
+        try:
+            chk_units = load_evidence_units(units_path_chk)
+            ev_live = audit_ledger_evidence(saved_ledger, chk_units)
+            for ec in ev_live.compliance_checks:
+                if ec.get("verdict") == "fail":
+                    live_overrides[ec["id"]] = ec
+        except Exception:
+            pass
+
+    # Live disk panel / mark / error-bar endpoint / paired error-column / legend audit on saved figure.svg
+    disk_dt_checks = audit_svg_panels_on_disk(
+        svg_p,
+        expected_panels=expected_panels,
+        ledger=saved_ledger,
+        input_dir=in_dir,
+        work_dir=work_dir,
+    )
     for dtc in disk_dt_checks:
         live_overrides[dtc["id"]] = dtc
 
-    # Live disk CP5 check: if workorder requires an edit, verify edit_record.json & before_after.png exist on disk!
+    # Live disk CP5 per-item audit: compare EVERY requested SVG/data edit against saved figure.svg (+ edit_record & before_after)
     wo_req_edit = bool(contract.workorder.get("edit_request") or contract.workorder.get("required_edits"))
+    unmet_requirements: list[str] = []
     if wo_req_edit:
         er_p = out_dir / "edit_record.json"
         ba_p = out_dir / "before_after.png"
+        er_obj: Optional[dict[str, Any]] = None
         er_ok = False
         er_obs = "edit_record.json missing"
+        req_edits_list = contract.workorder.get("required_edits")
+        req_count = len(req_edits_list) if isinstance(req_edits_list, list) and req_edits_list else 1
         if er_p.is_file() and er_p.stat().st_size > 2:
             try:
                 er_obj = json.loads(er_p.read_text(encoding="utf-8"))
@@ -1075,21 +1116,40 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                     else len(er_obj.get("edits") or er_obj.get("applied") or [])
                 )
                 n_ref = len(er_obj.get("refused") or []) if isinstance(er_obj.get("refused"), list) else int(er_obj.get("refused") or 0)
-                er_ok = (n_app >= 1) and (n_ref == 0)
-                er_obs = f"applied={n_app} refused={n_ref}"
+                er_ok = (n_app >= req_count) and (n_ref == 0)
+                er_obs = f"applied={n_app}/{req_count} refused={n_ref}"
             except Exception as exc:
                 er_obs = f"edit_record parse error: {exc}"
+        svg_ed = verify_workorder_edits_on_svg(
+            svg_p,
+            contract.workorder,
+            versions_dir=out_dir / "versions",
+            edit_record=er_obj,
+            ledger=saved_ledger,
+            input_dir=in_dir,
+            work_dir=work_dir,
+        )
+        unmet_requirements.extend(svg_ed.get("unmet") or [])
         need_ba = "png" in req_formats
         ba_ok = (not need_ba) or (ba_p.is_file() and ba_p.stat().st_size > 100)
-        live_overrides["CP5"] = {
+        if not ba_ok:
+            unmet_requirements.append("before_after.png missing on disk")
+        cp5_live_ok = er_ok and ba_ok and bool(svg_ed.get("ok"))
+        obs_str = f"{er_obs} before_after_ok={ba_ok}"
+        if unmet_requirements:
+            obs_str += f" | unmet({len(unmet_requirements)}): " + "; ".join(unmet_requirements)
+        cp5_live: dict[str, Any] = {
             "id": "CP5",
-            "target": "requested source-preserving edit executed with edit_record and before/after visual",
+            "target": "every requested source-preserving edit verified on saved SVG with edit_record and before/after visual",
             "target_source": "workorder",
-            "method": "live_disk_edit_audit",
-            "expected": "valid edit_record.json (>=1 applied, 0 refused) and before_after.png on disk",
-            "observed": f"{er_obs} before_after_ok={ba_ok}",
-            "verdict": "pass" if (er_ok and ba_ok) else "fail",
+            "method": "live_disk_per_item_edit_audit",
+            "expected": f"{req_count}/{req_count} requested edits verified on saved SVG, 0 refused, before_after.png present",
+            "observed": obs_str,
+            "verdict": "pass" if cp5_live_ok else "fail",
         }
+        if unmet_requirements:
+            cp5_live["unmet_requirements"] = list(unmet_requirements)
+        live_overrides["CP5"] = cp5_live
 
     # Run contract audit (CT1-CT3) and in-run 12-defect self-check (< 10 s)
     ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
@@ -1197,7 +1257,13 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     ]
     if ready:
         lines.append("READY_TO_FINISH: live disk audit, contract checks & selfcheck passed; REPORT.md and result.json are synced.")
-    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL items on disk and re-run build/check'}")
+    else:
+        for fc in merged_checks:
+            if fc.get("verdict") == "fail":
+                lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:220]}")
+        for ur in unmet_requirements[:8]:
+            lines.append(f"UNMET: {ur[:180]}")
+    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")
     print("\n".join(lines[:40]))
     return 0 if ready else 2
 

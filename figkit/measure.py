@@ -700,8 +700,15 @@ def build_compliance_checks(
         checks.append({
             "id": "LY1", "target": "zero node, group, or edge-label overlap", "target_source": target_source,
             "method": "layout_geometry", "expected": "0 overlaps",
-            "observed": f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, label_overlaps={m.label_overlaps}",
-            "verdict": "pass" if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0) else "fail",
+            "observed": (
+                f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, "
+                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}"
+            ),
+            "verdict": (
+                "pass"
+                if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0 and m.label_node_overlaps == 0)
+                else "fail"
+            ),
         })
         checks.append({
             "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,

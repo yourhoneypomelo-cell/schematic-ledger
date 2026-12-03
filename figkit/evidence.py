@@ -293,7 +293,7 @@ def _number_in_text(num_str: str, hay_raw: str) -> bool:
             iv = str(int(round(fv)))
             if re.search(rf"(?<!\d){re.escape(iv)}(?!\d)", hay_nc):
                 return True
-        # Match truncated integer (e.g. 60.77% in CSV vs "60 %" in PDF abstract)
+        # Match truncated integer when prose rounds a table value
         if "." in num_str and num_str in hay_nc:
             return True
     except ValueError:
@@ -438,7 +438,7 @@ def _detect_perturbation_kind(
         if not src_positions:
             return True
         while pos >= 0:
-            if any(abs(pos - sp) <= 55 for sp in src_positions):
+            if any(abs(pos - sp) <= 85 for sp in src_positions):
                 return True
             pos = sentence_norm.find(cue_norm, pos + max(1, len(cue_norm)))
         return False
@@ -530,6 +530,30 @@ def _detect_direction_conflict(
             # the sentence says `dst-induced src` -> true direction is dst -> src!
             if d_pos < cue_pos < s_pos and (cue_pos - d_pos) <= 24:
                 return f"agent modifier '{m.group(0)}' places '{edge.dst}' as agent acting on '{edge.src}'"
+
+    # 3. Simple active-voice subject-verb-object reversal ("<dst> <verb> <src>" without passive auxiliary, 'by', or 'from'):
+    if edge.verb.strip() and edge.basis not in ("perturbation", "figure", "workorder"):
+        v_root = _stem_root(edge.verb.strip().split()[0])
+        if len(v_root) >= 4:
+            for vm in re.finditer(rf"(?<![a-z]){re.escape(v_root)}[a-z]{{0,7}}(?![a-z])", sentence_norm):
+                v_pos = vm.start()
+                if d_pos < v_pos < s_pos and (s_pos - d_pos) <= 95:
+                    between_ds = sentence_norm[d_pos:s_pos]
+                    if clause_break.search(between_ds):
+                        continue
+                    before_v = sentence_norm[d_pos:v_pos]
+                    after_v = sentence_norm[vm.end() : s_pos]
+                    # Skip passive voice ("<dst> is <verb> by <src>") or extraction/flow ("<dst> extracts/receives X from <src>")
+                    if re.search(r"\b(?:is|are|was|were|be|been|being)\b", before_v):
+                        continue
+                    if re.search(r"\b(?:by|from)\b", after_v):
+                        continue
+                    # Ensure active verb form (not bare past participle preceded by preposition)
+                    v_word = vm.group(0)
+                    if not re.search(r"(?:of|for|in|at|with)\s+$", before_v):
+                        return (
+                            f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"
+                        )
     return None
 
 
@@ -555,7 +579,7 @@ def _check_claim_cooccurrence(
         if not clause_s:
             continue
         raw_nums = _extract_numbers(clause_s)
-        # Keep unique non-calc quantitative tokens (e.g. ["60.77", "400"])
+        # Keep unique non-calc quantitative tokens inside one clause
         uniq_nums: list[str] = []
         for n in raw_nums:
             if n in calc_nums:
@@ -875,25 +899,37 @@ def audit_ledger_evidence(
                 jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
-        # JD2: Sign / polarity vs operator (with perturbation loss reversal!)
+        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with perturbation loss reversal!)
         pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=nmap.get(e.src))
-        if e.op in ("->", "-|") and e.verb.strip():
+        if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
             if not pols:
-                msg = f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} not in relation lexicon; sign unverified"
-                audit.attention.append(AttentionItem(
-                    "JD2", e.line_no, e.id, "warn", msg, sentence=cited_raw,
-                    resolution="Confirm sign or use a standard trigger word from sentence",
-                ))
-                jd_warns["JD2"].append(f"L{e.line_no} {e.id}: unknown verb {e.verb!r}")
-                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
+                if e.op in ("->", "-|"):
+                    msg = f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} not in relation lexicon; sign unverified"
+                    audit.attention.append(AttentionItem(
+                        "JD2", e.line_no, e.id, "warn", msg, sentence=cited_raw,
+                        resolution="Confirm sign or use a standard trigger word from sentence",
+                    ))
+                    jd_warns["JD2"].append(f"L{e.line_no} {e.id}: unknown verb {e.verb!r}")
+                    audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
             else:
                 expected_op: Optional[str] = None
-                if "positive" in pols and "negative" not in pols:
-                    expected_op = "-|" if (e.basis == "perturbation" and pert_kind == "loss") else "->"
-                elif "negative" in pols and "positive" not in pols:
-                    expected_op = "->" if (e.basis == "perturbation" and pert_kind == "loss") else "-|"
+                if e.op in ("->", "-|"):
+                    if "positive" in pols and "negative" not in pols:
+                        expected_op = "-|" if (e.basis == "perturbation" and pert_kind == "loss") else "->"
+                    elif "negative" in pols and "positive" not in pols:
+                        expected_op = "->" if (e.basis == "perturbation" and pert_kind == "loss") else "-|"
+                    elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
+                        expected_op = "--"
+                elif e.op == "=>":
+                    if "negative" in pols and "conversion" not in pols and "positive" not in pols:
+                        expected_op = "-|"
+                elif e.op == "--":
+                    if "binding" not in pols and "positive" in pols and "negative" not in pols:
+                        expected_op = "->"
+                    elif "binding" not in pols and "negative" in pols and "positive" not in pols:
+                        expected_op = "-|"
 
-                if "positive" in pols and "negative" in pols:
+                if e.op in ("->", "-|") and "positive" in pols and "negative" in pols:
                     msg = f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} has ambiguous polarity; sign unverified"
                     audit.attention.append(AttentionItem(
                         "JD2", e.line_no, e.id, "warn", msg, sentence=cited_raw,
@@ -1010,15 +1046,50 @@ def audit_ledger_evidence(
                 jd_fails["JD5"].append(f"L{e.line_no} {e.id}: {hedge_cue!r}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD5: {msg}"})
 
-        # JD6: Perturbation cue with basis=direct, or basis=perturbation without why=
-        if e.basis == "perturbation" and not e.why.strip():
-            msg = f"Edge {e.src} {e.op} {e.dst}: basis=perturbation requires why=\"...\" explaining the sign inference"
-            audit.attention.append(AttentionItem(
-                "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
-                resolution="Add why=\"<intervention and observed direction>\"",
-            ))
-            jd_fails["JD6"].append(f"L{e.line_no} {e.id}: missing why")
-            audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
+        # JD6: Perturbation cue with basis=direct, or basis=perturbation without naming what was perturbed & measured outcome
+        if e.basis == "perturbation":
+            why_norm = normalize_text(e.why)
+            pert_cues_all = [normalize_text(c) for c in (lex.get("perturbation_loss_cues", []) + lex.get("perturbation_gain_cues", []))]
+            src_ents_p = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
+            dst_ents_p = _extract_label_entities(nmap[e.dst].label, nmap[e.dst].aka) if e.dst in nmap else []
+            names_perturbed = bool(
+                any(c in why_norm for c in pert_cues_all)
+                or any(t in why_norm for t in src_ents_p)
+                or any(w in why_norm for w in ("loss", "deplet", "delet", "knock", "inhibit", "overexpress", "mutant", "treat", "敲除", "敲低", "缺失", "过表达", "扰动"))
+            )
+            names_outcome = bool(
+                any(t in why_norm for t in dst_ents_p)
+                or any(
+                    w in why_norm
+                    for w in (
+                        "rais", "increas", "elevat", "enhanc", "promot", "aggravat", "induc",
+                        "reduc", "decreas", "suppress", "inhibit", "abolish", "lower", "block", "restrain",
+                        "level", "express", "activit", "product", "format", "metast",
+                        "升高", "提高", "增加", "增强", "降低", "减少", "抑制", "表达", "活性",
+                    )
+                )
+            )
+            if len(why_norm) < 12 or not (names_perturbed and names_outcome):
+                msg = (
+                    f"Edge {e.src} {e.op} {e.dst}: basis=perturbation requires substantive why=\"...\" "
+                    "naming both what was perturbed and what outcome was measured"
+                )
+                audit.attention.append(AttentionItem(
+                    "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                    resolution="Set why=\"<what was perturbed> -> <measured outcome and direction>\"",
+                ))
+                jd_fails["JD6"].append(f"L{e.line_no} {e.id}: incomplete perturbation why")
+                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
+            elif pert_kind is None and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None and e.ok != "perturbation":
+                msg = (
+                    f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
+                )
+                audit.attention.append(AttentionItem(
+                    "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                    resolution="Cite the actual perturbation experiment sentence or change basis=direct",
+                ))
+                jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
+                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
         elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|"):
             # Only flag when source node is near a loss-of-function cue (avoid flagging e.g. "agonist" direct activation)
             if e.ok == "perturbation" and e.why.strip():
@@ -1036,13 +1107,21 @@ def audit_ledger_evidence(
                 jd_fails["JD6"].append(f"L{e.line_no} {e.id}: loss cue with basis=direct")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
 
-        # Grade edge evidence strength (strong if both ends occur in expanded cited window; else weak)
+        # Grade edge evidence strength (strong if both ends occur in expanded cited window; FAIL if neither endpoint appears!)
         src_ents = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
         dst_ents = _extract_label_entities(nmap[e.dst].label, nmap[e.dst].aka) if e.dst in nmap else []
         src_hit = (not src_ents) or any(_term_in_text(t, expanded_norm) for t in src_ents)
         dst_hit = (not dst_ents) or any(_term_in_text(t, expanded_norm) for t in dst_ents)
         if src_hit and dst_hit:
             audit.element_strength[e.id] = "strong"
+        elif (not src_hit) and (not dst_hit) and e.basis not in ("figure", "workorder"):
+            msg = f"Edge {e.src} {e.op} {e.dst}: neither source nor target participant appears in cited sentence window"
+            audit.attention.append(AttentionItem(
+                "JD1", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                resolution="Cite the sentence that actually describes this relation between both participants",
+            ))
+            jd_fails["JD1"].append(f"L{e.line_no} {e.id}: participants absent from cited window")
+            audit.element_strength[e.id] = "none"
         else:
             audit.element_strength[e.id] = "weak"
             audit.human_confirmation.append({

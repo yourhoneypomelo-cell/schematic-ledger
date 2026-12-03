@@ -60,6 +60,7 @@ def evaluate_completeness_checks(
     bound_panels: Optional[list[Any]] = None,
     patched_texts: Optional[list[str]] = None,
     edit_record: Optional[dict[str, Any]] = None,
+    svg_edit_audit: Optional[dict[str, Any]] = None,
     before_after_exists: bool = False,
     exports_ran: bool = True,
     has_input_tables: bool = False,
@@ -304,7 +305,7 @@ def evaluate_completeness_checks(
             "expected": "preserved", "observed": "provided SVG patch", "verdict": "pass",
         })
 
-    # CP5: Required source-preserving edit fulfillment (workorder.edit_request or required_edits) -> FAIL if skipped!
+    # CP5: Required source-preserving edit fulfillment (per-item check against saved SVG + edit_record + before_after) -> FAIL if ANY unmet!
     req_edit = wo.get("edit_request")
     req_svg_edits = wo.get("required_edits")
     if req_edit or req_svg_edits:
@@ -325,19 +326,26 @@ def evaluate_completeness_checks(
                 ed_refused = len(edit_record["refused"])
             elif isinstance(edit_record.get("refused"), int):
                 ed_refused = int(edit_record["refused"])
+        req_count = len(req_svg_edits) if isinstance(req_svg_edits, list) and req_svg_edits else 1
+        unmet_edits = list((svg_edit_audit or {}).get("unmet") or [])
+        svg_audit_ok = True if svg_edit_audit is None else bool(svg_edit_audit.get("ok"))
         ba_ok = (not exports_ran) or before_after_exists
-        cp5_ok = (ed_applied >= 1) and (ed_refused == 0) and ba_ok
-        checks.append({
+        cp5_ok = (ed_applied >= req_count) and (ed_refused == 0) and ba_ok and svg_audit_ok
+        obs_parts = [f"mode={ed_mode or 'none'}", f"applied={ed_applied}/{req_count}", f"refused={ed_refused}", f"before_after={before_after_exists}"]
+        if unmet_edits:
+            obs_parts.append(f"unmet({len(unmet_edits)}): " + "; ".join(unmet_edits))
+        cp5_chk: dict[str, Any] = {
             "id": "CP5",
-            "target": "requested source-preserving edit executed with edit_record and before/after visual",
+            "target": "every requested source-preserving edit verified on saved SVG with edit_record and before/after visual",
             "target_source": "workorder",
-            "method": "edit_fulfillment_audit",
-            "expected": ">=1 applied edit, 0 refused, before_after.png present",
-            "observed": (
-                f"mode={ed_mode or 'none'} applied={ed_applied} refused={ed_refused} before_after={before_after_exists}"
-            ),
+            "method": "per_item_svg_edit_audit",
+            "expected": f"{req_count}/{req_count} requested edits verified on saved SVG, 0 refused, before_after.png present",
+            "observed": " | ".join(obs_parts),
             "verdict": "pass" if cp5_ok else "fail",
-        })
+        }
+        if unmet_edits:
+            cp5_chk["unmet_requirements"] = unmet_edits
+        checks.append(cp5_chk)
 
     # CP6: Required data-table chart panel binding when /input has tables AND workorder asks for a chart/data panel
     wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()

@@ -613,7 +613,8 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
             x2 = r.x + 20.0
             dash_attr = f' stroke-dasharray="{_esc(item.dash)}"' if item.dash else ""
             out.append(
-                f'      <line id="legend-line-{idx}" x1="{_f(x1)}" y1="{_f(ym)}" '
+                f'      <line id="legend-line-{idx}" data-op="{_esc(item.op)}" '
+                f'data-dashed="{"1" if item.dash else "0"}" x1="{_f(x1)}" y1="{_f(ym)}" '
                 f'x2="{_f(x2 - 2.0)}" y2="{_f(ym)}" stroke="{_esc(item.stroke)}" '
                 f'stroke-width="1.30"{dash_attr} stroke-linecap="round"/>'
             )

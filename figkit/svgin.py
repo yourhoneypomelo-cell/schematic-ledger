@@ -308,7 +308,7 @@ def _infer_head_from_rel_group(rel_g: ET.Element) -> str:
         return "<->"
     if len(polygons) == 1:
         fill = (polygons[0].attrib.get("fill") or "").upper()
-        if dashed or fill in ("#FFFFFF", "WHITE", "NONE"):
+        if fill in ("#FFFFFF", "WHITE", "NONE"):
             return "..>"
         # Distinguish conversion (=>, blue #1D4ED8 / #2563EB) vs activation (->, teal/green #0F766E)
         if path_stroke in ("#1D4ED8", "#2563EB"):
@@ -525,3 +525,78 @@ def diff_svgs(svg_v1: Path, svg_v2: Path) -> dict[str, Any]:
         "total_v1": len(ids1),
         "total_v2": len(ids2),
     }
+
+
+def verify_svg_relations_and_legend(
+    svg_path: Path,
+    ledger: Optional[Ledger] = None,
+) -> list[dict[str, Any]]:
+    """Live disk audit of visible relation arrows, dashedness, and legend encoding in saved SVG (RL3-RL5 + RL7)."""
+    checks: list[dict[str, Any]] = []
+    if not svg_path.is_file() or svg_path.stat().st_size == 0:
+        return checks
+    try:
+        root = ET.parse(svg_path).getroot()
+    except Exception:
+        return checks
+
+    if ledger is not None and ledger.edges:
+        rb = readback_generated_svg(svg_path, ledger)
+        checks.extend(rb.get("checks") or [])
+
+    # RL7: Visible edge styling (head geometry + stroke-dasharray) matches semantic basis/op AND legend encoding
+    rel_groups = [el for el in root.iter() if _ltag(el.tag) == "g" and el.attrib.get("id", "").startswith("rel-")]
+    if not rel_groups:
+        return checks
+
+    rl7_issues: list[str] = []
+    drawn_classes: set[tuple[str, bool]] = set()
+    for rg in rel_groups:
+        rid = rg.attrib.get("id", "")
+        op = rg.attrib.get("data-op", "")
+        basis = rg.attrib.get("data-basis", "")
+        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path")), None)
+        has_dash = bool(line_el is not None and (line_el.attrib.get("stroke-dasharray") or "").strip())
+        expects_dash = (basis == "hedged") or (op == "..>")
+        if expects_dash and not has_dash:
+            rl7_issues.append(f"{rid}: hedged/proposed relation rendered solid instead of dashed")
+        elif (not expects_dash) and op in ("->", "-|", "=>", "--", "<->") and has_dash:
+            rl7_issues.append(f"{rid}: solid {op} relation rendered dashed without hedged basis")
+        inferred_op = _infer_head_from_rel_group(rg)
+        if op and inferred_op != op and not (op in ("->", "=>") and inferred_op == op):
+            rl7_issues.append(f"{rid}: visible head '{inferred_op}' disagrees with data-op '{op}'")
+        if op:
+            drawn_classes.add((op, has_dash))
+
+    legend_g = next((el for el in root.iter() if el.attrib.get("id") == "legend-grammar"), None)
+    if legend_g is None:
+        rl7_issues.append("missing legend-grammar for drawn relation arrows")
+    else:
+        leg_lines = [ch for ch in legend_g.iter() if _ltag(ch.tag) == "line" and ch.attrib.get("id", "").startswith("legend-line-")]
+        leg_classes: set[tuple[str, bool]] = set()
+        leg_has_dashed = False
+        for ll in leg_lines:
+            l_dash = bool((ll.attrib.get("stroke-dasharray") or "").strip())
+            if l_dash:
+                leg_has_dashed = True
+            l_op = ll.attrib.get("data-op", "")
+            if l_op:
+                leg_classes.add((l_op, l_dash))
+        for op_c, dash_c in sorted(drawn_classes):
+            if leg_classes:
+                if (op_c, dash_c) not in leg_classes:
+                    rl7_issues.append(
+                        f"drawn edge class ({op_c}, {'dashed' if dash_c else 'solid'}) missing matching swatch in legend"
+                    )
+            elif dash_c and not leg_has_dashed:
+                rl7_issues.append("drawn dashed hedged edge has no dashed swatch in legend")
+
+    checks.append({
+        "id": "RL7",
+        "target": "visible arrow geometry, dashedness, and legend encoding match relation meaning",
+        "method": "live_disk_svg_relation_legend_audit",
+        "expected": "all drawn edge styles consistent with data-op/data-basis and legend",
+        "observed": "ok" if not rl7_issues else "; ".join(rl7_issues),
+        "verdict": "pass" if not rl7_issues else "fail",
+    })
+    return checks

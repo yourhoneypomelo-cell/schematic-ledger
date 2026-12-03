@@ -41,7 +41,7 @@ class XlsxBlock:
     """One contiguous horizontal table block inside an Excel worksheet, preserving exact cell coordinates."""
     sheet: str
     block_id: str          # e.g. "AK:AO"
-    title: str             # e.g. "Fig. 3f"
+    title: str             # e.g. "Panel B"
     col_start: int
     col_end: int
     header_row: int        # 1-based Excel row number
@@ -106,7 +106,7 @@ def _idx_to_col_ref(idx: int) -> str:
 
 
 def _clean_xlsx_num_str(raw_val: str) -> str:
-    """Normalize IEEE-754 float jitter in raw Excel XML values (e.g. 1.0900000000000001 -> 1.09)."""
+    """Normalize IEEE-754 float jitter in raw Excel XML values (e.g. 1.2300000000000002 -> 1.23)."""
     s = raw_val.strip()
     if not s:
         return ""
@@ -353,7 +353,7 @@ def extract_xlsx_blocks(
 
 
 def _parse_col_range(range_spec: str) -> Optional[tuple[int, int, Optional[int], Optional[int]]]:
-    """Parse Excel range like 'AK:AM', 'AK3:AM8', or single column 'AK' into (c1, c2, r1, r2)."""
+    """Parse Excel range like 'A:C', 'A3:C8', or single column 'A' into (c1, c2, r1, r2)."""
     s = (range_spec or "").strip().upper().replace("$", "")
     if not s:
         return None
@@ -711,6 +711,8 @@ def render_data_panel_svg(
     out: list[str] = [
         f'    <g id="panel-{_esc(letter)}" class="data-panel" data-kind="panel" '
         f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
+        f'data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" '
+        f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" '
         f'data-y-min="{_f(y_min)}" data-y-max="{_f(y_max)}" '
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
         f'data-zero-y="{_f(zero_y_pt)}" '
@@ -951,6 +953,8 @@ def render_data_panel_svg(
                     cap = min(4.0, bar_w * 0.25)
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
+                        f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
                         f'stroke="#1E293B" stroke-width="0.90"/>'
                     )
@@ -1049,7 +1053,10 @@ def render_data_panel_svg(
                     eb_y1 = y_to_pt(fv + ev)
                     eb_y2 = y_to_pt(max(y_min, fv - ev))
                     out.append(
-                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" x1="{_f(px)}" y1="{_f(eb_y1)}" '
+                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
+                        f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
+                        f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
                         f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
                     )
                 out.append(
@@ -1374,6 +1381,274 @@ def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -
     return out
 
 
+_COL_GENERIC_TOKS = {
+    "err", "error", "sd", "std", "stdev", "sem", "se", "ci", "unc", "uncertainty",
+    "val", "value", "mean", "avg", "ratio", "fe", "to", "of", "by", "for", "the", "a", "an",
+    "col", "column", "data", "series", "value", "values", "誤差", "误差", "标准差", "比值", "值",
+}
+
+_ERR_COL_HINT_RE = re.compile(
+    r"(?:^|[_\-\s/])(?:err|error|sd|std|stdev|sem|se|ci|unc|uncertainty)(?:$|[_\-\s/\d])|(?:误差|标准差|±)",
+    re.IGNORECASE,
+)
+
+
+def _col_qualifiers(col_name: str) -> set[str]:
+    """Extract lowercase discriminating qualifiers from a column header (generic across English/Chinese/camelCase)."""
+    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", col_name or "")
+    s = re.sub(r"\([A-Za-z]+\)\s*$", "", s).strip()
+    toks = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,4}", s.lower())
+    out: set[str] = set()
+    for t in toks:
+        if t in _COL_GENERIC_TOKS or t.isdigit():
+            continue
+        if len(t) >= 2 or ("\u4e00" <= t[0] <= "\u9fff"):
+            out.add(t)
+    return out
+
+
+def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Optional[str]:
+    """Detect mismatched value/error column pairs generically (semantic qualifiers + positional adjacency)."""
+    if not y_col or not err_col:
+        return None
+    cols = list(table.columns or [])
+    if not cols or err_col not in cols:
+        return f"error column {err_col!r} not found in table columns {cols}"
+    if err_col == y_col:
+        return f"error column {err_col!r} cannot be identical to value column {y_col!r}"
+
+    y_toks = _col_qualifiers(y_col)
+    e_toks = _col_qualifiers(err_col)
+    err_like_cols = [c for c in cols if c != y_col and _ERR_COL_HINT_RE.search(c)]
+    if err_col not in err_like_cols:
+        err_like_cols.append(err_col)
+
+    # 1. Check if another error column in the table shares strictly stronger qualifiers with y_col
+    ov_self = len(y_toks & e_toks)
+    best_alt_err = ""
+    best_alt_ov = ov_self
+    for cand in err_like_cols:
+        if cand == err_col:
+            continue
+        ov_c = len(y_toks & _col_qualifiers(cand))
+        if ov_c > best_alt_ov:
+            best_alt_ov = ov_c
+            best_alt_err = cand
+    if best_alt_err and best_alt_ov > ov_self:
+        return (
+            f"mismatched error column: value column {y_col!r} paired with {err_col!r}, "
+            f"expected {best_alt_err!r}"
+        )
+
+    # 2. Check if err_col's discriminating qualifiers match a DIFFERENT value column strictly better than y_col
+    if e_toks and ov_self == 0:
+        for other_c in cols:
+            if other_c in (y_col, err_col) or _ERR_COL_HINT_RE.search(other_c):
+                continue
+            if len(_col_qualifiers(other_c) & e_toks) > 0:
+                return (
+                    f"mismatched error column: {err_col!r} pairs with {other_c!r}, not value column {y_col!r}"
+                )
+
+    # 3. Positional adjacency fallback when error column has no discriminating qualifier (e.g. multiple 'SD'/'Error' columns)
+    if not e_toks and y_col in cols and len(err_like_cols) >= 2:
+        yi = cols.index(y_col)
+        ei = cols.index(err_col)
+        if yi + 1 < len(cols) and cols[yi + 1] in err_like_cols and ei != yi + 1:
+            return (
+                f"mismatched error column position: {y_col!r} is adjacent to {cols[yi + 1]!r}, not {err_col!r}"
+            )
+    return None
+
+
+def extract_error_bar_endpoints(
+    svg_text: str,
+    panel_letter: Optional[str] = None,
+) -> dict[tuple[str, str, str], tuple[float, float]]:
+    """Read back rendered error-bar upper/lower data endpoints (hi_val, lo_val) strictly from SVG <line> geometry."""
+    root = ET.fromstring(svg_text)
+    out: dict[tuple[str, str, str], tuple[float, float]] = {}
+
+    for el in root.iter():
+        if el.attrib.get("data-kind") != "panel":
+            continue
+        pid = el.attrib.get("id", "")
+        letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else el.attrib.get("data-panel-id", "")
+        if panel_letter and letter != panel_letter:
+            continue
+        if "data-y-min" not in el.attrib or "data-plot-y1" not in el.attrib:
+            continue
+        y_min = float(el.attrib["data-y-min"])
+        y_max = float(el.attrib["data-y-max"])
+        plot_y1 = float(el.attrib["data-plot-y1"])
+        plot_y2 = float(el.attrib["data-plot-y2"])
+        plot_h = plot_y2 - plot_y1
+        if plot_h <= 1e-6:
+            continue
+
+        # Build fallback map mark_id -> (key, col) for SVGs without data-key on err line
+        mark_meta: dict[str, tuple[str, str]] = {}
+        for ch in el.iter():
+            if "data-mark" in ch.attrib.get("class", ""):
+                mid = ch.attrib.get("id", "")
+                if mid:
+                    mark_meta[mid] = (ch.attrib.get("data-key", ""), ch.attrib.get("data-col", ""))
+
+        for ch in el.iter():
+            cls = ch.attrib.get("class", "")
+            eid = ch.attrib.get("id", "")
+            if "error-bar" not in cls and not eid.startswith("err-mark-"):
+                continue
+            if _local_tag(ch.tag) != "line" or "y1" not in ch.attrib or "y2" not in ch.attrib:
+                continue
+            key = ch.attrib.get("data-key", "")
+            col = ch.attrib.get("data-col", "")
+            if (not key or not col) and eid.startswith("err-"):
+                mk = mark_meta.get(eid[4:])
+                if mk:
+                    key = key or mk[0]
+                    col = col or mk[1]
+            y1_pt = float(ch.attrib["y1"])
+            y2_pt = float(ch.attrib["y2"])
+            v1 = y_min + ((plot_y2 - y1_pt) / plot_h) * (y_max - y_min)
+            v2 = y_min + ((plot_y2 - y2_pt) / plot_h) * (y_max - y_min)
+            hi_v, lo_v = (v1, v2) if v1 >= v2 else (v2, v1)
+            out[(letter, key, col)] = (hi_v, lo_v)
+    return out
+
+
+def resolve_data_edit_request(
+    workorder: dict[str, Any],
+    bound_panels: list[BoundPanel],
+) -> dict[str, Any]:
+    """Resolve exact table, row key (longest-first boundary match), value column, and requested new value.
+
+    Never lets a short row key (e.g. 'M') match inside a longer key ('M/30N'), and handles both
+    English and Chinese workorders plus explicit dict edit requests.
+    """
+    raw_er = workorder.get("edit_request")
+    if not raw_er or not bound_panels:
+        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+
+    bp0 = bound_panels[0]
+    x_col0 = _resolve_col_selector(bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else ""), bp0.table)
+    y_cols0 = [_resolve_col_selector(c.strip(), bp0.table) for c in (bp0.panel.spec.y or bp0.data_spec.value).split(",") if c.strip()]
+    row_keys = [rw.get(x_col0, "").strip() for rw in bp0.table.rows if rw.get(x_col0, "").strip()]
+
+    # Structured dict form
+    if isinstance(raw_er, dict):
+        er_row = raw_er.get("row") or raw_er.get("row_key") or raw_er.get("catalyst") or raw_er.get("key") or raw_er.get("sample")
+        er_col = raw_er.get("column") or raw_er.get("col") or raw_er.get("field")
+        er_new: Optional[float] = None
+        for k_v in ("new_value", "after", "value", "updated_value", "to"):
+            if raw_er.get(k_v) is not None:
+                fv = _parse_float(str(raw_er[k_v]))
+                if fv is not None:
+                    er_new = fv
+                    break
+        if er_row is not None:
+            rk_s = str(er_row).strip()
+            if rk_s not in row_keys:
+                return {
+                    "has_request": True, "row_key": rk_s, "col_name": str(er_col) if er_col else (y_cols0[0] if y_cols0 else None),
+                    "new_value": er_new, "error": f"requested row_key {rk_s!r} not found in table keys {row_keys}",
+                }
+            return {
+                "has_request": True, "row_key": rk_s,
+                "col_name": _resolve_col_selector(str(er_col), bp0.table) if er_col else (y_cols0[0] if y_cols0 else None),
+                "new_value": er_new, "error": "",
+            }
+        # Dict without explicit row key (e.g. schematic rename edit_request) -> check if it has description/text
+        desc = " ".join(str(v) for v in raw_er.values() if isinstance(v, str))
+        if not desc:
+            return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        er_str = desc
+    elif isinstance(raw_er, str):
+        er_str = raw_er.strip()
+    else:
+        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+
+    # Longest-first boundary-safe matching so longer composite keys claim their span before short prefixes!
+    matched_spans: list[tuple[int, int, str]] = []
+    for kv in sorted(set(row_keys), key=lambda s: (-len(s), s)):
+        pat = re.compile(rf"(?<![A-Za-z0-9/_.\-]){re.escape(kv)}(?![A-Za-z0-9/_.\-])")
+        for m in pat.finditer(er_str):
+            s0, e0 = m.start(), m.end()
+            # Ignore if strictly contained inside an already-matched longer row key span
+            if any(ms <= s0 and e0 <= me for ms, me, _ in matched_spans):
+                continue
+            matched_spans.append((s0, e0, kv))
+
+    matched_keys: list[str] = []
+    for _, _, kv in sorted(matched_spans, key=lambda t: t[0]):
+        if kv not in matched_keys:
+            matched_keys.append(kv)
+
+    # Parse requested new numeric value across both English and Chinese edit verbs
+    er_new = None
+    val_matches = list(
+        re.finditer(
+            r"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|to|->|→|=>|=)\s*(-?\d+(?:\.\d+)?)",
+            er_str,
+            flags=re.IGNORECASE,
+        )
+    )
+    if val_matches:
+        er_new = _parse_float(val_matches[-1].group(1))
+
+    # Optional explicit column mention (longest-first boundary match)
+    er_col: Optional[str] = None
+    for cname in sorted(bp0.table.columns, key=lambda s: (-len(s), s)):
+        if cname == x_col0 or _ERR_COL_HINT_RE.search(cname):
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", er_str):
+            er_col = cname
+            break
+    if er_col is None and y_cols0:
+        er_col = y_cols0[0]
+
+    # Check if this string is actually a data-edit request
+    is_data_edit_str = bool(
+        matched_keys
+        or er_new is not None
+        or re.search(r"(?:value|cell|row|bar|ratio|table|propagat|改为|更新为|比值|数据|表格)", er_str, re.IGNORECASE)
+    )
+    if not is_data_edit_str:
+        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+
+    if len(matched_keys) > 1:
+        # Check whether one key is explicitly the edited target (immediately before/near the edit verb or value)
+        # while another is mentioned as "keep X unchanged / 纯X保持..."
+        keep_keys: set[str] = set()
+        for s0, e0, kv in matched_spans:
+            after_ctx = er_str[e0 : min(len(er_str), e0 + 18)]
+            before_ctx = er_str[max(0, s0 - 16) : s0]
+            if re.search(r"(?:保持|不变|unchanged|keep|retain|remains)", after_ctx + " " + before_ctx, re.IGNORECASE):
+                keep_keys.add(kv)
+        edit_cands = [k for k in matched_keys if k not in keep_keys]
+        if len(edit_cands) == 1:
+            matched_keys = edit_cands
+        else:
+            return {
+                "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
+                "error": f"ambiguous data edit_request matches multiple row keys: {matched_keys}",
+            }
+
+    if not matched_keys:
+        return {
+            "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
+            "error": f"data edit_request {er_str!r} did not resolve to any exact row key in {row_keys}",
+        }
+
+    return {
+        "has_request": True,
+        "row_key": matched_keys[0],
+        "col_name": er_col,
+        "new_value": er_new,
+        "error": "",
+    }
+
+
 def verify_data_svg(
     svg_text: str,
     bound_panels: list[BoundPanel],
@@ -1382,7 +1657,7 @@ def verify_data_svg(
     declared_panel_count: int = 0,
     data_errors: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Run DT1-DT4 checks strictly against rendered SVG geometry, legends, mark counts, and error bars."""
+    """Run DT1-DT4 checks strictly against rendered SVG geometry, legends, paired error columns, and error-bar endpoints."""
     root = ET.fromstring(svg_text)
     checks: list[dict[str, Any]] = []
     d_errs = list(data_errors or [])
@@ -1435,6 +1710,7 @@ def verify_data_svg(
         dt4_issues.append(msg)
 
     geo_vals = extract_geometry_values(svg_text)
+    err_endpoints = extract_error_bar_endpoints(svg_text)
 
     for bp in bound_panels:
         letter = bp.panel.letter
@@ -1490,8 +1766,14 @@ def verify_data_svg(
         if len(color_list) != len(set(color_list)) or len(legend_colors) != len(set(legend_colors)):
             dt3_issues.append(f"panel {letter}: duplicate color across categories ({color_list})")
 
-        # DT4: Every mark's geometry-recomputed value equals its source table cell within tolerance
-        # AND every table-supplied error bar (ev > 0) is actually drawn in SVG!
+        # Paired value/error column audit (catches swapping series A's error column with series B's!)
+        for s_idx, yc in enumerate(y_cols):
+            if s_idx < len(err_cols) and err_cols[s_idx]:
+                pair_err = check_paired_error_column(yc, err_cols[s_idx], bp.table)
+                if pair_err:
+                    dt4_issues.append(f"panel {letter}: {pair_err}")
+
+        # DT4: Every mark's geometry-recomputed value AND error-bar upper/lower endpoints equal source table cells!
         tol = max(0.02, 0.015 * ((bp.y_max - bp.y_min) or 1.0))
         expected_err_n = 0
         for row in bp.table.rows:
@@ -1500,6 +1782,7 @@ def verify_data_svg(
                 expected_v = _parse_float(row.get(yc, ""))
                 if expected_v is None:
                     continue
+                ev_f: Optional[float] = None
                 if s_idx < len(err_cols):
                     ev_f = _parse_float(row.get(err_cols[s_idx], ""))
                     if ev_f is not None and ev_f > 0:
@@ -1509,6 +1792,18 @@ def verify_data_svg(
                     dt4_issues.append(f"panel {letter}: missing mark for ({k}, {yc})")
                 elif abs(obs_v - expected_v) > tol:
                     dt4_issues.append(f"panel {letter}: ({k}, {yc}) geom={obs_v:.3f} != cell={expected_v:.3f}")
+                if ev_f is not None and ev_f > 0:
+                    ep = err_endpoints.get((letter, k, yc))
+                    if ep is None:
+                        dt4_issues.append(f"panel {letter}: missing error bar for ({k}, {yc})")
+                    else:
+                        exp_hi = min(bp.y_max, expected_v + ev_f)
+                        exp_lo = max(bp.y_min, expected_v - ev_f)
+                        if abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
+                            dt4_issues.append(
+                                f"panel {letter}: ({k}, {yc}) error-bar endpoints=({ep[1]:.3f},{ep[0]:.3f}) "
+                                f"!= expected=({exp_lo:.3f},{exp_hi:.3f})"
+                            )
 
         if expected_err_n > 0:
             err_els = [
@@ -1544,17 +1839,24 @@ def verify_data_svg(
     })
     checks.append({
         "id": "DT4",
-        "target": "plotted marks & error bars equal table cells",
+        "target": "plotted marks, paired error columns & error-bar endpoints equal table cells",
         "method": "svg_geometry_readback",
-        "expected": "all marks and error bars match table",
+        "expected": "all marks, paired error columns, and error-bar endpoints match table",
         "observed": "ok" if not dt4_issues else "; ".join(dt4_issues),
         "verdict": "pass" if not dt4_issues else "fail",
     })
     return checks
 
 
-def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[dict[str, Any]]:
-    """Live disk audit of data panels in a saved SVG (catches 0-mark panels, deleted error bars, missing legends)."""
+def audit_svg_panels_on_disk(
+    svg_path: Path,
+    expected_panels: int = 0,
+    *,
+    ledger: Optional[Ledger] = None,
+    input_dir: Optional[Path] = None,
+    work_dir: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Live disk audit of saved SVG panels: mark geometry, error-bar endpoints, paired error columns & legends."""
     if not svg_path.is_file() or svg_path.stat().st_size == 0:
         if expected_panels > 0:
             return [{
@@ -1563,8 +1865,9 @@ def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[d
                 "observed": "figure.svg missing or empty", "verdict": "fail",
             }]
         return []
+    svg_text = svg_path.read_text(encoding="utf-8", errors="replace")
     try:
-        root = ET.fromstring(svg_path.read_text(encoding="utf-8", errors="replace"))
+        root = ET.fromstring(svg_text)
     except Exception as exc:
         return [{
             "id": "DT4", "target": "plotted marks & error bars in saved SVG",
@@ -1583,8 +1886,27 @@ def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[d
         dt2_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
         dt4_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
 
+    geo_vals = extract_geometry_values(svg_text)
+    err_eps = extract_error_bar_endpoints(svg_text)
+
+    # Optionally reload raw source tables via ledger so live check catches mismatched error columns & drifted cells!
+    tables_by_id: dict[str, tuple[TableData, DataSpec]] = {}
+    if ledger is not None:
+        for dspec in ledger.data:
+            tpath = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
+            if tpath is not None:
+                try:
+                    tbl = load_table(
+                        tpath, data_id=dspec.id, sheet=_extract_sheet_arg(dspec),
+                        cols=dspec.cols, block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
+                    )
+                    tables_by_id[dspec.id] = (tbl, dspec)
+                except Exception:
+                    pass
+
     for pel in panel_els:
         pid = pel.attrib.get("id", "panel")
+        letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else pel.attrib.get("data-panel-id", "")
         marks = [e for e in pel.iter() if "data-mark" in e.attrib.get("class", "")]
         legends = [e for e in pel.iter() if "data-legend-item" in e.attrib.get("class", "")]
         err_bars = [
@@ -1594,7 +1916,6 @@ def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[d
         exp_marks = int(pel.attrib.get("data-expected-marks", "0") or 0)
         exp_err = int(pel.attrib.get("data-expected-err-bars", "0") or 0)
         exp_leg = int(pel.attrib.get("data-expected-legend", "0") or 0)
-        # Also infer expected error bars from `data-err` attributes on marks even if attribute absent
         if exp_err == 0:
             exp_err = sum(1 for m in marks if (_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
         if not marks:
@@ -1606,6 +1927,65 @@ def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[d
             dt4_err.append(f"{pid}: missing error bars in saved SVG (observed={len(err_bars)}, expected={exp_err})")
         if exp_leg > 0 and len(legends) < exp_leg:
             dt1_err.append(f"{pid}: missing legend items in saved SVG (observed={len(legends)}, expected={exp_leg})")
+
+        y_min = _parse_float(pel.attrib.get("data-y-min", ""))
+        y_max = _parse_float(pel.attrib.get("data-y-max", ""))
+        tol = max(0.025, 0.015 * (((y_max - y_min) if (y_min is not None and y_max is not None) else 1.0) or 1.0))
+
+        # Verify rendered mark geometry & error-bar endpoints against mark attributes
+        for me in marks:
+            k = me.attrib.get("data-key", "")
+            c = me.attrib.get("data-col", "")
+            dv = _parse_float(me.attrib.get("data-value", ""))
+            de = _parse_float(me.attrib.get("data-err", ""))
+            gv = geo_vals.get((letter, k, c))
+            if dv is not None and gv is not None and abs(gv - dv) > tol:
+                dt4_err.append(f"{pid}: mark ({k}, {c}) geom={gv:.3f} != data-value={dv:.3f}")
+            if de is not None and de > 0 and dv is not None and y_min is not None and y_max is not None:
+                ep = err_eps.get((letter, k, c))
+                if ep is None:
+                    dt4_err.append(f"{pid}: missing error-bar line for ({k}, {c})")
+                else:
+                    exp_hi = min(y_max, dv + de)
+                    exp_lo = max(y_min, dv - de)
+                    if abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
+                        dt4_err.append(
+                            f"{pid}: error-bar ({k}, {c}) endpoints=({ep[1]:.3f},{ep[0]:.3f}) != expected=({exp_lo:.3f},{exp_hi:.3f})"
+                        )
+
+        # Cross-check paired error column & raw table cells directly when table is available on disk
+        tid = pel.attrib.get("data-table", "")
+        if tid in tables_by_id:
+            tbl, dspec = tables_by_id[tid]
+            y_cols_s = pel.attrib.get("data-y-cols", "") or dspec.value
+            err_cols_s = pel.attrib.get("data-err-cols", "") or dspec.err
+            y_cols = [_resolve_col_selector(c.strip(), tbl) for c in y_cols_s.split(",") if c.strip()]
+            err_cols = [_resolve_col_selector(c.strip(), tbl) for c in err_cols_s.split(",") if c.strip()]
+            x_col = _resolve_col_selector(pel.attrib.get("data-x-col", "") or dspec.key or (tbl.columns[0] if tbl.columns else ""), tbl)
+            for si, yc in enumerate(y_cols):
+                if si < len(err_cols) and err_cols[si]:
+                    pair_err = check_paired_error_column(yc, err_cols[si], tbl)
+                    if pair_err:
+                        dt4_err.append(f"{pid}: {pair_err}")
+            for rw in tbl.rows:
+                k = rw.get(x_col, "")
+                for si, yc in enumerate(y_cols):
+                    tv = _parse_float(rw.get(yc, ""))
+                    if tv is None:
+                        continue
+                    gv = geo_vals.get((letter, k, yc))
+                    if gv is None or abs(gv - tv) > tol:
+                        dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={gv} != table cell {tv}")
+                    if si < len(err_cols) and err_cols[si] and y_min is not None and y_max is not None:
+                        te = _parse_float(rw.get(err_cols[si], ""))
+                        if te is not None and te > 0:
+                            ep = err_eps.get((letter, k, yc))
+                            exp_hi = min(y_max, tv + te)
+                            exp_lo = max(y_min, tv - te)
+                            if ep is None or abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
+                                dt4_err.append(
+                                    f"{pid}: saved error-bar ({k}, {yc}) endpoints={ep} != table ({exp_lo:.3f},{exp_hi:.3f})"
+                                )
 
     out_checks: list[dict[str, Any]] = []
     if dt1_err:
@@ -1622,8 +2002,8 @@ def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[d
         })
     if dt4_err:
         out_checks.append({
-            "id": "DT4", "target": "plotted marks & error bars equal table cells (disk audit)",
-            "method": "live_disk_svg_panel_audit", "expected": "all marks and error bars present",
+            "id": "DT4", "target": "plotted marks, paired error columns & error-bar endpoints (disk audit)",
+            "method": "live_disk_svg_panel_audit", "expected": "all marks, paired error columns & error-bar endpoints match table",
             "observed": "; ".join(dt4_err), "verdict": "fail",
         })
     return out_checks
@@ -1638,8 +2018,18 @@ def run_propagation_proof(
     row_key: Optional[str] = None,
     col_name: Optional[str] = None,
     new_value: Optional[float] = None,
+    error_reason: str = "",
 ) -> dict[str, Any]:
-    """Prove DT5: changing one table cell updates ONLY that mark's SVG geometry."""
+    """Prove DT5: changing one table cell updates ONLY that mark & its error-bar endpoints accurately."""
+    if error_reason:
+        return {
+            "id": "DT5",
+            "target": "single-cell data change propagation",
+            "method": "copy_mutate_rebuild_geom_diff",
+            "expected": "unambiguous target row, column, and value",
+            "observed": error_reason,
+            "verdict": "fail",
+        }
     layout_base = layout_figure(ledger)
     base_svgs, base_bound, errs = build_data_panels(layout_base, input_dir=input_dir, work_dir=work_dir)
     if errs or not base_bound:
@@ -1653,18 +2043,33 @@ def run_propagation_proof(
         }
 
     target_bp = next((b for b in base_bound if data_id is None or b.data_spec.id == data_id), base_bound[0])
-    x_col = target_bp.panel.spec.x or target_bp.data_spec.key or target_bp.table.columns[0]
-    y_cols = [c.strip() for c in (target_bp.panel.spec.y or target_bp.data_spec.value).split(",") if c.strip()]
-    use_col = col_name or y_cols[0]
+    x_col = _resolve_col_selector(target_bp.panel.spec.x or target_bp.data_spec.key or target_bp.table.columns[0], target_bp.table)
+    y_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in (target_bp.panel.spec.y or target_bp.data_spec.value).split(",") if c.strip()]
+    use_col = _resolve_col_selector(col_name, target_bp.table) if col_name else y_cols[0]
+    err_spec = target_bp.panel.spec.err or target_bp.data_spec.err
+    err_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
+    use_err_col = err_cols[y_cols.index(use_col)] if (use_col in y_cols and y_cols.index(use_col) < len(err_cols)) else ""
 
-    # Pick target row (either requested or first numeric row)
+    # Pick target row: NEVER silently fall back to row 0 when an explicit row_key was requested!
     target_row_idx = None
-    for idx_r, row in enumerate(target_bp.table.rows):
-        if row_key is not None and row.get(x_col) == row_key:
-            target_row_idx = idx_r
-            break
-    if target_row_idx is None:
+    if row_key is not None:
+        for idx_r, row in enumerate(target_bp.table.rows):
+            if row.get(x_col, "").strip() == str(row_key).strip():
+                target_row_idx = idx_r
+                break
+        if target_row_idx is None:
+            avail = [r.get(x_col, "") for r in target_bp.table.rows]
+            return {
+                "id": "DT5",
+                "target": "single-cell data change propagation",
+                "method": "copy_mutate_rebuild_geom_diff",
+                "expected": f"exact row {row_key!r} present in table",
+                "observed": f"requested row_key {row_key!r} not found in table keys {avail}",
+                "verdict": "fail",
+            }
+    else:
         target_row_idx = 0
+
     use_key = target_bp.table.rows[target_row_idx].get(x_col, "")
     old_val = _parse_float(target_bp.table.rows[target_row_idx].get(use_col, ""))
     if old_val is None:
@@ -1680,8 +2085,9 @@ def run_propagation_proof(
     use_new = float(new_value) if new_value is not None else round(old_val * 1.15 + 0.25, 2)
     svg_before = render_svg(layout_base, extra_panel_svgs=base_svgs)
     geo_before = extract_geometry_values(svg_before, panel_letter=target_bp.panel.letter)
+    err_before = extract_error_bar_endpoints(svg_before, panel_letter=target_bp.panel.letter)
 
-    # Mutate ONE cell on an isolated copy of the table
+    # Mutate ONE cell on an isolated copy of the table (preserving its paired error column cell)
     mut_table = copy.deepcopy(target_bp.table)
     mut_table.rows[target_row_idx][use_col] = str(use_new)
     mut_svgs, mut_bound, mut_errs = build_data_panels(
@@ -1702,6 +2108,7 @@ def run_propagation_proof(
 
     svg_after = render_svg(layout_base, extra_panel_svgs=mut_svgs)
     geo_after = extract_geometry_values(svg_after, panel_letter=target_bp.panel.letter)
+    err_after = extract_error_bar_endpoints(svg_after, panel_letter=target_bp.panel.letter)
 
     target_k = (target_bp.panel.letter, use_key, use_col)
     v_before = geo_before.get(target_k)
@@ -1714,6 +2121,17 @@ def run_propagation_proof(
     if v_before is not None and v_after is not None and abs(v_after - v_before) < 1e-3:
         problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
 
+    # Check target error-bar endpoints shifted cleanly to (new_value +/- ev) when error column exists
+    if use_err_col:
+        ev_target = _parse_float(mut_table.rows[target_row_idx].get(use_err_col, ""))
+        if ev_target is not None and ev_target > 0:
+            ep_after = err_after.get(target_k)
+            mut_bp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
+            exp_hi = min(mut_bp.y_max, use_new + ev_target)
+            exp_lo = max(mut_bp.y_min, use_new - ev_target)
+            if ep_after is None or abs(ep_after[0] - exp_hi) > tol or abs(ep_after[1] - exp_lo) > tol:
+                problems.append(f"target error-bar endpoints={ep_after} != expected=({exp_lo:.3f},{exp_hi:.3f})")
+
     unchanged_count = 0
     for k, orig_v in geo_before.items():
         if k == target_k:
@@ -1723,8 +2141,13 @@ def run_propagation_proof(
             problems.append(f"non-target {k} drifted ({orig_v:.3f} -> {new_v})")
         else:
             unchanged_count += 1
+        if k in err_before:
+            ep0 = err_before[k]
+            ep1 = err_after.get(k)
+            if ep1 is None or abs(ep1[0] - ep0[0]) > 0.03 or abs(ep1[1] - ep0[1]) > 0.03:
+                problems.append(f"non-target error-bar {k} drifted ({ep0} -> {ep1})")
 
-    # Also verify DT1-DT4 still pass on mutated SVG
+    # Also verify DT1-DT4 (including paired error column & error-bar endpoints) still pass on mutated SVG
     dt_after = verify_data_svg(svg_after, mut_bound)
     for c in dt_after:
         if c["verdict"] == "fail":
@@ -1736,13 +2159,14 @@ def run_propagation_proof(
         "method": "copy_mutate_rebuild_geom_diff",
         "expected": f"{use_key}.{use_col}: {old_val} -> {use_new}; {unchanged_count} others unchanged",
         "observed": (
-            f"{use_key}.{use_col} geom {v_before:.2f}->{v_after:.2f}; {unchanged_count} other marks unchanged"
+            f"{use_key}.{use_col} geom {v_before:.2f}->{v_after:.2f}; {unchanged_count} other marks & error bars unchanged"
             if not problems and v_before is not None and v_after is not None
             else "; ".join(problems)
         ),
         "verdict": "pass" if not problems else "fail",
         "row_key": use_key,
         "column": use_col,
+        "error_column": use_err_col,
         "before_value": old_val,
         "after_value": use_new,
         "svg_after": svg_after,

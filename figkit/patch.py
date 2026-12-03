@@ -588,3 +588,284 @@ def rebuild_from_raster_notice(raster_path: Path, ocr_labels: list[str]) -> dict
             "figure was rebuilt as editable layered SVG and does NOT claim original vector preservation."
         ),
     }
+
+
+def _norm_css_val(prop: str, val: str) -> str:
+    """Normalize CSS color/style values (rgb -> #rrggbb, lowercase hex, stripped whitespace)."""
+    v = (val or "").strip().lower()
+    m_rgb = re.match(r"^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$", v)
+    if m_rgb:
+        return f"#{int(m_rgb.group(1)):02x}{int(m_rgb.group(2)):02x}{int(m_rgb.group(3)):02x}"
+    if re.fullmatch(r"#[0-9a-f]{3}", v):
+        return "#" + "".join(ch * 2 for ch in v[1:])
+    if prop.lower() == "font-weight" and v in ("700", "bold"):
+        return "bold"
+    return v
+
+
+def _read_effective_svg_prop(el: Any, prop: str) -> str:
+    """Read an element's effective CSS style or SVG attribute (checking style=, attrib, and child <tspan>)."""
+    p_low = prop.strip().lower()
+
+    def _from_node(node: Any) -> str:
+        st_raw = node.attrib.get("style", "")
+        if st_raw:
+            for part in st_raw.split(";"):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    if k.strip().lower() == p_low:
+                        return v.strip()
+        for ak, av in node.attrib.items():
+            if ak.lower() == p_low:
+                return av.strip()
+        return ""
+
+    # Check child <tspan> first if present and overrides style, else parent element
+    parent_v = _from_node(el)
+    if parent_v:
+        return parent_v
+    for ch in list(el):
+        cv = _from_node(ch)
+        if cv:
+            return cv
+    return ""
+
+
+def verify_workorder_edits_on_svg(
+    svg_path: Path,
+    workorder: dict[str, Any],
+    *,
+    original_svg_path: Optional[Path] = None,
+    versions_dir: Optional[Path] = None,
+    edit_record: Optional[dict[str, Any]] = None,
+    ledger: Optional[Any] = None,
+    input_dir: Optional[Path] = None,
+    work_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Compare EVERY requested SVG/data edit (element, property, final value) directly against saved SVG(s).
+
+    Returns {"has_edits": bool, "ok": bool, "total_required": int, "met_count": int, "unmet": list[str]}.
+    """
+    import xml.etree.ElementTree as ET
+
+    req_edits = workorder.get("required_edits")
+    req_er = workorder.get("edit_request")
+    prot_ids = [str(p) for p in (workorder.get("protected_ids") or []) if str(p).strip()]
+    if not req_edits and not req_er:
+        return {"has_edits": False, "ok": True, "total_required": 0, "met_count": 0, "unmet": []}
+
+    if not svg_path.is_file() or svg_path.stat().st_size == 0:
+        return {
+            "has_edits": True, "ok": False, "total_required": len(req_edits) if isinstance(req_edits, list) else 1,
+            "met_count": 0, "unmet": ["saved figure.svg is missing or empty"],
+        }
+
+    try:
+        root = ET.parse(svg_path).getroot()
+    except Exception as exc:
+        return {
+            "has_edits": True, "ok": False, "total_required": len(req_edits) if isinstance(req_edits, list) else 1,
+            "met_count": 0, "unmet": [f"saved figure.svg parse error: {exc}"],
+        }
+
+    el_by_id: dict[str, Any] = {}
+    all_texts: list[str] = []
+    for el in root.iter():
+        eid = el.attrib.get("id", "")
+        if eid:
+            el_by_id[eid] = el
+        if el.tag.split("}", 1)[-1] == "text":
+            t_s = " ".join("".join(el.itertext()).split())
+            if t_s:
+                all_texts.append(t_s)
+
+    orig_by_id: dict[str, Any] = {}
+    orig_candidate = original_svg_path
+    if orig_candidate is None and versions_dir is not None and (versions_dir / "original.svg").is_file():
+        orig_candidate = versions_dir / "original.svg"
+    if orig_candidate is not None and orig_candidate.is_file():
+        try:
+            o_root = ET.parse(orig_candidate).getroot()
+            for el in o_root.iter():
+                eid = el.attrib.get("id", "")
+                if eid:
+                    orig_by_id[eid] = el
+        except Exception:
+            orig_by_id = {}
+
+    unmet: list[str] = []
+    total_req = 0
+
+    # 1. Per-item verification of structured workorder.required_edits against saved figure.svg
+    if isinstance(req_edits, list) and req_edits:
+        total_req = len(req_edits)
+        for idx, item in enumerate(req_edits, 1):
+            if not isinstance(item, dict):
+                s_item = str(item).strip()
+                if s_item and not any(s_item.lower() in t.lower() for t in all_texts):
+                    unmet.append(f"edit#{idx}: requested edit {s_item!r} not reflected in saved SVG")
+                continue
+            op_raw = str(item.get("op") or item.get("action") or "").strip().lower()
+            eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").strip()
+            new_v = item.get("new") if item.get("new") is not None else item.get("value")
+            prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip()
+
+            if op_raw in ("set_text", "set", "rename", "relabel", "replace_text"):
+                if not eid or eid not in el_by_id:
+                    unmet.append(f"edit#{idx} set_text {eid}: element missing in saved SVG")
+                    continue
+                obs_txt = " ".join("".join(el_by_id[eid].itertext()).split())
+                exp_txt = " ".join(str(new_v or "").split())
+                if obs_txt != exp_txt:
+                    unmet.append(f"edit#{idx} set_text {eid}: expected {exp_txt!r}, observed {obs_txt!r}")
+            elif op_raw in ("set_style", "style", "attr", "set_attr", "recolor"):
+                if not eid or eid not in el_by_id:
+                    unmet.append(f"edit#{idx} set_style {eid}: element missing in saved SVG")
+                    continue
+                # Support either explicit attr/new OR inline CSS keys (fill=..., stroke=...)
+                pairs: list[tuple[str, str]] = []
+                if prop and new_v is not None:
+                    pairs.append((prop, str(new_v)))
+                else:
+                    for k_p in ("fill", "stroke", "font-weight", "font-size", "opacity"):
+                        if item.get(k_p) is not None:
+                            pairs.append((k_p, str(item[k_p])))
+                if not pairs:
+                    unmet.append(f"edit#{idx} set_style {eid}: ambiguous style property specification")
+                    continue
+                for p_k, exp_v in pairs:
+                    obs_v = _read_effective_svg_prop(el_by_id[eid], p_k)
+                    if _norm_css_val(p_k, obs_v) != _norm_css_val(p_k, exp_v):
+                        unmet.append(
+                            f"edit#{idx} set_style {eid}.{p_k}: expected {exp_v!r}, observed {obs_v!r}"
+                        )
+            elif op_raw == "remove":
+                if eid and eid in el_by_id:
+                    unmet.append(f"edit#{idx} remove {eid}: element still present in saved SVG")
+            elif op_raw == "add":
+                if eid and eid not in el_by_id:
+                    unmet.append(f"edit#{idx} add {eid}: new element missing in saved SVG")
+                elif eid and new_v is not None:
+                    obs_txt = " ".join("".join(el_by_id[eid].itertext()).split())
+                    if str(new_v).strip() not in obs_txt:
+                        unmet.append(f"edit#{idx} add {eid}: expected text {new_v!r}, observed {obs_txt!r}")
+            elif op_raw == "move":
+                if not eid or eid not in el_by_id:
+                    unmet.append(f"edit#{idx} move {eid}: element missing in saved SVG")
+                elif eid in orig_by_id:
+                    e_now, e_org = el_by_id[eid], orig_by_id[eid]
+                    same_pos = (
+                        e_now.attrib.get("x") == e_org.attrib.get("x")
+                        and e_now.attrib.get("y") == e_org.attrib.get("y")
+                        and e_now.attrib.get("transform") == e_org.attrib.get("transform")
+                    )
+                    if same_pos:
+                        unmet.append(f"edit#{idx} move {eid}: coordinates unchanged from original SVG")
+            else:
+                unmet.append(f"edit#{idx}: unsupported/ambiguous op {op_raw!r} on {eid!r}")
+
+        # Verify protected IDs were NOT altered vs original SVG
+        for pid in prot_ids:
+            if pid in orig_by_id:
+                if pid not in el_by_id:
+                    unmet.append(f"protected {pid}: deleted from saved SVG")
+                else:
+                    t_o = " ".join("".join(orig_by_id[pid].itertext()).split())
+                    t_n = " ".join("".join(el_by_id[pid].itertext()).split())
+                    if t_o != t_n or orig_by_id[pid].attrib.get("style") != el_by_id[pid].attrib.get("style"):
+                        unmet.append(f"protected {pid}: modified in saved SVG (orig={t_o!r}, now={t_n!r})")
+
+    # 2. Verification of workorder.edit_request (generated figure v1->v2 rename OR data-cell edit)
+    if req_er and not (isinstance(req_edits, list) and req_edits):
+        total_req = max(total_req, 1)
+        has_panels = any(el.attrib.get("data-kind") == "panel" for el in root.iter())
+        er_mode = str((edit_record or {}).get("mode") or "")
+
+        if has_panels or er_mode == "data_cell_propagation_proof":
+            # Verify data edit directly on saved v2_data_update.svg (or figure.svg) against source table & workorder!
+            from .data import (
+                extract_error_bar_endpoints,
+                extract_geometry_values,
+                load_table,
+                resolve_data_edit_request,
+                resolve_data_path,
+                _extract_sheet_arg,
+                _parse_float,
+                _resolve_col_selector,
+                BoundPanel,
+            )
+            from .layout import layout_figure
+
+            v2_data_p = (versions_dir / "v2_data_update.svg") if versions_dir is not None else None
+            if v2_data_p is None or not v2_data_p.is_file():
+                unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
+            elif ledger is not None and getattr(ledger, "panels", None):
+                try:
+                    lay_chk = layout_figure(ledger)
+                    dmap = ledger.data_map()
+                    bps: list[BoundPanel] = []
+                    for pp in lay_chk.panels:
+                        ds = dmap.get(pp.spec.data_id)
+                        if ds is None:
+                            continue
+                        tp = resolve_data_path(ds.file, input_dir=input_dir, work_dir=work_dir)
+                        if tp is None:
+                            continue
+                        tbl = load_table(
+                            tp, data_id=ds.id, sheet=_extract_sheet_arg(ds),
+                            cols=ds.cols, block=ds.block, key_hint=ds.key, value_hint=ds.value,
+                        )
+                        bps.append(BoundPanel(pp, ds, tbl, {}, "", 0.0, 1.0, pp.rect))
+                    if bps:
+                        res_er = resolve_data_edit_request(workorder, bps)
+                        if res_er["error"]:
+                            unmet.append(f"data edit_request: {res_er['error']}")
+                        elif res_er["has_request"] and res_er["row_key"]:
+                            rk = str(res_er["row_key"])
+                            cn = str(res_er["col_name"] or "")
+                            nv = res_er["new_value"]
+                            bp0 = bps[0]
+                            ltr = bp0.panel.letter
+                            v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
+                            v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
+                            g1 = extract_geometry_values(v1_svg_t, panel_letter=ltr)
+                            g2 = extract_geometry_values(v2_svg_t, panel_letter=ltr)
+                            e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=ltr)
+                            e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=ltr)
+                            tk = (ltr, rk, cn)
+                            v2_obs = g2.get(tk)
+                            if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > 0.05):
+                                unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2_obs}")
+                            for ok_k, ov1 in g1.items():
+                                if ok_k == tk:
+                                    continue
+                                ov2 = g2.get(ok_k)
+                                if ov2 is None or abs(ov2 - ov1) > 0.04:
+                                    unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({ov1:.2f} -> {ov2})")
+                                if ok_k in e1 and ok_k in e2:
+                                    if abs(e2[ok_k][0] - e1[ok_k][0]) > 0.04 or abs(e2[ok_k][1] - e1[ok_k][1]) > 0.04:
+                                        unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
+                except Exception as exc:
+                    unmet.append(f"data edit_request verification error: {exc}")
+        else:
+            # Schematic v1->v2 rename/relabel edit_request
+            exp_new = ""
+            if isinstance(req_er, dict):
+                exp_new = str(req_er.get("new") or req_er.get("after") or req_er.get("to") or req_er.get("new_label") or "").strip()
+            elif isinstance(req_er, str):
+                qs = re.findall(r"['\"“]([^'\"”]{2,80})['\"”]", req_er)
+                if qs:
+                    exp_new = qs[-1].strip()
+            if exp_new:
+                exp_norm = " ".join(exp_new.split()).lower()
+                if not any(exp_norm in t.lower() for t in all_texts):
+                    unmet.append(f"edit_request label {exp_new!r} not found in saved figure.svg")
+
+    met_count = max(0, total_req - len([u for u in unmet if not u.startswith("protected ")]))
+    return {
+        "has_edits": True,
+        "ok": len(unmet) == 0,
+        "total_required": total_req,
+        "met_count": met_count,
+        "unmet": unmet,
+    }

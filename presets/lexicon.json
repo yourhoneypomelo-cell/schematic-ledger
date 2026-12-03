@@ -65,9 +65,10 @@
   ],
   "hedge_cues": [
     "may ", "might ", "possibly", "potentially", "suggests", "suggesting", "suggested",
-    "putative", "proposed", "hypothesized", "likely", "appears to", "seem to", "seems to",
+    "putative", "proposed", "propose", "proposing", "hypothesized", "hypothesize", "hypothesizing",
+    "infer", "inferred", "inferring", "premise", "likely", "appears to", "seem to", "seems to",
     "presumably", "speculat", "plausible",
-    "可能", "提示", "推测", "假设", "潜在", "疑似", "似乎", "或许"
+    "可能", "提示", "推测", "推断", "提出", "假设", "潜在", "疑似", "似乎", "或许"
   ],
   "perturbation_loss_cues": [
     "knockout", "knock-out", "knockdown", "knock-down", "deletion", "deleted", "deficiency",
@@ -79,7 +80,7 @@
   "perturbation_gain_cues": [
     "overexpression", "overexpressed", "overexpressing", "agonist", "mimic", "mimics",
     "constitutively active", "ca-", "ectopic", "transgenic", "forced expression", "gain-of-function",
-    "phosphomimetic", "s655e",
+    "phosphomimetic",
     "过表达", "激动剂", "持续激活", "异位表达", "模拟突变", "功能获得"
   ],
   "unit_tokens": [

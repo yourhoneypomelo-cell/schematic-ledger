@@ -184,6 +184,33 @@ CHROMIUM_LAUNCH_ARGS = [
 ]
 
 
+def _normalize_legacy_svg_css_for_render(svg_body: str) -> str:
+    """Normalize unitless legacy CSS lengths inside <style> blocks for Chromium rendering ONLY.
+
+    Legacy CorelDRAW / Inkscape 0.48 exports write unitless CSS declarations such as
+    `.fnt0 {font-size:8.4667}` or `.fnt6 {font-size:-3.6538}` inside `<style>`. Modern CSS
+    parsers drop unitless `font-size` and fall back to 16px, blowing up labels 2-3x. This
+    helper fixes ONLY the transient HTML render wrapper and NEVER touches saved SVG bytes.
+    """
+    def _fix_style_block(m: re.Match[str]) -> str:
+        open_tag, css_body, close_tag = m.group(1), m.group(2), m.group(3)
+        css_body = re.sub(
+            r"(font-size\s*:\s*)(-?\d+(?:\.\d+)?)(\s*(?=[;\}\r\n]))",
+            lambda fm: f"{fm.group(1)}{abs(float(fm.group(2))):g}px{fm.group(3)}",
+            css_body,
+            flags=re.IGNORECASE,
+        )
+        css_body = re.sub(
+            r"(stroke-width\s*:\s*)(\d+(?:\.\d+)?)(\s*(?=[;\}\r\n]))",
+            r"\g<1>\g<2>px\g<3>",
+            css_body,
+            flags=re.IGNORECASE,
+        )
+        return open_tag + css_body + close_tag
+
+    return re.sub(r"(<style\b[^>]*>)(.*?)(</style>)", _fix_style_block, svg_body, flags=re.S | re.IGNORECASE)
+
+
 def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) -> tuple[str, int, int, float, float, float]:
     """Return (html, vw, vh, scale, w_in, h_in) wrapping SVG cleanly without modifying saved SVG bytes."""
     w_in = w_mm / MM_PER_INCH
@@ -196,6 +223,7 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
 
     svg_raw = svg_path.read_text(encoding="utf-8")
     svg_body = re.sub(r"<\?xml[^>]*\?>", "", svg_raw, count=1).strip()
+    svg_body = _normalize_legacy_svg_css_for_render(svg_body)
     # For third-party SVGs with numeric width/height and no viewBox (e.g. Inkscape), add viewBox in HTML wrapper only
     m_svg_open = re.search(r"<svg\b[^>]*>", svg_body, flags=re.S)
     if m_svg_open and "viewBox" not in m_svg_open.group(0) and "viewbox" not in m_svg_open.group(0).lower():
@@ -208,7 +236,8 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
     html = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<style>@page{{size:{w_in:.4f}in {h_in:.4f}in;margin:0;}}"
-        f"html,body{{margin:0;padding:0;width:{vw}px;height:{vh}px;background:#fff;overflow:hidden;}}"
+        f"html,body{{margin:0;padding:0;width:{vw}px;height:{vh}px;background:#fff;overflow:hidden;"
+        f"font-family:Arial,'Liberation Sans',Helvetica,'DejaVu Sans',sans-serif;}}"
         f"svg{{width:{vw}px;height:{vh}px;display:block;}}</style></head>"
         f"<body>{svg_body}</body></html>"
     )
@@ -224,40 +253,126 @@ def _export_chromium(
     dpi: int,
 ) -> tuple[bool, bool, str, str]:
     """Return (png_ok, pdf_ok, version_str, err_msg)."""
+    last_err = ""
+    for attempt in range(2):
+        try:
+            import playwright  # type: ignore
+            from playwright.sync_api import sync_playwright  # type: ignore
+
+            ver = getattr(playwright, "__version__", "unknown")
+            html, vw, vh, scale, w_in, h_in = _build_svg_html_wrapper(svg_path, w_mm, h_mm, dpi)
+
+            png_ok = False
+            pdf_ok = False
+            with sync_playwright() as p:
+                browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
+                try:
+                    page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
+                    page.set_content(html, wait_until="load", timeout=45000)
+                    if png_path is not None:
+                        png_path.parent.mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(png_path), full_page=False, timeout=45000)
+                        inject_png_phys(png_path, dpi)
+                        png_ok = png_path.is_file() and png_path.stat().st_size > 0
+                    if pdf_path is not None:
+                        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                        page.pdf(
+                            path=str(pdf_path),
+                            width=f"{w_in:.4f}in",
+                            height=f"{h_in:.4f}in",
+                            print_background=True,
+                            margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
+                        )
+                        pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+                finally:
+                    browser.close()
+            return png_ok, pdf_ok, f"playwright-{ver}", ""
+        except Exception as exc:
+            last_err = f"chromium_error: {exc}"
+            if attempt == 0 and "timeout" in str(exc).lower():
+                continue
+            break
+    return False, False, "", last_err
+
+
+def audit_rendered_svg_dom(
+    svg_path: Path,
+    *,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+    dpi: int = 150,
+    edited_ids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Inspect rendered Chromium DOM text bounding boxes for collisions and canvas clipping (VE5)."""
     try:
-        import playwright  # type: ignore
         from playwright.sync_api import sync_playwright  # type: ignore
 
-        ver = getattr(playwright, "__version__", "unknown")
-        html, vw, vh, scale, w_in, h_in = _build_svg_html_wrapper(svg_path, w_mm, h_mm, dpi)
-
-        png_ok = False
-        pdf_ok = False
+        nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
+        use_w = float(w_mm) if (w_mm and w_mm > 10.0) else nat_w
+        use_h = float(h_mm) if (h_mm and h_mm > 10.0) else (use_w * (nat_h / nat_w) if nat_w > 0 else nat_h)
+        html, vw, vh, _, _, _ = _build_svg_html_wrapper(svg_path, use_w, use_h, dpi)
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=20000)
+            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=30000)
             try:
-                page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
+                page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
                 page.set_content(html, wait_until="load", timeout=30000)
-                if png_path is not None:
-                    png_path.parent.mkdir(parents=True, exist_ok=True)
-                    page.screenshot(path=str(png_path), full_page=False, timeout=30000)
-                    inject_png_phys(png_path, dpi)
-                    png_ok = png_path.is_file() and png_path.stat().st_size > 0
-                if pdf_path is not None:
-                    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                    page.pdf(
-                        path=str(pdf_path),
-                        width=f"{w_in:.4f}in",
-                        height=f"{h_in:.4f}in",
-                        print_background=True,
-                        margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
-                    )
-                    pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+                boxes = page.evaluate("""() => {
+                    const out = [];
+                    for (const el of document.querySelectorAll('svg text')) {
+                        const txt = (el.textContent || '').trim();
+                        if (!txt) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 1 || r.height < 1) continue;
+                        out.push({
+                            id: el.getAttribute('id') || '',
+                            text: txt.slice(0, 40),
+                            x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
+                            w: r.width, h: r.height
+                        });
+                    }
+                    return out;
+                }""")
             finally:
                 browser.close()
-        return png_ok, pdf_ok, f"playwright-{ver}", ""
     except Exception as exc:
-        return False, False, "", f"chromium_error: {exc}"
+        return {"ran": False, "error": str(exc), "clipped": [], "overlaps": [], "edited_issues": []}
+
+    ed_set = edited_ids or set()
+    clipped: list[dict[str, Any]] = []
+    overlaps: list[dict[str, Any]] = []
+    edited_issues: list[str] = []
+
+    for b in boxes:
+        ov_px = max(0.0, -b["x1"], b["x2"] - vw, -b["y1"], b["y2"] - vh)
+        if ov_px > 4.0:
+            rec = {"id": b["id"], "text": b["text"], "overflow_px": round(ov_px, 1)}
+            clipped.append(rec)
+            if b["id"] in ed_set:
+                edited_issues.append(f"edited text '{b['id']}' clips canvas by {ov_px:.1f}px")
+
+    for i in range(len(boxes)):
+        bi = boxes[i]
+        ai = bi["w"] * bi["h"]
+        for j in range(i + 1, len(boxes)):
+            bj = boxes[j]
+            ix = min(bi["x2"], bj["x2"]) - max(bi["x1"], bj["x1"])
+            iy = min(bi["y2"], bj["y2"]) - max(bi["y1"], bj["y1"])
+            if ix > 1.0 and iy > 1.0:
+                inter = ix * iy
+                min_a = min(ai, bj["w"] * bj["h"])
+                if min_a > 0 and (inter / min_a) >= 0.28:
+                    pair = {"a": bi["id"] or bi["text"], "b": bj["id"] or bj["text"], "frac": round(inter / min_a, 2)}
+                    overlaps.append(pair)
+                    if bi["id"] in ed_set or bj["id"] in ed_set:
+                        edited_issues.append(f"edited text overlap: {pair['a']} vs {pair['b']} ({pair['frac']:.0%})")
+
+    return {
+        "ran": True,
+        "text_count": len(boxes),
+        "clipped": clipped,
+        "overlaps": overlaps,
+        "edited_issues": edited_issues,
+    }
 
 
 def _find_chromium_cli() -> Optional[str]:
@@ -408,7 +523,12 @@ def _export_matplotlib(
         ver = getattr(matplotlib, "__version__", "unknown")
         plt.rcParams["pdf.fonttype"] = 42  # TrueType embedded fonts!
         plt.rcParams["ps.fonttype"] = 42
-        plt.rcParams["font.sans-serif"] = [layout.font_family, "Arial", "DejaVu Sans", "Helvetica"]
+        plt.rcParams["font.family"] = "sans-serif"
+        req_f = (layout.font_family or "Arial").strip()
+        fam_list = ["Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"]
+        if req_f.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
+            fam_list = [req_f] + fam_list
+        plt.rcParams["font.sans-serif"] = fam_list
 
         eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
         eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
@@ -491,13 +611,14 @@ def _export_matplotlib(
                 lr = e.label_rect
                 ax.add_patch(FancyBboxPatch(
                     (lr.x, lr.y), lr.w, lr.h,
-                    boxstyle="round,pad=0,rounding_size=3",
-                    facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.6, zorder=8,
+                    boxstyle="round,pad=0,rounding_size=2.6",
+                    facecolor="#FFFFFF", edgecolor=e.stroke,
+                    linestyle="--" if e.dash else "-", linewidth=0.75, zorder=8,
                 ))
                 ax.text(
                     lr.cx, lr.cy, "\n".join(e.label_lines),
-                    fontsize=max(5.0, e.label_font_size * 0.92 * fs), color="#334155",
-                    ha="center", va="center", zorder=9,
+                    fontsize=max(5.0, e.label_font_size * 0.92 * fs), color="#1F2937",
+                    ha="center", va="center", rotation=-90 if e.label_vertical else 0, zorder=9,
                 )
 
         # 4. Data panels (bar single/multi-series positive+negative, and line charts directly from bound_panels)
@@ -854,7 +975,7 @@ def export_figure(
 
     def _validate_png(path: Path) -> bool:
         m = measure_png(path, layout=layout, expected_width_mm=w_mm, expected_height_mm=h_mm, target_dpi=dpi)
-        return bool(m.get("valid") and not m.get("blank"))
+        return bool(m.get("valid") and not m.get("blank") and not m.get("corrupt_black"))
 
     def _validate_pdf(path: Path, require_embedded: bool = True) -> bool:
         m = measure_pdf(path)
@@ -1084,3 +1205,131 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
         return True
     except Exception:
         return False
+
+
+def export_verified_before_after(
+    before_svg: Path,
+    after_svg: Path,
+    versions_dir: Path,
+    out_png: Path,
+    *,
+    after_png_existing: Optional[Path] = None,
+    after_route_existing: str = "",
+    layout_before: Optional[FigureLayout] = None,
+    layout_after: Optional[FigureLayout] = None,
+    bound_panels: Optional[list[Any]] = None,
+    dpi: int = 150,
+    target_width_mm: Optional[float] = None,
+    before_stem: str = "before_preview",
+    after_stem: str = "after_preview",
+    disable_routes: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Render BEFORE and AFTER previews using the SAME renderer, white background, and viewport,
+    compare unedited canvas regions, and auto re-export previews if distortion/darkening occurs
+    without ever modifying the verified SVG files on disk."""
+    from .measure import compare_before_after_halves, measure_before_after_png
+
+    versions_dir.mkdir(parents=True, exist_ok=True)
+    dis_base = set(disable_routes or set())
+
+    def _render_pair(forced_disable: set[str], use_existing_after: bool) -> tuple[Optional[Path], str, Optional[Path], str]:
+        b_bundle = export_figure(
+            before_svg,
+            versions_dir,
+            layout=layout_before,
+            bound_panels=bound_panels,
+            formats=["png"],
+            dpi=dpi,
+            target_width_mm=target_width_mm,
+            stem=before_stem,
+            disabled_routes=forced_disable,
+        )
+        b_item = b_bundle.items.get("png")
+        b_path = b_item.path if (b_item and b_item.ok) else None
+        b_route = b_item.route if (b_item and b_item.ok) else "none"
+
+        if use_existing_after and after_png_existing and after_png_existing.is_file() and after_route_existing and b_route == after_route_existing:
+            return b_path, b_route, after_png_existing, after_route_existing
+
+        # Render AFTER with the exact same DPI, viewport, and route preference as BEFORE so both halves match!
+        a_bundle = export_figure(
+            after_svg,
+            versions_dir,
+            layout=layout_after,
+            bound_panels=bound_panels,
+            formats=["png"],
+            dpi=dpi,
+            target_width_mm=target_width_mm,
+            stem=after_stem,
+            disabled_routes=forced_disable,
+        )
+        a_item = a_bundle.items.get("png")
+        a_path = a_item.path if (a_item and a_item.ok) else None
+        a_route = a_item.route if (a_item and a_item.ok) else "none"
+        return b_path, b_route, a_path, a_route
+
+    # Attempt 1: prefer identical route matching the primary AFTER export (avoid PyMuPDF fallback mismatch!)
+    attempt_dis = set(dis_base)
+    if after_route_existing == "chromium" and "chromium" not in attempt_dis:
+        attempt_dis_match = attempt_dis | {"pymupdf"}
+    else:
+        attempt_dis_match = attempt_dis
+
+    b_p, b_rt, a_p, a_rt = _render_pair(attempt_dis_match, use_existing_after=True)
+    reexported = False
+
+    def _audit_pair(bp: Optional[Path], brt: str, ap: Optional[Path], art: str) -> dict[str, Any]:
+        if bp is None or ap is None or not bp.is_file() or not ap.is_file():
+            return {
+                "ok": False, "before_route": brt, "after_route": art,
+                "same_renderer": False, "changed_pixel_frac": 1.0, "lum_shift": 255.0,
+                "reexported": reexported, "reason": "missing BEFORE or AFTER preview PNG",
+            }
+        made = make_before_after_png(bp, ap, out_png, dpi=dpi)
+        if not made:
+            return {
+                "ok": False, "before_route": brt, "after_route": art,
+                "same_renderer": (brt == art and brt != "none"), "changed_pixel_frac": 1.0, "lum_shift": 255.0,
+                "reexported": reexported, "reason": "make_before_after_png failed",
+            }
+        ba_m = measure_before_after_png(out_png)
+        cmp_m = compare_before_after_halves(bp, ap)
+        same_r = bool(brt == art and brt != "none")
+        reasons: list[str] = []
+        if not same_r:
+            reasons.append(f"renderer mismatch: before={brt} vs after={art}")
+        if not ba_m.get("ok"):
+            reasons.append(str(ba_m.get("reason") or "corrupt before_after half"))
+        if not cmp_m.get("ok"):
+            reasons.append(str(cmp_m.get("reason") or "unedited region distortion"))
+        return {
+            "ok": len(reasons) == 0,
+            "before_route": brt,
+            "after_route": art,
+            "same_renderer": same_r,
+            "left_black": ba_m.get("left_black", 0.0),
+            "right_black": ba_m.get("right_black", 0.0),
+            "changed_pixel_frac": cmp_m.get("changed_pixel_frac", 0.0),
+            "lum_shift": cmp_m.get("lum_shift", 0.0),
+            "reexported": reexported,
+            "reason": "; ".join(reasons),
+        }
+
+    audit = _audit_pair(b_p, b_rt, a_p, a_rt)
+
+    # Attempt 2 (auto preview re-export on distortion / renderer mismatch — NEVER modifies verified SVGs!)
+    if not audit["ok"]:
+        reexported = True
+        for retry_dis in (
+            dis_base | {"pymupdf"},
+            dis_base,
+            dis_base | {"chromium"},
+        ):
+            b2, br2, a2, ar2 = _render_pair(retry_dis, use_existing_after=False)
+            cand = _audit_pair(b2, br2, a2, ar2)
+            if cand["ok"]:
+                return cand
+            if cand["same_renderer"] and not audit["same_renderer"]:
+                audit = cand
+        audit["reexported"] = True
+    return audit

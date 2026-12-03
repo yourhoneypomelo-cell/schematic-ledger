@@ -845,6 +845,10 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
+            # When incremental multi-file ledgers (e.g. ledger_01_core.txt -> ledger_02_details.txt) supply
+            # an updated caption in a later file, replace the earlier file's draft caption instead of duplicating.
+            if ledger.captions and ledger.captions[-1].source_file != source_name:
+                ledger.captions.clear()
             ledger.captions.append(
                 CaptionSpec(
                     text=pos[0][0],

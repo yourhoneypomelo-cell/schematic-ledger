@@ -312,6 +312,8 @@ def evaluate_completeness_checks(
         ed_applied = 0
         ed_refused = 0
         ed_mode = ""
+        extra_eds: list[dict[str, Any]] = []
+        wo_done_str = ""
         if isinstance(edit_record, dict) and edit_record:
             ed_mode = str(edit_record.get("mode") or "")
             if ed_mode == "data_cell_propagation_proof":
@@ -326,12 +328,25 @@ def evaluate_completeness_checks(
                 ed_refused = len(edit_record["refused"])
             elif isinstance(edit_record.get("refused"), int):
                 ed_refused = int(edit_record["refused"])
+            if isinstance(edit_record.get("extra_edits"), list):
+                extra_eds = [x for x in edit_record["extra_edits"] if isinstance(x, dict)]
+            if edit_record.get("workorder_completed"):
+                wo_done_str = str(edit_record["workorder_completed"])
         req_count = len(req_svg_edits) if isinstance(req_svg_edits, list) and req_svg_edits else 1
         unmet_edits = list((svg_edit_audit or {}).get("unmet") or [])
+        met_count = int((svg_edit_audit or {}).get("met_count", min(ed_applied, req_count)))
+        if not wo_done_str:
+            wo_done_str = f"{min(met_count, req_count)}/{req_count}"
         svg_audit_ok = True if svg_edit_audit is None else bool(svg_edit_audit.get("ok"))
         ba_ok = (not exports_ran) or before_after_exists
         cp5_ok = (ed_applied >= req_count) and (ed_refused == 0) and ba_ok and svg_audit_ok
-        obs_parts = [f"mode={ed_mode or 'none'}", f"applied={ed_applied}/{req_count}", f"refused={ed_refused}", f"before_after={before_after_exists}"]
+        obs_parts = [f"mode={ed_mode or 'none'}", f"workorder={wo_done_str}", f"refused={ed_refused}", f"before_after={before_after_exists}"]
+        if extra_eds:
+            extra_desc = ", ".join(
+                f"{ex.get('target_id')}.{ex.get('property')}(allowed={ex.get('allowed_by_workorder', False)})"
+                for ex in extra_eds[:4]
+            )
+            obs_parts.append(f"extra_edits={len(extra_eds)} [{extra_desc}]")
         if unmet_edits:
             obs_parts.append(f"unmet({len(unmet_edits)}): " + "; ".join(unmet_edits))
         cp5_chk: dict[str, Any] = {
@@ -343,6 +358,8 @@ def evaluate_completeness_checks(
             "observed": " | ".join(obs_parts),
             "verdict": "pass" if cp5_ok else "fail",
         }
+        if extra_eds:
+            cp5_chk["extra_edits"] = extra_eds
         if unmet_edits:
             cp5_chk["unmet_requirements"] = unmet_edits
         checks.append(cp5_chk)
@@ -411,7 +428,7 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
             },
             None,
         )
-    used_fallback = "DejaVu Sans / sans-serif"
+    used_fallback = "Liberation Sans / DejaVu Sans / sans-serif"
     hc = {
         "element_id": "figure-font",
         "reason": f"font_substitution: requested '{req}' not found; fell back to '{used_fallback}'",
@@ -692,9 +709,18 @@ def write_report_md(
         for rd in resolved_decisions[:6]:
             lines.append(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:100]}")
     if edit_record:
-        lines.append(f"- Edit mode: `{edit_record.get('mode')}` | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
+        wo_done = f" | workorder={edit_record['workorder_completed']}" if edit_record.get("workorder_completed") else ""
+        bp_str = f" | byte_preserving={edit_record['byte_preserving']}" if "byte_preserving" in edit_record else ""
+        lines.append(f"- Edit mode: `{edit_record.get('mode')}`{wo_done}{bp_str} | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
         for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:6]:
             lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r} ({str(ed.get('reason', ''))[:60]})")
+        extra_eds_r = edit_record.get("extra_edits") or []
+        if extra_eds_r:
+            lines.append(f"- Extra edits beyond workorder ({len(extra_eds_r)}):")
+            for ex in extra_eds_r[:4]:
+                lines.append(
+                    f"  - `{ex.get('target_id')}.{ex.get('property')}` ({ex.get('op')}): {str(ex.get('before'))[:25]!r} -> {str(ex.get('after'))[:25]!r} | allowed_by_workorder={ex.get('allowed_by_workorder', False)} | reason={str(ex.get('reason', ''))[:50]}"
+                )
     if not resolved_decisions and not edit_record:
         lines.append("- No overrides or post-build edits required.")
 

@@ -61,6 +61,7 @@ class BoundPanel:
     y_min: float
     y_max: float
     plot_rect: Rect
+    y_ticks: list[float] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +619,28 @@ def _format_sci_label(raw: str) -> str:
     return s
 
 
+_LOWERCASE_SCI_TOKENS = {
+    "ph", "pka", "pkb", "kcat", "km", "ic50", "ec50", "ma", "mv", "ua", "μa",
+    "nm", "um", "μm", "mm", "cm", "kg", "mg", "ug", "μg", "ml", "μl", "mol",
+    "mmol", "min", "sec", "hr", "h", "s", "k", "dg", "dh", "ds", "e-", "h+",
+}
+
+
+def _format_axis_label(raw: str) -> str:
+    """Format an axis title cleanly with proper capitalization & degree symbol (P13)."""
+    s = _format_sci_label(raw)
+    if not s:
+        return ""
+    # Normalize trailing " C" / " degC" after Temperature -> "Temperature (°C)"
+    s = re.sub(r"\b(temperature)\s+(?:deg\s*)?C$", "Temperature (°C)", s, flags=re.IGNORECASE)
+    # Capitalize an ordinary all-lowercase leading word (e.g. "temperature", "time", "catalyst", "current density")
+    parts = s.split(" ", 1)
+    first = parts[0]
+    if first.isalpha() and first.islower() and first.lower() not in _LOWERCASE_SCI_TOKENS and len(first) >= 3:
+        s = first[0].upper() + first[1:] + ((" " + parts[1]) if len(parts) > 1 else "")
+    return s
+
+
 # ---------------------------------------------------------------------------
 # SVG panel renderers (bar and line)
 # ---------------------------------------------------------------------------
@@ -628,6 +651,7 @@ def render_data_panel_svg(
     table: TableData,
     font_family: str = "Arial",
     color_map: Optional[dict[str, str]] = None,
+    axis_override: Optional[tuple[float, float, list[float]]] = None,
 ) -> BoundPanel:
     """Render a publication-grade bar or line chart SVG fragment inside `placed_panel.rect`."""
     pspec = placed_panel.spec
@@ -643,12 +667,12 @@ def render_data_panel_svg(
     err_cols = [_resolve_col_selector(c.strip(), table) for c in err_spec.split(",") if c.strip()] if err_spec else []
 
     title_raw = pspec.title or (
-        f"{_format_sci_label(pspec.unit or y_spec)} by {_format_sci_label(x_col)}"
+        f"{_format_sci_label(pspec.unit or y_spec)} by {_format_axis_label(x_col)}"
         if (pspec.unit or y_spec)
         else placed_panel.title
     )
-    y_axis_label = _format_sci_label(pspec.unit or data_spec.unit or y_cols[0] if y_cols else "")
-    x_axis_label = _format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col)
+    y_axis_label = _format_axis_label(pspec.unit or data_spec.unit or y_cols[0] if y_cols else "")
+    x_axis_label = _format_axis_label(x_col)
 
     # Legend items: categories for single-series bar chart, or series names for multi-series / line chart
     if chart == "bar" and len(y_cols) == 1:
@@ -682,7 +706,15 @@ def render_data_panel_svg(
 
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
-    y_min, y_max, ticks = _nice_axis_bounds(min(all_lo), max(all_hi), include_zero=(chart == "bar"))
+    if (
+        axis_override is not None
+        and axis_override[2]
+        and min(all_lo) >= float(axis_override[0]) - 1e-6
+        and max(all_hi) <= float(axis_override[1]) + 1e-6
+    ):
+        y_min, y_max, ticks = float(axis_override[0]), float(axis_override[1]), list(axis_override[2])
+    else:
+        y_min, y_max, ticks = _nice_axis_bounds(min(all_lo), max(all_hi), include_zero=(chart == "bar"))
     y_span = (y_max - y_min) or 1.0
 
     # Inner geometry inside r — size left margin dynamically from actual Y-tick label width
@@ -1077,7 +1109,105 @@ def render_data_panel_svg(
         y_min=y_min,
         y_max=y_max,
         plot_rect=plot_rect,
+        y_ticks=list(ticks),
     )
+
+
+def build_data_content_map_entries(
+    bound_panels: list[BoundPanel],
+    *,
+    version: str = "v1",
+) -> list[dict[str, Any]]:
+    """Build traceable content_map entries for every plotted bar/point mark AND error bar with exact table row/col/cell provenance."""
+    entries: list[dict[str, Any]] = []
+    for bp in bound_panels or []:
+        tbl = bp.table
+        dspec = bp.data_spec
+        pspec = bp.panel.spec
+        ltr = bp.panel.letter
+        fname = tbl.path.name if tbl.path else dspec.file
+        sheet = tbl.sheet_name or ""
+
+        x_col = _resolve_col_selector(pspec.x or dspec.key, tbl)
+        raw_ys = [c.strip() for c in (pspec.y or dspec.value or "").split(",") if c.strip()]
+        y_cols = [_resolve_col_selector(c, tbl) for c in raw_ys if _resolve_col_selector(c, tbl)]
+        if not y_cols and len(tbl.columns) >= 2:
+            y_cols = [tbl.columns[1]]
+        raw_errs = [c.strip() for c in (pspec.err or dspec.err or "").split(",") if c.strip()]
+        err_cols = [_resolve_col_selector(c, tbl) for c in raw_errs if _resolve_col_selector(c, tbl)]
+        is_multi = (pspec.chart != "bar") or (len(y_cols) > 1)
+
+        for r_i, row in enumerate(tbl.rows):
+            row_idx = str(row.get("_row_idx") or (r_i + 1))
+            key_val = str(row.get(x_col, "")).strip()
+            cref_row = tbl.cell_refs[r_i] if r_i < len(tbl.cell_refs) else {}
+            key_cell = cref_row.get(x_col, "")
+            loc_prefix = f"{fname}!{sheet}" if sheet else fname
+
+            for s_i, yc in enumerate(y_cols):
+                val_str = str(row.get(yc, "")).strip()
+                if _parse_float(val_str) is None:
+                    continue
+                val_cell = cref_row.get(yc, "")
+                ec = err_cols[s_i] if s_i < len(err_cols) else ""
+                err_str = str(row.get(ec, "")).strip() if ec else ""
+                err_val = _parse_float(err_str) if err_str else None
+                err_cell = cref_row.get(ec, "") if ec else ""
+
+                mark_id = f"mark-{ltr}-s{s_i}-r{row_idx}" if is_multi else f"mark-{ltr}-r{row_idx}"
+                cell_note = f" cell={val_cell}" if val_cell else ""
+                err_note = f", {ec}=±{err_str}" + (f" ({err_cell})" if err_cell else "") if (ec and err_val is not None) else ""
+                m_entry: dict[str, Any] = {
+                    "id": mark_id,
+                    "kind": "data_mark",
+                    "panel": ltr,
+                    "label": f"{key_val}: {yc}={val_str}" + (f" ± {err_str}" if (ec and err_val is not None) else ""),
+                    "source_id": f"{tbl.data_id}:r{row_idx}",
+                    "source_file": fname,
+                    "table_row": int(row_idx) if row_idx.isdigit() else row_idx,
+                    "key_col": x_col,
+                    "key_value": key_val,
+                    "value_col": yc,
+                    "value": val_str,
+                    "locator": f"{loc_prefix} row {row_idx} ({x_col}={key_val}, {yc}={val_str}{cell_note}{err_note})",
+                    "version": version,
+                }
+                if sheet:
+                    m_entry["sheet"] = sheet
+                if key_cell:
+                    m_entry["key_cell"] = key_cell
+                if val_cell:
+                    m_entry["value_cell"] = val_cell
+                if ec and err_val is not None:
+                    m_entry["err_col"] = ec
+                    m_entry["err_value"] = err_str
+                    if err_cell:
+                        m_entry["err_cell"] = err_cell
+                entries.append(m_entry)
+
+                if ec and err_val is not None and err_val > 0:
+                    eb_entry: dict[str, Any] = {
+                        "id": f"err-{mark_id}",
+                        "kind": "error_bar",
+                        "panel": ltr,
+                        "label": f"{key_val} error bar ({ec}=±{err_str})",
+                        "source_id": f"{tbl.data_id}:r{row_idx}",
+                        "source_file": fname,
+                        "table_row": int(row_idx) if row_idx.isdigit() else row_idx,
+                        "key_col": x_col,
+                        "key_value": key_val,
+                        "value_col": yc,
+                        "err_col": ec,
+                        "err_value": err_str,
+                        "locator": f"{loc_prefix} row {row_idx} ({x_col}={key_val}, {ec}=±{err_str}" + (f" cell={err_cell}" if err_cell else "") + ")",
+                        "version": version,
+                    }
+                    if sheet:
+                        eb_entry["sheet"] = sheet
+                    if err_cell:
+                        eb_entry["err_cell"] = err_cell
+                    entries.append(eb_entry)
+    return entries
 
 
 def _tint_hex(hex_col: str, ratio: float = 0.84) -> str:
@@ -1166,6 +1296,7 @@ def build_data_panels(
     input_dir: Optional[Path] = None,
     work_dir: Optional[Path] = None,
     table_overrides: Optional[dict[str, TableData]] = None,
+    axis_overrides: Optional[dict[str, tuple[float, float, list[float]]]] = None,
 ) -> tuple[dict[str, str], list[BoundPanel], list[str]]:
     """Load tables for all ledger directives/panels, apply map=fill to nodes, and render panel SVGs.
 
@@ -1198,7 +1329,8 @@ def build_data_panels(
                 value_hint=dspec.value,
             )
         table = tables_cache[dspec.id]
-        bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family)
+        ax_ov = (axis_overrides or {}).get(pp.spec.id)
+        bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family, axis_override=ax_ov)
         extra_svgs[pp.spec.id] = bp.svg_fragment
         bound.append(bp)
 
@@ -1517,28 +1649,122 @@ def extract_error_bar_endpoints(
     return out
 
 
+def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
+    """Break a raw workorder edit_request into edit/protect/other clauses plus numeric old/new hints."""
+    if isinstance(raw_er, dict):
+        desc = " ".join(str(v) for v in raw_er.values() if isinstance(v, str)).strip()
+        er_str = desc
+    elif isinstance(raw_er, str):
+        er_str = raw_er.strip()
+    else:
+        return {"raw_text": "", "clauses": [], "old_value_hint": None, "new_value_hint": None}
+
+    if not er_str:
+        return {"raw_text": "", "clauses": [], "old_value_hint": None, "new_value_hint": None}
+
+    keep_patterns = (
+        r"(?:while\s+|and\s+)?(?:keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing)|leav(?:e|ing))\b(?:(?!\.(?:\s|$))[^;\n])*?(?:unchanged|intact|constant|fixed|as[- ]?is|same|unmodified)",
+        r"(?:保持|保留|维持|其余|其他)[^。；;\n]*?(?:不变|原样|一致|相同|原值)",
+        r"(?:(?!\.(?:\s|$))[^;。\n])*?(?:remain(?:s|ing)?\s+unchanged|stay(?:s)?\s+unchanged)",
+    )
+    keep_spans: list[tuple[int, int]] = []
+    for kp in keep_patterns:
+        for km in re.finditer(kp, er_str, flags=re.IGNORECASE):
+            keep_spans.append((km.start(), km.end()))
+
+    # Split into readable clauses on sentence / semicolon / while-keep boundaries
+    raw_parts = [p.strip() for p in re.split(r"(?:[;。]|(?=\bwhile\s+(?:keep|retain|preserv|leav))|(?=(?:其余|其他|并保持|且保持)))", er_str, flags=re.IGNORECASE) if p and p.strip()]
+    clauses: list[dict[str, Any]] = []
+    for part in raw_parts:
+        is_prot = bool(
+            re.search(r"(?:keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing)|leav(?:e|ing)|remain(?:s|ing)?\s+unchanged|保持|保留|维持|其余|其他).*(?:unchanged|intact|constant|fixed|as[- ]?is|same|unmodified|不变|原样|一致|相同|原值)", part, re.IGNORECASE)
+        )
+        is_edit = bool(
+            not is_prot
+            and re.search(r"(?:change|update|modify|set|edit|alter|replace|adjust|from\s+-?\d+(?:\.\d+)?\s+to|改为|修改为|更新为|调整为|设为|变为|改成|换成|->|→|=>)", part, re.IGNORECASE)
+        )
+        clauses.append({
+            "kind": "protect" if is_prot else ("edit" if is_edit else "other"),
+            "text": part,
+        })
+
+    old_val: Optional[float] = None
+    new_val: Optional[float] = None
+    m_pair = re.search(
+        r"(?:from|从|由)\s*(-?\d+(?:\.\d+)?)\s*(?:to|改为|修改为|更新为|调整为|变为|改成|换成|->|→|=>)\s*(-?\d+(?:\.\d+)?)",
+        er_str,
+        flags=re.IGNORECASE,
+    )
+    if m_pair:
+        old_val = _parse_float(m_pair.group(1))
+        new_val = _parse_float(m_pair.group(2))
+    else:
+        m_arrow = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:->|→|=>)\s*(-?\d+(?:\.\d+)?)", er_str)
+        if m_arrow:
+            old_val = _parse_float(m_arrow.group(1))
+            new_val = _parse_float(m_arrow.group(2))
+    if new_val is None:
+        val_matches = list(
+            re.finditer(
+                r"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|to|->|→|=>|=)\s*(-?\d+(?:\.\d+)?)",
+                er_str,
+                flags=re.IGNORECASE,
+            )
+        )
+        if val_matches:
+            new_val = _parse_float(val_matches[-1].group(1))
+
+    return {
+        "raw_text": er_str,
+        "clauses": clauses,
+        "keep_spans": keep_spans,
+        "old_value_hint": old_val,
+        "new_value_hint": new_val,
+    }
+
+
 def resolve_data_edit_request(
     workorder: dict[str, Any],
     bound_panels: list[BoundPanel],
 ) -> dict[str, Any]:
-    """Resolve exact table, row key (longest-first boundary match), value column, and requested new value.
+    """Resolve exact table, row key (longest-first boundary match), column, old/new values, and protected rows.
 
-    Never lets a short row key (e.g. 'M') match inside a longer key ('M/30N'), and handles both
-    English and Chinese workorders plus explicit dict edit requests.
+    Separately parses edit target, old value, new value, and unchanged/protected rows from each clause,
+    never lets a short row key match inside a longer key, and accurately flags genuine multi-target ambiguity.
     """
     raw_er = workorder.get("edit_request")
     if not raw_er or not bound_panels:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "old_value": None, "old_value_source": "", "new_value": None,
+            "protected_rows": [], "candidate_targets": [], "clauses": [],
+            "raw_text": "", "error": "",
+        }
 
     bp0 = bound_panels[0]
     x_col0 = _resolve_col_selector(bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else ""), bp0.table)
     y_cols0 = [_resolve_col_selector(c.strip(), bp0.table) for c in (bp0.panel.spec.y or bp0.data_spec.value).split(",") if c.strip()]
     row_keys = [rw.get(x_col0, "").strip() for rw in bp0.table.rows if rw.get(x_col0, "").strip()]
 
+    def _lookup_table_old(rk: Optional[str], cname: Optional[str]) -> Optional[float]:
+        if not rk or not cname:
+            return None
+        for rw in bp0.table.rows:
+            if rw.get(x_col0, "").strip() == rk:
+                return _parse_float(rw.get(cname, ""))
+        return None
+
     # Structured dict form
     if isinstance(raw_er, dict):
         er_row = raw_er.get("row") or raw_er.get("row_key") or raw_er.get("catalyst") or raw_er.get("key") or raw_er.get("sample")
         er_col = raw_er.get("column") or raw_er.get("col") or raw_er.get("field")
+        er_old: Optional[float] = None
+        for k_o in ("old_value", "before", "from"):
+            if raw_er.get(k_o) is not None:
+                fv = _parse_float(str(raw_er[k_o]))
+                if fv is not None:
+                    er_old = fv
+                    break
         er_new: Optional[float] = None
         for k_v in ("new_value", "after", "value", "updated_value", "to"):
             if raw_er.get(k_v) is not None:
@@ -1546,27 +1772,55 @@ def resolve_data_edit_request(
                 if fv is not None:
                     er_new = fv
                     break
+        raw_prot = raw_er.get("protected_rows") or raw_er.get("keep_unchanged") or []
+        prot_list = [str(x).strip() for x in raw_prot if str(x).strip()] if isinstance(raw_prot, list) else []
         if er_row is not None:
             rk_s = str(er_row).strip()
+            col_res = _resolve_col_selector(str(er_col), bp0.table) if er_col else (y_cols0[0] if y_cols0 else None)
             if rk_s not in row_keys:
                 return {
-                    "has_request": True, "row_key": rk_s, "col_name": str(er_col) if er_col else (y_cols0[0] if y_cols0 else None),
-                    "new_value": er_new, "error": f"requested row_key {rk_s!r} not found in table keys {row_keys}",
+                    "has_request": True, "row_key": rk_s, "col_name": col_res,
+                    "old_value": er_old, "old_value_source": "clause" if er_old is not None else "",
+                    "new_value": er_new, "protected_rows": prot_list, "candidate_targets": [rk_s],
+                    "clauses": [{"kind": "edit", "text": json.dumps(raw_er, ensure_ascii=False)}],
+                    "raw_text": json.dumps(raw_er, ensure_ascii=False),
+                    "error": f"requested row_key {rk_s!r} not found in table keys {row_keys}",
                 }
+            old_src = "clause" if er_old is not None else "table"
+            if er_old is None:
+                er_old = _lookup_table_old(rk_s, col_res)
             return {
-                "has_request": True, "row_key": rk_s,
-                "col_name": _resolve_col_selector(str(er_col), bp0.table) if er_col else (y_cols0[0] if y_cols0 else None),
-                "new_value": er_new, "error": "",
+                "has_request": True, "row_key": rk_s, "col_name": col_res,
+                "old_value": er_old, "old_value_source": old_src if er_old is not None else "",
+                "new_value": er_new, "protected_rows": prot_list, "candidate_targets": [rk_s],
+                "clauses": [{"kind": "edit", "text": json.dumps(raw_er, ensure_ascii=False)}],
+                "raw_text": json.dumps(raw_er, ensure_ascii=False), "error": "",
             }
         # Dict without explicit row key (e.g. schematic rename edit_request) -> check if it has description/text
         desc = " ".join(str(v) for v in raw_er.values() if isinstance(v, str))
         if not desc:
-            return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+            return {
+                "has_request": False, "row_key": None, "col_name": None,
+                "old_value": None, "old_value_source": "", "new_value": None,
+                "protected_rows": [], "candidate_targets": [], "clauses": [],
+                "raw_text": "", "error": "",
+            }
         er_str = desc
     elif isinstance(raw_er, str):
         er_str = raw_er.strip()
     else:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "old_value": None, "old_value_source": "", "new_value": None,
+            "protected_rows": [], "candidate_targets": [], "clauses": [],
+            "raw_text": "", "error": "",
+        }
+
+    clause_info = parse_edit_request_clauses(er_str)
+    clauses_out = list(clause_info["clauses"])
+    keep_clause_spans = list(clause_info["keep_spans"])
+    er_old = clause_info["old_value_hint"]
+    er_new = clause_info["new_value_hint"]
 
     # Longest-first boundary-safe matching so longer composite keys claim their span before short prefixes!
     matched_spans: list[tuple[int, int, str]] = []
@@ -1583,18 +1837,6 @@ def resolve_data_edit_request(
     for _, _, kv in sorted(matched_spans, key=lambda t: t[0]):
         if kv not in matched_keys:
             matched_keys.append(kv)
-
-    # Parse requested new numeric value across both English and Chinese edit verbs
-    er_new = None
-    val_matches = list(
-        re.finditer(
-            r"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|to|->|→|=>|=)\s*(-?\d+(?:\.\d+)?)",
-            er_str,
-            flags=re.IGNORECASE,
-        )
-    )
-    if val_matches:
-        er_new = _parse_float(val_matches[-1].group(1))
 
     # Optional explicit column mention (longest-first boundary match)
     er_col: Optional[str] = None
@@ -1614,38 +1856,109 @@ def resolve_data_edit_request(
         or re.search(r"(?:value|cell|row|bar|ratio|table|propagat|改为|更新为|比值|数据|表格)", er_str, re.IGNORECASE)
     )
     if not is_data_edit_str:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
-
-    if len(matched_keys) > 1:
-        # Check whether one key is explicitly the edited target (immediately before/near the edit verb or value)
-        # while another is mentioned as "keep X unchanged / 纯X保持..."
-        keep_keys: set[str] = set()
-        for s0, e0, kv in matched_spans:
-            after_ctx = er_str[e0 : min(len(er_str), e0 + 18)]
-            before_ctx = er_str[max(0, s0 - 16) : s0]
-            if re.search(r"(?:保持|不变|unchanged|keep|retain|remains)", after_ctx + " " + before_ctx, re.IGNORECASE):
-                keep_keys.add(kv)
-        edit_cands = [k for k in matched_keys if k not in keep_keys]
-        if len(edit_cands) == 1:
-            matched_keys = edit_cands
-        else:
-            return {
-                "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
-                "error": f"ambiguous data edit_request matches multiple row keys: {matched_keys}",
-            }
-
-    if not matched_keys:
         return {
-            "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
-            "error": f"data edit_request {er_str!r} did not resolve to any exact row key in {row_keys}",
+            "has_request": False, "row_key": None, "col_name": None,
+            "old_value": None, "old_value_source": "", "new_value": None,
+            "protected_rows": [], "candidate_targets": [], "clauses": clauses_out,
+            "raw_text": er_str, "error": "",
+        }
+
+    # Partition every matched row key into protected (keep unchanged) vs active edit candidates
+    keep_keys: set[str] = set()
+    for s0, e0, kv in matched_spans:
+        if any(ks <= s0 and e0 <= ke for ks, ke in keep_clause_spans):
+            keep_keys.add(kv)
+            continue
+        after_ctx = er_str[e0 : min(len(er_str), e0 + 20)]
+        before_ctx = er_str[max(0, s0 - 18) : s0]
+        if re.search(r"(?:保持|不变|unchanged|keep|retain|remains)", after_ctx + " " + before_ctx, re.IGNORECASE):
+            keep_keys.add(kv)
+
+    protected_rows = [k for k in matched_keys if k in keep_keys]
+    edit_cands = [k for k in matched_keys if k not in keep_keys]
+
+    # Attach matched keys onto each parsed clause for auditability in work/edit_request_parse.json
+    for cl in clauses_out:
+        ctext = cl["text"]
+        cl["keys"] = [k for k in matched_keys if re.search(rf"(?<![A-Za-z0-9/_.\-]){re.escape(k)}(?![A-Za-z0-9/_.\-])", ctext)]
+
+    if len(edit_cands) == 1:
+        resolved_key = edit_cands[0]
+        old_src = "clause" if er_old is not None else "table"
+        if er_old is None:
+            er_old = _lookup_table_old(resolved_key, er_col)
+        return {
+            "has_request": True,
+            "row_key": resolved_key,
+            "col_name": er_col,
+            "old_value": er_old,
+            "old_value_source": old_src if er_old is not None else "",
+            "new_value": er_new,
+            "protected_rows": protected_rows,
+            "candidate_targets": edit_cands,
+            "clauses": clauses_out,
+            "raw_text": er_str,
+            "error": "",
+        }
+
+    if len(edit_cands) > 1:
+        # Check if exactly one non-protected key sits inside an active edit action clause ("change/update X from A to B")
+        active_spans: list[tuple[int, int]] = []
+        for ac_pat in (
+            r"(?:change|update|modify|set|edit|alter|replace|adjust|将|把)\b(?:(?!\.(?:\s|$))[^;。\n])*?(?:from\s+-?\d+(?:\.\d+)?\s+to|改为|修改为|更新为|调整为|变为|->|→)\s*-?\d+(?:\.\d+)?",
+        ):
+            for am in re.finditer(ac_pat, er_str, flags=re.IGNORECASE):
+                active_spans.append((am.start(), am.end()))
+        active_keys: list[str] = []
+        for s0, e0, kv in matched_spans:
+            if kv not in keep_keys and any(as0 <= s0 and e0 <= ae0 for as0, ae0 in active_spans):
+                if kv not in active_keys:
+                    active_keys.append(kv)
+        if len(active_keys) == 1:
+            resolved_key = active_keys[0]
+            old_src = "clause" if er_old is not None else "table"
+            if er_old is None:
+                er_old = _lookup_table_old(resolved_key, er_col)
+            return {
+                "has_request": True,
+                "row_key": resolved_key,
+                "col_name": er_col,
+                "old_value": er_old,
+                "old_value_source": old_src if er_old is not None else "",
+                "new_value": er_new,
+                "protected_rows": protected_rows,
+                "candidate_targets": active_keys,
+                "clauses": clauses_out,
+                "raw_text": er_str,
+                "error": "",
+            }
+        amb_keys = active_keys if len(active_keys) > 1 else edit_cands
+        return {
+            "has_request": True,
+            "row_key": None,
+            "col_name": er_col,
+            "old_value": er_old,
+            "old_value_source": "clause" if er_old is not None else "",
+            "new_value": er_new,
+            "protected_rows": protected_rows,
+            "candidate_targets": amb_keys,
+            "clauses": clauses_out,
+            "raw_text": er_str,
+            "error": f"ambiguous data edit_request matches multiple row keys: {amb_keys}",
         }
 
     return {
         "has_request": True,
-        "row_key": matched_keys[0],
+        "row_key": None,
         "col_name": er_col,
+        "old_value": er_old,
+        "old_value_source": "clause" if er_old is not None else "",
         "new_value": er_new,
-        "error": "",
+        "protected_rows": protected_rows,
+        "candidate_targets": [],
+        "clauses": clauses_out,
+        "raw_text": er_str,
+        "error": f"data edit_request {er_str!r} did not resolve to any exact row key in {row_keys}",
     }
 
 
@@ -2087,14 +2400,18 @@ def run_propagation_proof(
     geo_before = extract_geometry_values(svg_before, panel_letter=target_bp.panel.letter)
     err_before = extract_error_bar_endpoints(svg_before, panel_letter=target_bp.panel.letter)
 
-    # Mutate ONE cell on an isolated copy of the table (preserving its paired error column cell)
+    # Mutate ONE cell on an isolated copy of the table (preserving its paired error column cell).
+    # Preserve the v1 axis range whenever the updated values still fit inside it so unchanged bars
+    # keep identical SVG pixel geometry across v1 -> v2_data_update.
     mut_table = copy.deepcopy(target_bp.table)
     mut_table.rows[target_row_idx][use_col] = str(use_new)
+    v1_axes = {b.panel.spec.id: (b.y_min, b.y_max, list(b.y_ticks)) for b in base_bound if b.y_ticks}
     mut_svgs, mut_bound, mut_errs = build_data_panels(
         layout_base,
         input_dir=input_dir,
         work_dir=work_dir,
         table_overrides={target_bp.data_spec.id: mut_table},
+        axis_overrides=v1_axes,
     )
     if mut_errs:
         return {

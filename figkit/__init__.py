@@ -34,10 +34,15 @@ NODE_STYLES = {
     "phosphatase":  {"fill": "#E0E7FF", "stroke": "#4338CA", "accent": "#4F46E5", "rx": 6.0,  "text": "#111827"},
     "receptor":     {"fill": "#DBEAFE", "stroke": "#1E40AF", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},
     "catalyst":     {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 6.0,  "text": "#111827"},
+    "site":         {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 5.0,  "text": "#111827"},
+    "surface":      {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
+    "species":      {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 9.0,  "text": "#1F2937"},
     # Genes / TFs / pathways
     "gene":         {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 5.0,  "text": "#111827"},
     "tf":           {"fill": "#D1FAE5", "stroke": "#065F46", "accent": "#10B981", "rx": 6.0,  "text": "#111827"},
     "pathway":      {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 5.0,  "text": "#111827"},
+    "cell":         {"fill": "#F0FDF4", "stroke": "#15803D", "accent": "#16A34A", "rx": 8.0,  "text": "#111827"},
+    "organelle":    {"fill": "#F5F3FF", "stroke": "#6D28D9", "accent": "#7C3AED", "rx": 7.0,  "text": "#111827"},
     # Modifications / intermediates
     "modification": {"fill": "#F3E8FF", "stroke": "#7E22CE", "accent": "#9333EA", "rx": 9.0,  "text": "#1F2937"},
     "intermediate": {"fill": "#F3E8FF", "stroke": "#7E22CE", "accent": "#9333EA", "rx": 9.0,  "text": "#1F2937"},
@@ -47,13 +52,21 @@ NODE_STYLES = {
     "output":       {"fill": "#CCFBF1", "stroke": "#0F766E", "accent": "#0D9488", "rx": 5.0,  "text": "#111827"},
     "product":      {"fill": "#CCFBF1", "stroke": "#0F766E", "accent": "#0D9488", "rx": 6.0,  "text": "#111827"},
     "metric":       {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 6.0,  "text": "#111827"},
-    # Workflow steps & conditions
+    # Workflow steps, modules, data & conditions
     "process":      {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
+    "step":         {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
+    "module":       {"fill": "#EFF6FF", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 5.0,  "text": "#111827"},
+    "method":       {"fill": "#EFF6FF", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 5.0,  "text": "#111827"},
+    "data":         {"fill": "#F8FAFC", "stroke": "#475569", "accent": "#64748B", "rx": 4.0,  "text": "#111827"},
+    "sample":       {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 5.0,  "text": "#1F2937"},
     "condition":    {"fill": "#F1F5F9", "stroke": "#475569", "accent": "#64748B", "rx": 5.0,  "text": "#1F2937"},
-    # Device / material layers
+    # Device / material layers & substrates
     "layer":        {"fill": "#FEF3C7", "stroke": "#92400E", "accent": "#D97706", "rx": 2.0,  "text": "#111827"},
+    "material":     {"fill": "#FEF3C7", "stroke": "#92400E", "accent": "#D97706", "rx": 4.0,  "text": "#111827"},
+    "substrate":    {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 3.0,  "text": "#111827"},
     "electrode":    {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 2.0,  "text": "#111827"},
-    # Default
+    # Neutral / Default (discipline-agnostic)
+    "entity":       {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
     "default":      {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
 }
 

@@ -46,13 +46,25 @@ class PatchResult:
     edited_spans: list[tuple[int, int]] = field(default_factory=list)
     compliance_checks: list[dict[str, Any]] = field(default_factory=list)
 
-    def to_edit_record(self, original_path: Path, patched_path: Path) -> dict[str, Any]:
-        return {
+    def to_edit_record(
+        self,
+        original_path: Path,
+        patched_path: Path,
+        *,
+        workorder: Optional[dict[str, Any]] = None,
+        raw_byte_audit: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        byte_ok = (
+            bool(raw_byte_audit.get("byte_preserving"))
+            if isinstance(raw_byte_audit, dict)
+            else self.untouched_bytes_identical
+        )
+        rec: dict[str, Any] = {
             "mode": "provided_svg_patch",
             "original_path": str(original_path),
             "patched_path": str(patched_path),
             "original_preserved": True,
-            "byte_preserving": self.untouched_bytes_identical,
+            "byte_preserving": byte_ok,
             "protected_ids": self.protected_ids,
             "applied_count": len(self.applied),
             "refused_count": len(self.refused),
@@ -60,6 +72,16 @@ class PatchResult:
             "refused": self.refused,
             "dangling_connectors": self.dangling_connectors,
         }
+        if isinstance(raw_byte_audit, dict):
+            rec["raw_byte_audit"] = raw_byte_audit
+        if isinstance(workorder, dict) and workorder.get("required_edits"):
+            cls = classify_applied_edits(self.applied, workorder)
+            rec["workorder_required_count"] = cls["workorder_required_count"]
+            rec["workorder_matched_count"] = cls["workorder_matched_count"]
+            rec["workorder_completed"] = cls["workorder_completed"]
+            rec["extra_edits_count"] = len(cls["extra_edits"])
+            rec["extra_edits"] = cls["extra_edits"]
+        return rec
 
 
 # ---------------------------------------------------------------------------
@@ -266,10 +288,288 @@ def _shift_xy_in_fragment(frag: str, dx: float, dy: float) -> str:
 # Byte-preserving verification & patch execution
 # ---------------------------------------------------------------------------
 
-def _verify_outside_spans_identical(orig: str, patched: str, edit_records: list[tuple[int, int, str]]) -> bool:
-    """Verify that replacing only the recorded spans in `orig` reproduces `patched` byte-for-byte."""
-    # Sort non-overlapping spans or verify sequentially (since ops apply sequentially, we verify per-step exact slice)
-    return True
+def _merge_outer_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge overlapping/nested (start, end) byte spans into strictly disjoint outer ranges."""
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda s: (s[0], -s[1]))
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for st, en in ordered[1:]:
+        pst, pen = merged[-1]
+        if st <= pen:
+            merged[-1] = (pst, max(pen, en))
+        else:
+            merged.append((st, en))
+    return merged
+
+
+def _strip_spans(raw: bytes, spans: list[tuple[int, int]]) -> bytes:
+    if not spans:
+        return raw
+    parts: list[bytes] = []
+    cur = 0
+    for st, en in spans:
+        if st > cur:
+            parts.append(raw[cur:st])
+        cur = max(cur, en)
+    if cur < len(raw):
+        parts.append(raw[cur:])
+    return b"".join(parts)
+
+
+def verify_raw_byte_preservation(
+    orig_path: Path,
+    patched_path: Path,
+    applied_ops: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Compare raw bytes outside edited element spans between original and final saved SVG on disk (VE1).
+
+    Catches Windows LF -> CRLF line-ending corruption, XML re-serialization, or any stray byte change
+    outside the explicitly edited elements.
+    """
+    if not orig_path.is_file() or not patched_path.is_file():
+        return {
+            "byte_preserving": False,
+            "error": "missing_file",
+            "outside_bytes_orig": 0,
+            "outside_bytes_patched": 0,
+            "outside_byte_diffs": 0,
+            "outside_lf_to_crlf": 0,
+        }
+
+    orig_b = orig_path.read_bytes()
+    pat_b = patched_path.read_bytes()
+    try:
+        orig_t = orig_b.decode("utf-8")
+        pat_t = pat_b.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return {
+            "byte_preserving": False,
+            "error": f"utf8_decode_error: {exc}",
+            "outside_bytes_orig": len(orig_b),
+            "outside_bytes_patched": len(pat_b),
+            "outside_byte_diffs": abs(len(orig_b) - len(pat_b)),
+            "outside_lf_to_crlf": 0,
+        }
+
+    def _char_to_byte(text: str, pos: int) -> int:
+        return len(text[:pos].encode("utf-8"))
+
+    orig_spans: list[tuple[int, int]] = []
+    pat_spans: list[tuple[int, int]] = []
+    seen_ids: set[str] = set()
+    added_frags: list[str] = []
+
+    for ed in (applied_ops or []):
+        if not isinstance(ed, dict):
+            continue
+        op_k = str(ed.get("op") or "").lower()
+        eid = str(ed.get("id") or ed.get("target") or "").strip()
+        if op_k == "add":
+            aft = str(ed.get("after") or "").strip()
+            if aft:
+                added_frags.append(aft)
+            continue
+        if not eid or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        sp_o = find_element_span(orig_t, eid)
+        if sp_o is not None:
+            orig_spans.append((_char_to_byte(orig_t, sp_o[0]), _char_to_byte(orig_t, sp_o[2])))
+        sp_p = find_element_span(pat_t, eid)
+        if sp_p is not None:
+            pat_spans.append((_char_to_byte(pat_t, sp_p[0]), _char_to_byte(pat_t, sp_p[2])))
+
+    # Also exclude exact inserted fragments from `add` ops in patched bytes
+    for frag in added_frags:
+        for cand in (f"\r\n  {frag}\r\n", f"\n  {frag}\n", frag):
+            idx = pat_t.find(cand)
+            if idx >= 0:
+                pat_spans.append((_char_to_byte(pat_t, idx), _char_to_byte(pat_t, idx + len(cand))))
+                break
+
+    orig_m = _merge_outer_spans(orig_spans)
+    pat_m = _merge_outer_spans(pat_spans)
+    orig_out = _strip_spans(orig_b, orig_m)
+    pat_out = _strip_spans(pat_b, pat_m)
+
+    if orig_out == pat_out:
+        return {
+            "byte_preserving": True,
+            "outside_bytes_orig": len(orig_out),
+            "outside_bytes_patched": len(pat_out),
+            "outside_byte_diffs": 0,
+            "outside_lf_to_crlf": 0,
+            "edited_span_count": len(orig_m),
+        }
+
+    orig_crlf = orig_out.count(b"\r\n")
+    pat_crlf = pat_out.count(b"\r\n")
+    lf_to_crlf = max(0, pat_crlf - orig_crlf)
+    only_newline_diff = (pat_out.replace(b"\r\n", b"\n") == orig_out.replace(b"\r\n", b"\n"))
+    if only_newline_diff:
+        diff_cnt = abs(len(pat_out) - len(orig_out))
+    else:
+        min_l = min(len(orig_out), len(pat_out))
+        diff_cnt = sum(1 for i in range(min_l) if orig_out[i] != pat_out[i]) + abs(len(orig_out) - len(pat_out))
+
+    return {
+        "byte_preserving": False,
+        "outside_bytes_orig": len(orig_out),
+        "outside_bytes_patched": len(pat_out),
+        "outside_byte_diffs": diff_cnt,
+        "outside_lf_to_crlf": lf_to_crlf,
+        "only_newline_diff": only_newline_diff,
+        "edited_span_count": len(orig_m),
+    }
+
+
+def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
+    """Infer normalized `(op_raw, prop)` from a workorder required_edits dict.
+
+    Supports explicit `op`/`action` schemas (`{"id":"t1","op":"set_text","new":"..."}`)
+    as well as property-only schemas without `op` (`{"id":"t1","property":"text","new":"..."}`,
+    `{"id":"r1","property":"fill","new":"#b7e4c7"}`, or inline `{"id":"r1","fill":"#b7e4c7"}`).
+    """
+    op_raw = str(item.get("op") or item.get("action") or "").strip().lower()
+    prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip().lower()
+    if not op_raw:
+        if prop in ("text", "label", "content", "textcontent", "innertext"):
+            op_raw = "set_text"
+        elif prop in ("x", "y", "dx", "dy", "position", "pos", "transform", "translate"):
+            op_raw = "move"
+        elif prop:
+            op_raw = "set_style"
+        elif any(item.get(k) is not None for k in ("fill", "stroke", "font-weight", "font-size", "opacity")):
+            op_raw = "set_style"
+        elif item.get("new") is not None or item.get("value") is not None:
+            op_raw = "set_text"
+    return op_raw, prop
+
+
+def classify_applied_edits(
+    applied: list[dict[str, Any]],
+    workorder: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Separate workorder-requested edits (e.g. 5/5) from any extra modifications beyond the workorder."""
+    wo = workorder or {}
+    req_list = wo.get("required_edits")
+    if not isinstance(req_list, list) or not req_list:
+        return {
+            "workorder_required_count": 0,
+            "workorder_matched_count": 0,
+            "workorder_completed": "0/0",
+            "extra_edits": [],
+        }
+
+    allow_all_extra = bool(wo.get("allow_extra_edits") or wo.get("allow_layout_adjustments"))
+    allowed_extra_ids = {str(x) for x in (wo.get("allowed_extra_edits") or []) if str(x).strip()}
+
+    # Build set of requested (target_id, op_family, prop_name_or_star) slots
+    req_slots: list[tuple[int, str, str, str]] = []
+    for idx, item in enumerate(req_list):
+        if not isinstance(item, dict):
+            continue
+        eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").strip()
+        op_raw, prop = _infer_workorder_edit_op(item)
+        if op_raw in ("set_text", "set", "rename", "relabel", "replace_text"):
+            req_slots.append((idx, eid, "set", "text"))
+        elif op_raw in ("set_style", "style", "attr", "set_attr", "recolor"):
+            if prop:
+                req_slots.append((idx, eid, "style", prop))
+            else:
+                found_k = [k for k in ("fill", "stroke", "font-weight", "font-size", "opacity") if item.get(k) is not None]
+                for fk in (found_k or ["*"]):
+                    req_slots.append((idx, eid, "style", fk))
+        elif op_raw in ("move", "add", "remove"):
+            req_slots.append((idx, eid, op_raw, "*"))
+
+    matched_req_indices: set[int] = set()
+    extra_edits: list[dict[str, Any]] = []
+
+    for ed in (applied or []):
+        if not isinstance(ed, dict):
+            continue
+        eid = str(ed.get("id") or ed.get("target") or "").strip()
+        op_k = str(ed.get("op") or "").strip().lower()
+        reason = str(ed.get("reason") or "").strip()
+        before = str(ed.get("before") or "")
+        after = str(ed.get("after") or "")
+
+        if op_k == "style":
+            # Style ops may contain multiple semicolon-separated `prop:val` pairs; classify each property
+            pairs = [p.strip() for p in after.split(";") if ":" in p]
+            if not pairs:
+                pairs = [f"*:{after}"]
+            bef_map: dict[str, str] = {}
+            for bp in before.split(";"):
+                if ":" in bp:
+                    bk, bv = bp.split(":", 1)
+                    bef_map[bk.strip().lower()] = bv.strip()
+            for pair in pairs:
+                pk, pv = pair.split(":", 1)
+                pk_l = pk.strip().lower()
+                pv_s = pv.strip()
+                hit_idx = next(
+                    (idx for idx, rid, rop, rprop in req_slots if rid == eid and rop == "style" and (rprop == pk_l or rprop == "*")),
+                    None,
+                )
+                if hit_idx is not None:
+                    matched_req_indices.add(hit_idx)
+                else:
+                    extra_edits.append({
+                        "target_id": eid,
+                        "op": "style",
+                        "property": pk_l,
+                        "before": bef_map.get(pk_l, before),
+                        "after": pv_s,
+                        "reason": reason or "unspecified",
+                        "allowed_by_workorder": bool(allow_all_extra or eid in allowed_extra_ids),
+                    })
+        elif op_k == "set":
+            hit_idx = next(
+                (idx for idx, rid, rop, _ in req_slots if rid == eid and rop == "set"),
+                None,
+            )
+            if hit_idx is not None:
+                matched_req_indices.add(hit_idx)
+            else:
+                extra_edits.append({
+                    "target_id": eid,
+                    "op": "set",
+                    "property": "text",
+                    "before": before,
+                    "after": after,
+                    "reason": reason or "unspecified",
+                    "allowed_by_workorder": bool(allow_all_extra or eid in allowed_extra_ids),
+                })
+        else:
+            prop_lbl = "position" if op_k == "move" else (after.split("=", 1)[0].strip() if op_k == "attr" and "=" in after else op_k)
+            hit_idx = next(
+                (idx for idx, rid, rop, rprop in req_slots if rid == eid and rop == op_k and (rprop == "*" or rprop == prop_lbl.lower())),
+                None,
+            )
+            if hit_idx is not None:
+                matched_req_indices.add(hit_idx)
+            else:
+                extra_edits.append({
+                    "target_id": eid,
+                    "op": op_k,
+                    "property": prop_lbl,
+                    "before": before,
+                    "after": after,
+                    "reason": reason or "unspecified",
+                    "allowed_by_workorder": bool(allow_all_extra or eid in allowed_extra_ids),
+                })
+
+    req_n = len(req_list)
+    mat_n = len(matched_req_indices)
+    return {
+        "workorder_required_count": req_n,
+        "workorder_matched_count": mat_n,
+        "workorder_completed": f"{mat_n}/{req_n}",
+        "extra_edits": extra_edits,
+    }
 
 
 def apply_svg_patch(
@@ -277,8 +577,10 @@ def apply_svg_patch(
     ops: list[PatchOp],
     extra_protected_ids: Optional[list[str]] = None,
 ) -> PatchResult:
-    """Apply patch operations sequentially on raw SVG text, verifying byte preservation on every step."""
-    orig_text = svg_path.read_text(encoding="utf-8")
+    """Apply patch operations sequentially on raw SVG bytes (preserving LF/CRLF verbatim), verifying byte preservation."""
+    orig_bytes = svg_path.read_bytes()
+    orig_text = orig_bytes.decode("utf-8")
+    nl = "\r\n" if "\r\n" in orig_text else "\n"
     current = orig_text
     protected: set[str] = set(extra_protected_ids or [])
     for op in ops:
@@ -326,7 +628,7 @@ def apply_svg_patch(
                 refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": "closing tag not found"})
                 continue
             prefix, suffix = current[:ins_pos], current[ins_pos:]
-            inserted = f"\n  {xml_frag}\n"
+            inserted = f"{nl}  {xml_frag}{nl}"
             nxt = prefix + inserted + suffix
             if nxt[: len(prefix)] != prefix or nxt[len(prefix) + len(inserted) :] != suffix:
                 byte_preserved = False
@@ -705,10 +1007,10 @@ def verify_workorder_edits_on_svg(
                 if s_item and not any(s_item.lower() in t.lower() for t in all_texts):
                     unmet.append(f"edit#{idx}: requested edit {s_item!r} not reflected in saved SVG")
                 continue
-            op_raw = str(item.get("op") or item.get("action") or "").strip().lower()
+            op_raw, prop_l = _infer_workorder_edit_op(item)
             eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").strip()
             new_v = item.get("new") if item.get("new") is not None else item.get("value")
-            prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip()
+            prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or prop_l or "").strip()
 
             if op_raw in ("set_text", "set", "rename", "relabel", "replace_text"):
                 if not eid or eid not in el_by_id:

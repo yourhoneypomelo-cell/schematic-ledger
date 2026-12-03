@@ -125,6 +125,10 @@ class PlacedEdge:
     stroke: str
     stroke_width: float
     dash: str
+    label_anchor: Optional[tuple[float, float]] = None
+    label_drift_pt: float = 0.0
+    label_needs_leader: bool = False
+    label_vertical: bool = False
 
 
 @dataclass
@@ -151,6 +155,9 @@ class LayoutMetrics:
     group_overlaps: int = 0
     label_overlaps: int = 0
     label_node_overlaps: int = 0
+    label_other_edge_crossings: int = 0
+    label_group_border_overlaps: int = 0
+    label_max_drift_pt: float = 0.0
     text_overflows: int = 0
     edges_through_nodes: int = 0
     edges_through_group_headers: int = 0
@@ -168,6 +175,9 @@ class LayoutMetrics:
             "group_overlaps": self.group_overlaps,
             "label_overlaps": self.label_overlaps,
             "label_node_overlaps": self.label_node_overlaps,
+            "label_other_edge_crossings": self.label_other_edge_crossings,
+            "label_group_border_overlaps": self.label_group_border_overlaps,
+            "label_max_drift_pt": round(self.label_max_drift_pt, 2),
             "text_overflows": self.text_overflows,
             "edges_through_nodes": self.edges_through_nodes,
             "edges_through_group_headers": self.edges_through_group_headers,
@@ -269,7 +279,18 @@ def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False)
         if measure_text_pt(word, font_size, bold=bold) <= max_w:
             cur = word
             continue
-        # Break long word cleanly on '-', '/', ';' or character chunks
+        # Break long word cleanly on '-', '/', '_' delimiters first before character chunks
+        sub_tokens = [t for t in re.split(r"(?<=[/\-_])", word) if t]
+        if len(sub_tokens) > 1 and all(measure_text_pt(t, font_size, bold=bold) <= max_w for t in sub_tokens):
+            sub_cur = ""
+            for st in sub_tokens:
+                if sub_cur and measure_text_pt(sub_cur + st, font_size, bold=bold) > max_w:
+                    lines.append(sub_cur)
+                    sub_cur = st
+                else:
+                    sub_cur += st
+            cur = sub_cur
+            continue
         chunk = ""
         for ch in word:
             if chunk and measure_text_pt(chunk + ch, font_size, bold=bold) > max_w:
@@ -822,12 +843,12 @@ def layout_figure(
     # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
     # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
     title_font = 10.0 if is_narrow else 11.5
-    node_title_font = 7.0 if is_narrow else 8.0
-    node_detail_font = 6.4 if is_narrow else 7.2
-    group_font = 7.0 if is_narrow else 7.8
-    edge_font = 6.4 if is_narrow else 7.2
-    caption_font = 6.6 if is_narrow else 7.2
-    legend_font = 6.6 if is_narrow else 7.2
+    node_title_font = 7.0 if is_narrow else 8.2
+    node_detail_font = 6.4 if is_narrow else 7.4
+    group_font = 7.0 if is_narrow else 8.0
+    edge_font = 6.4 if is_narrow else 7.4
+    caption_font = 6.6 if is_narrow else 7.4
+    legend_font = 6.6 if is_narrow else 7.4
 
     margin_x = 11.0 if is_narrow else 14.0
     margin_top = 12.0 if is_narrow else 15.0
@@ -928,14 +949,19 @@ def layout_figure(
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
     elif n_rows > 0 and n_cols > 0:
-        # Compute per-column gap (extra gap for group boundaries, horizontal edge labels,
-        # and structure-stack side carrier arrows with generous U-bracket standoff — P2/P4)
-        base_col_gap = 18.0 if is_narrow else (24.0 if kind == "workflow" else 28.0)
+        # Compute generous per-column gap (extra clearance for inter-group borders, horizontal edge labels,
+        # parallel horizontal edges, and structure-stack side carrier arrows — P2/P4/P14)
+        base_col_gap = 22.0 if is_narrow else (30.0 if kind == "workflow" else 36.0)
         col_gaps: list[float] = []
         for c in range(n_cols - 1):
             g_left = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c and n.group}
             g_right = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c + 1 and n.group}
-            extra = 10.0 if (g_left != g_right and (g_left or g_right)) else 0.0
+            if g_left != g_right and g_left and g_right:
+                extra = 32.0  # Both sides are in distinct groups (each pads 11 pt outward + clear gutter)
+            elif g_left != g_right and (g_left or g_right):
+                extra = 22.0  # One side is grouped (11 pt pad + clear gutter)
+            else:
+                extra = 0.0
             # Structure stacks route vertical carrier arrows along the right side of col c
             if kind == "structure":
                 has_same_col_edges = any(
@@ -945,22 +971,31 @@ def layout_figure(
                 )
                 if has_same_col_edges:
                     extra = max(extra, 48.0)
-            # Ensure horizontal edges between col c and c+1 have room for their label pills
+            # Ensure horizontal edges between col c and c+1 have room for their true wrapped pill width (P14/P15)
             lbl_need = 0.0
+            horiz_pair_counts: dict[int, int] = {}
             if n_cols <= 5:
-                max_lbl_gap = 52.0 if n_cols >= 4 else 62.0
+                max_lbl_gap = 96.0 if n_cols >= 4 else 108.0
+                grp_pad_bonus = 18.0 if (g_left != g_right and g_left and g_right) else (11.0 if (g_left != g_right and (g_left or g_right)) else 0.0)
                 for e in ledger.edges:
                     if e.src in grid_pos and e.dst in grid_pos:
                         sr, sc = grid_pos[e.src]
                         dr, dc = grid_pos[e.dst]
                         if sr == dr and min(sc, dc) == c and max(sc, dc) == c + 1:
+                            horiz_pair_counts[sr] = horiz_pair_counts.get(sr, 0) + 1
                             et = _format_edge_label(e)
                             if et:
-                                lw_est = min(max_lbl_gap, measure_text_pt(et, edge_font) + 14.0)
+                                words_e = et.split()
+                                w_floor = max((measure_text_pt(w, edge_font) for w in words_e), default=20.0) + 1.5
+                                w_lines = wrap_plain_text(et, edge_font, max(56.0, w_floor), bold=False)
+                                pill_w = max((measure_text_pt(ln, edge_font) for ln in w_lines), default=20.0) + 6.5
+                                lw_est = min(max_lbl_gap, pill_w + 15.5 + grp_pad_bonus)
                                 lbl_need = max(lbl_need, lw_est)
+                if any(cnt >= 2 for cnt in horiz_pair_counts.values()):
+                    lbl_need = max(lbl_need, 76.0)
             col_gaps.append(max(base_col_gap + extra, lbl_need))
         total_col_gaps = sum(col_gaps)
-        avail_for_cols = max(72.0 * n_cols, grid_usable_w - total_col_gaps)
+        avail_for_cols = max(68.0 * n_cols, grid_usable_w - total_col_gaps)
 
         # Estimate label width demand per column so wider columns get proportionally more space
         # and no single scientific word (e.g. "Immunopurification") is awkwardly broken mid-word.
@@ -1090,7 +1125,7 @@ def layout_figure(
         group_starts_at = {r1 for r1, _ in group_row_spans.values()}
         group_ends_at = {r2 for _, r2 in group_row_spans.values()}
 
-        base_row_gap = 28.0 if is_narrow else (34.0 if kind == "workflow" else 36.0)
+        base_row_gap = 34.0 if is_narrow else (40.0 if kind == "workflow" else 46.0)
         row_y: list[float] = []
         cy_acc = cursor_y + (22.0 if 0 in group_starts_at else 4.0)
         for r in range(n_rows):
@@ -1111,9 +1146,20 @@ def layout_figure(
                 else:
                     gap = base_row_gap
                     if r in group_ends_at:
-                        gap += 12.0
+                        gap += 14.0
                     if (r + 1) in group_starts_at:
                         gap += 22.0
+                    # Give multi-line vertical edge labels between row r and r+1 generous breathing room (P14)
+                    for e in ledger.edges:
+                        if e.src in grid_pos and e.dst in grid_pos:
+                            sr_e, sc_e = grid_pos[e.src]
+                            dr_e, dc_e = grid_pos[e.dst]
+                            if sc_e == dc_e and min(sr_e, dr_e) == r and max(sr_e, dr_e) == r + 1:
+                                et = _format_edge_label(e)
+                                if et:
+                                    v_lines = wrap_plain_text(et, edge_font, 82.0, bold=False)
+                                    v_need = len(v_lines) * (edge_font * 1.25) + 26.0
+                                    gap = max(gap, v_need)
                 cy_acc += row_heights[r] + gap
             else:
                 cy_acc += row_heights[r] + (14.0 if r in group_ends_at else 6.0)
@@ -1212,8 +1258,25 @@ def layout_figure(
             title_rect = Rect(margin_x, title_rect.y, usable_w, title_rect.h)
 
     min_sy = min(all_y1, default=schematic_top_y)
-    if title_rect and min_sy < title_rect.y2 + (14.0 if schematic_letter else 6.0) - 0.01:
-        dy = (title_rect.y2 + (14.0 if schematic_letter else 6.0)) - min_sy
+    # Keep generous clearance below title and panel letter 'a' so group borders never crowd 'a' (P13)
+    if schematic_letter:
+        need_dy = 0.0
+        panel_a_clear_y = schematic_top_y + 21.0
+        panel_a_zone = Rect(margin_x, schematic_top_y, 32.0, 21.0)
+        for rect_el in (
+            [g.rect for g in placed_groups]
+            + [n.rect for n in placed_nodes]
+            + [pe.label_rect for pe in placed_edges if pe.label_rect is not None]
+        ):
+            if rect_el.intersects(panel_a_zone):
+                need_dy = max(need_dy, panel_a_clear_y - rect_el.y)
+        if min_sy < schematic_top_y + 10.0 - 0.01:
+            need_dy = max(need_dy, (schematic_top_y + 10.0) - min_sy)
+        if need_dy > 0.01:
+            _shift_schematic(placed_nodes, placed_groups, placed_edges, 0.0, need_dy)
+            all_y2 = [y + need_dy for y in all_y2]
+    elif title_rect and min_sy < title_rect.y2 + 6.0 - 0.01:
+        dy = (title_rect.y2 + 6.0) - min_sy
         _shift_schematic(placed_nodes, placed_groups, placed_edges, 0.0, dy)
         all_y2 = [y + dy for y in all_y2]
 
@@ -1368,6 +1431,8 @@ def _shift_schematic(
         e.points = [(px + dx, py + dy) for px, py in e.points]
         if e.label_rect:
             e.label_rect = Rect(e.label_rect.x + dx, e.label_rect.y + dy, e.label_rect.w, e.label_rect.h)
+        if e.label_anchor:
+            e.label_anchor = (e.label_anchor[0] + dx, e.label_anchor[1] + dy)
 
 
 def _place_groups(
@@ -1709,8 +1774,11 @@ def _route_edges(
         if ss in ("right", "left") and ds in ("right", "left"):
             if ss != ds:
                 xm = 0.5 * (s1[0] + e1[0])
-                for off in (0.0, -6.0, 6.0, -12.0, 12.0):
-                    candidates.append([p_start, s1, (xm + off, s1[1]), (xm + off, e1[1]), e1, p_end])
+                lo_x, hi_x = min(s1[0], e1[0]) + 4.0, max(s1[0], e1[0]) - 4.0
+                for off in (0.0, -6.0, 6.0, -12.0, 12.0, -20.0, 20.0):
+                    x_c = xm + off
+                    if off == 0.0 or (lo_x <= x_c <= hi_x):
+                        candidates.append([p_start, s1, (x_c, s1[1]), (x_c, e1[1]), e1, p_end])
             # Vertical U-bracket / bypass corridors clear of enclosing group borders (P2, P4)
             base_x = max(s1[0], e1[0]) + 4.0 if ss == "right" else min(s1[0], e1[0]) - 4.0
             for g in placed_groups:
@@ -1767,10 +1835,48 @@ def _route_edges(
             candidates.append([p_start, s1, (max_nx + shift, s1[1]), (max_nx + shift, max_ny + shift), (e1[0], max_ny + shift), e1, p_end])
             candidates.append([p_start, s1, (min_nx - shift, s1[1]), (min_nx - shift, max_ny + shift), (e1[0], max_ny + shift), e1, p_end])
 
+        # Also offer clean elbow candidates entering directly into p_end along valid approach side (prevents 180-deg folded stubs!)
+        for xc in x_corridors:
+            for off in (0.0, -6.0, 6.0):
+                x_try = xc + off
+                if ds == "left" and x_try <= p_end[0] - 11.5:
+                    candidates.append([p_start, s1, (x_try, s1[1]), (x_try, p_end[1]), p_end])
+                elif ds == "right" and x_try >= p_end[0] + 11.5:
+                    candidates.append([p_start, s1, (x_try, s1[1]), (x_try, p_end[1]), p_end])
+        for yc in y_corridors:
+            for off in (0.0, -6.0, 6.0):
+                y_try = yc + off
+                if ds == "top" and y_try <= p_end[1] - 11.5:
+                    candidates.append([p_start, s1, (s1[0], y_try), (p_end[0], y_try), p_end])
+                elif ds == "bottom" and y_try >= p_end[1] + 11.5:
+                    candidates.append([p_start, s1, (s1[0], y_try), (p_end[0], y_try), p_end])
+
+        def _has_hairpin_fold(pts_chk: list[tuple[float, float]]) -> bool:
+            """Return True if any consecutive segments reverse 180 degrees along the same line (folded stub)."""
+            for k in range(len(pts_chk) - 2):
+                x0, y0 = pts_chk[k]
+                x1, y1 = pts_chk[k + 1]
+                x2, y2 = pts_chk[k + 2]
+                dx1, dy1 = x1 - x0, y1 - y0
+                dx2, dy2 = x2 - x1, y2 - y1
+                # Opposite direction along horizontal or vertical axis
+                if abs(dy1) < 1e-3 and abs(dy2) < 1e-3 and (dx1 * dx2) < -1e-4:
+                    return True
+                if abs(dx1) < 1e-3 and abs(dx2) < 1e-3 and (dy1 * dy2) < -1e-4:
+                    return True
+            return False
+
         def _score_cand(raw_cand: list[tuple[float, float]]) -> tuple[float, list[tuple[float, float]]]:
             pts = _clean_polyline(raw_cand)
             if len(pts) < 2:
                 return float("inf"), pts
+            hairpin = 1 if _has_hairpin_fold(pts) else 0
+            # Also reject short final lead-in (< 11.5 pt) on bent edges so arrowheads never crowd elbows (P8)
+            short_lead = 0
+            if len(pts) >= 3:
+                end_len = math.hypot(pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1])
+                if end_len < 11.5:
+                    short_lead = 1
             segs = list(zip(pts[:-1], pts[1:]))
             obs_hits = 0
             for a, b in segs:
@@ -1782,6 +1888,7 @@ def _route_edges(
                 if _seg_intersects_rect(a, b, dst_inner):
                     obs_hits += 1
             crossings = 0
+            mid_cross_pen = 0.0
             collinear = 0
             border_overlap = 0
             header_hits = 0
@@ -1789,6 +1896,15 @@ def _route_edges(
                 for ra, rb in routed_segments:
                     if _segs_properly_cross(a, b, ra, rb):
                         crossings += 1
+                        # Gentle tie-breaker (< bend cost): keep unavoidable crossings off dead-center of long spans so labels fit cleanly
+                        r_len = math.hypot(rb[0] - ra[0], rb[1] - ra[1])
+                        if r_len >= 45.0:
+                            if abs(ra[1] - rb[1]) < 1e-3 and abs(a[0] - b[0]) < 1e-3:
+                                frac = abs(a[0] - ra[0]) / r_len
+                                mid_cross_pen += max(0.0, 0.5 - abs(frac - 0.5)) * 12.0
+                            elif abs(ra[0] - rb[0]) < 1e-3 and abs(a[1] - b[1]) < 1e-3:
+                                frac = abs(a[1] - ra[1]) / r_len
+                                mid_cross_pen += max(0.0, 0.5 - abs(frac - 0.5)) * 12.0
                     elif _segs_collinear_overlap(a, b, ra, rb):
                         collinear += 1
                 for ga, gb in group_border_segments:
@@ -1802,11 +1918,14 @@ def _route_edges(
             bends = max(0, len(pts) - 2)
             length = _polyline_length(pts)
             return (
-                obs_hits * 10000.0
+                hairpin * 30000.0
+                + obs_hits * 10000.0
                 + header_hits * 4000.0
+                + short_lead * 2500.0
                 + border_overlap * 700.0
                 + collinear * 120.0
                 + crossings * 55.0
+                + mid_cross_pen
                 + bends * 14.0
                 + length * 0.08
             ), pts
@@ -1815,7 +1934,7 @@ def _route_edges(
         best_cost = float("inf")
         for raw_cand in candidates:
             cost, pts = _score_cand(raw_cand)
-            if cost < best_cost:
+            if cost < best_cost - 1e-5:
                 best_cost = cost
                 best_pts = pts
 
@@ -1828,7 +1947,7 @@ def _route_edges(
                         [p_start, s1, (s1[0], yc), (xc, yc), (xc, e1[1]), e1, p_end],
                     ):
                         cost, pts = _score_cand(raw_cand)
-                        if cost < best_cost:
+                        if cost < best_cost - 1e-5:
                             best_cost = cost
                             best_pts = pts
 
@@ -1916,21 +2035,103 @@ def _format_edge_label(e: EdgeSpec) -> str:
     return base
 
 
+def _rect_to_seg_dist_and_anchor(
+    r: Rect,
+    a: tuple[float, float],
+    b: tuple[float, float],
+) -> tuple[float, tuple[float, float]]:
+    """Return (min_distance_pt, nearest_point_on_segment) from rectangle `r` to segment `(a, b)`."""
+    if _seg_intersects_rect(a, b, r):
+        if abs(a[1] - b[1]) <= 1e-4:
+            xlo, xhi = (a[0], b[0]) if a[0] <= b[0] else (b[0], a[0])
+            ax = min(max(r.cx, xlo), xhi)
+            return 0.0, (ax, a[1])
+        if abs(a[0] - b[0]) <= 1e-4:
+            ylo, yhi = (a[1], b[1]) if a[1] <= b[1] else (b[1], a[1])
+            ay = min(max(r.cy, ylo), yhi)
+            return 0.0, (a[0], ay)
+        return 0.0, ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+
+    if abs(a[1] - b[1]) <= 1e-4:
+        y = a[1]
+        xlo, xhi = (a[0], b[0]) if a[0] <= b[0] else (b[0], a[0])
+        dy = max(0.0, r.y - y, y - r.y2)
+        dx = max(0.0, r.x - xhi, xlo - r.x2)
+        if dx == 0.0:
+            ax = min(max(r.cx, xlo), xhi)
+        elif xhi < r.x:
+            ax = xhi
+        else:
+            ax = xlo
+        return math.hypot(dx, dy), (ax, y)
+
+    if abs(a[0] - b[0]) <= 1e-4:
+        x = a[0]
+        ylo, yhi = (a[1], b[1]) if a[1] <= b[1] else (b[1], a[1])
+        dx = max(0.0, r.x - x, x - r.x2)
+        dy = max(0.0, r.y - yhi, ylo - r.y2)
+        if dy == 0.0:
+            ay = min(max(r.cy, ylo), yhi)
+        elif yhi < r.y:
+            ay = yhi
+        else:
+            ay = ylo
+        return math.hypot(dx, dy), (x, ay)
+
+    # Generic fallback for non-orthogonal segments
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    l2 = vx * vx + vy * vy
+    t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((r.cx - a[0]) * vx + (r.cy - a[1]) * vy) / l2))
+    px, py = a[0] + t * vx, a[1] + t * vy
+    dx = max(0.0, r.x - px, px - r.x2)
+    dy = max(0.0, r.y - py, py - r.y2)
+    return math.hypot(dx, dy), (px, py)
+
+
+def _rect_to_polyline_min_dist(
+    r: Rect,
+    segs: list[tuple[tuple[float, float], tuple[float, float]]],
+) -> tuple[float, Optional[tuple[float, float]]]:
+    best_d = float("inf")
+    best_pt: Optional[tuple[float, float]] = None
+    for a, b in segs:
+        d, pt = _rect_to_seg_dist_and_anchor(r, a, b)
+        if d < best_d:
+            best_d = d
+            best_pt = pt
+            if best_d <= 0.0:
+                break
+    return best_d, best_pt
+
+
 def _place_edge_labels(
     placed_edges: list[PlacedEdge],
     placed_nodes: list[PlacedNode],
     placed_groups: list[PlacedGroup],
 ) -> None:
-    """Place each edge label cleanly without colliding with nodes, headers, arrowheads, or other labels (P9/P12)."""
+    """Place each edge label tightly on/beside an isolated segment of its own wire (P9/P12/P13/P14)."""
     raw_node_rects: list[Rect] = [n.rect for n in placed_nodes]
-    pad_node_rects: list[Rect] = [n.rect.inflated(2.0) for n in placed_nodes]
-    header_blockers: list[Rect] = [g.header_rect.inflated(1.5) for g in placed_groups]
-    # Keep arrowheads clear (softer than hard node boxes so a pill never overlaps a node to dodge a halo)
+    pad_node_rects: list[Rect] = [n.rect.inflated(3.5) for n in placed_nodes]
+    header_blockers: list[Rect] = [g.header_rect.inflated(2.0) for g in placed_groups]
     head_blockers: list[Rect] = []
     for pe in placed_edges:
-        if pe.points:
+        if len(pe.points) >= 2:
+            px, py = pe.points[-2]
             ex, ey = pe.points[-1]
-            head_blockers.append(Rect(ex - 6.5, ey - 6.5, 13.0, 13.0))
+            perp_r = 5.4 if pe.spec.op == "-|" else 4.6
+            if abs(ex - px) >= abs(ey - py):
+                if ex >= px:
+                    head_blockers.append(Rect(ex - 8.5, ey - perp_r, 10.0, 2.0 * perp_r))
+                else:
+                    head_blockers.append(Rect(ex - 1.5, ey - perp_r, 10.0, 2.0 * perp_r))
+            else:
+                if ey >= py:
+                    head_blockers.append(Rect(ex - perp_r, ey - 8.5, 2.0 * perp_r, 10.0))
+                else:
+                    head_blockers.append(Rect(ex - perp_r, ey - 1.5, 2.0 * perp_r, 10.0))
+            if pe.spec.op in ("<->", "--"):
+                sx0, sy0 = pe.points[0]
+                head_blockers.append(Rect(sx0 - 6.0, sy0 - 6.0, 12.0, 12.0))
 
     placed_label_rects: list[Rect] = []
     edge_seg_lists = [list(zip(pe.points[:-1], pe.points[1:])) for pe in placed_edges]
@@ -1947,11 +2148,17 @@ def _place_edge_labels(
     for pe_idx, pe in enumerate(placed_edges):
         if not pe.label_text:
             continue
-        # Candidate wrappings: normal single/78pt width first, then tighter multi-line wraps for narrow gaps
+
+        # Never split single words mid-word (e.g. "crosslin/king", "ubiquitin/ates") when generating wrap widths
+        words = pe.label_text.split()
+        min_word_w = max((measure_text_pt(w, pe.label_font_size) for w in words), default=20.0)
+        word_floor = min(98.0, min_word_w + 1.5)
+
         wrap_variants: list[list[str]] = []
         seen_variants: set[tuple[str, ...]] = set()
-        for max_wrap_w in (78.0, 46.0, 34.0):
-            cand_lines = wrap_plain_text(pe.label_text, pe.label_font_size, max_wrap_w, bold=False)
+        for raw_w in (82.0, 56.0, 42.0, 30.0):
+            eff_w = max(raw_w, word_floor)
+            cand_lines = wrap_plain_text(pe.label_text, pe.label_font_size, eff_w, bold=False)
             if cand_lines:
                 key = tuple(cand_lines)
                 if key not in seen_variants:
@@ -1960,8 +2167,8 @@ def _place_edge_labels(
         if not wrap_variants:
             continue
 
-        # Order segments longest-first (rounded to 1e-3 pt so locked-layout v1/v2 edits never tie-flip on ULP noise)
         segs = edge_seg_lists[pe_idx]
+        other_edge_segs = [osegs for oidx, osegs in enumerate(edge_seg_lists) if oidx != pe_idx]
         segs_sorted = sorted(
             segs,
             key=lambda s: -round(math.hypot(s[1][0] - s[0][0], s[1][1] - s[0][1]), 3),
@@ -1969,103 +2176,196 @@ def _place_edge_labels(
 
         best_rect: Optional[Rect] = None
         best_lines: list[str] = wrap_variants[0]
+        best_anchor: Optional[tuple[float, float]] = None
+        best_drift: float = 0.0
+        best_min_other: float = 999.0
+        best_vertical: bool = False
         best_score = float("inf")
 
         for lines in wrap_variants:
-            lw = max(measure_text_pt(ln, pe.label_font_size) for ln in lines) + 6.0
+            lw = max(measure_text_pt(ln, pe.label_font_size) for ln in lines) + 6.5
             lh = len(lines) * (pe.label_font_size * 1.22) + 3.0
-            wrap_pen = max(0, len(lines) - len(wrap_variants[0])) * 2.5
+            wrap_pen = max(0, len(lines) - len(wrap_variants[0])) * 2.2
 
             for seg_idx, (a, b) in enumerate(segs_sorted):
                 seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
                 if seg_len < 6.0 and len(segs_sorted) > 1:
                     continue
                 is_horiz = abs(b[1] - a[1]) <= abs(b[0] - a[0])
-                for t in (0.5, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86):
-                    mx = a[0] + (b[0] - a[0]) * t
-                    my = a[1] + (b[1] - a[1]) * t
-                    shifts = (
-                        (0.0, -lh * 0.5 - 3.5),
-                        (0.0, lh * 0.5 + 3.5),
-                        (0.0, -lh - 7.5),
-                        (0.0, lh + 7.5),
-                        (0.0, -lh - 12.5),
-                        (0.0, lh + 12.5),
-                        (0.0, -lh - 18.0),
-                        (0.0, lh + 18.0),
-                        (0.0, -lh - 24.5),
-                        (0.0, lh + 24.5),
-                        (0.0, -lh - 31.0),
-                        (0.0, lh + 31.0),
+                can_straddle = seg_len >= ((lw if is_horiz else lh) + 14.0)
+                allow_vertical_pill = (not is_horiz) and (len(lines) == 1) and (seg_len >= max(70.0, lw + 22.0))
+
+                # Build orientation passes: on long vertical segments try sleek rotated +90 deg (top-to-bottom) pills FIRST (P15/P16)
+                orient_passes: list[tuple[bool, float, float, list[tuple[float, float]]]] = []
+                if allow_vertical_pill:
+                    v_w, v_h = lh, lw  # Rotated +90 deg bounding box
+                    orient_passes.append((
+                        True,
+                        v_w,
+                        v_h,
+                        [
+                            (0.0, 0.0),
+                            (-v_w * 0.5 - 3.0, 0.0),
+                            (v_w * 0.5 + 3.0, 0.0),
+                            (-v_w * 0.5 - 6.0, 0.0),
+                            (v_w * 0.5 + 6.0, 0.0),
+                        ],
+                    ))
+
+                if is_horiz:
+                    h_shifts = [
+                        (0.0, -lh * 0.5 - 2.6),
+                        (0.0, lh * 0.5 + 2.6),
                         (0.0, 0.0),
-                    ) if is_horiz else (
-                        (lw * 0.5 + 4.5, 0.0),
-                        (-lw * 0.5 - 4.5, 0.0),
-                        (lw * 0.5 + 10.5, 0.0),
-                        (-lw * 0.5 - 10.5, 0.0),
-                        (lw * 0.5 + 16.0, 0.0),
-                        (-lw * 0.5 - 16.0, 0.0),
-                        (lw * 0.5 + 4.5, -lh - 6.0),
-                        (lw * 0.5 + 4.5, lh + 6.0),
-                        (-lw * 0.5 - 4.5, -lh - 6.0),
-                        (-lw * 0.5 - 4.5, lh + 6.0),
+                        (0.0, -lh * 0.5 - 5.2),
+                        (0.0, lh * 0.5 + 5.2),
+                        (0.0, -lh * 0.5 - 8.2),
+                        (0.0, lh * 0.5 + 8.2),
+                        (0.0, -lh * 0.5 - 11.5),
+                        (0.0, lh * 0.5 + 11.5),
+                        (0.0, -lh * 0.5 - 15.5),
+                        (0.0, lh * 0.5 + 15.5),
+                        (10.0, -lh * 0.5 - 2.6),
+                        (-10.0, -lh * 0.5 - 2.6),
+                        (10.0, lh * 0.5 + 2.6),
+                        (-10.0, lh * 0.5 + 2.6),
+                    ]
+                else:
+                    h_shifts = [
+                        (lw * 0.5 + 3.0, 0.0),
+                        (-lw * 0.5 - 3.0, 0.0),
                         (0.0, 0.0),
-                    )
-                    for sx, sy in shifts:
-                        cand = Rect(mx + sx - lw * 0.5, my + sy - lh * 0.5, lw, lh)
-                        hits_raw_node = sum(1 for nr in raw_node_rects if cand.intersects(nr))
-                        hits_pad_node = sum(1 for nr in pad_node_rects if cand.intersects(nr))
-                        hits_hdr = sum(1 for hr in header_blockers if cand.intersects(hr))
-                        hits_head = sum(1 for hb in head_blockers if cand.intersects(hb))
-                        hits_lbl = sum(1 for lr in placed_label_rects if cand.intersects(lr))
-                        hits_other_edge = sum(
-                            1
-                            for oidx, osegs in enumerate(edge_seg_lists)
-                            if oidx != pe_idx
-                            and any(_seg_intersects_rect(oa, ob, cand) for oa, ob in osegs)
-                        )
-                        hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
-                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
-                        score = (
-                            hits_raw_node * 8000.0
-                            + hits_lbl * 5000.0
-                            + hits_pad_node * 1800.0
-                            + hits_hdr * 1500.0
-                            + hits_head * 650.0
-                            + hits_other_edge * 350.0
-                            + hits_gborder * 90.0
-                            + hits_self * 18.0
-                            + wrap_pen
-                            + seg_idx * 5.0
-                            + abs(t - 0.5) * 4.0
-                            + (abs(sx) + abs(sy)) * 0.22
-                        )
-                        if score < best_score:
-                            best_score = score
-                            best_rect = cand
-                            best_lines = lines
-                        if (
-                            hits_raw_node == 0
-                            and hits_pad_node == 0
-                            and hits_hdr == 0
-                            and hits_head == 0
-                            and hits_lbl == 0
-                            and hits_other_edge == 0
-                            and hits_gborder == 0
-                            and hits_self == 0
-                            and score < 3.5
-                        ):
+                        (lw * 0.5 + 6.0, 0.0),
+                        (-lw * 0.5 - 6.0, 0.0),
+                        (lw * 0.5 + 9.5, 0.0),
+                        (-lw * 0.5 - 9.5, 0.0),
+                        (lw * 0.5 + 13.5, 0.0),
+                        (-lw * 0.5 - 13.5, 0.0),
+                        (lw * 0.5 + 3.0, -lh * 0.5 - 4.0),
+                        (lw * 0.5 + 3.0, lh * 0.5 + 4.0),
+                        (-lw * 0.5 - 3.0, -lh * 0.5 - 4.0),
+                        (-lw * 0.5 - 3.0, lh * 0.5 + 4.0),
+                    ]
+                orient_passes.append((False, lw, lh, h_shifts))
+
+                for is_vert, bw, bh, shifts in orient_passes:
+                    t_samples = (0.50, 0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.18, 0.82) if is_vert else (0.50, 0.44, 0.56, 0.38, 0.62, 0.30, 0.70, 0.22, 0.78, 0.14, 0.86)
+                    for t in t_samples:
+                        mx = a[0] + (b[0] - a[0]) * t
+                        my = a[1] + (b[1] - a[1]) * t
+                        for sx, sy in shifts:
+                            is_on_wire = (sx == 0.0 and sy == 0.0)
+                            if is_on_wire and not is_vert and not can_straddle:
+                                if seg_len < ((bw if is_horiz else bh) + 5.0):
+                                    continue
+                            cand = Rect(mx + sx - bw * 0.5, my + sy - bh * 0.5, bw, bh)
+                            cand_pad = cand.inflated(3.5)
+                            hits_raw_node = sum(1 for nr in raw_node_rects if cand.intersects(nr))
+                            hits_pad_node = sum(1 for nr in pad_node_rects if cand.intersects(nr))
+                            hits_hdr = sum(1 for hr in header_blockers if cand.intersects(hr))
+                            hits_head = sum(1 for hb in head_blockers if cand.intersects(hb))
+                            hits_lbl = sum(1 for lr in placed_label_rects if cand.intersects(lr))
+                            hits_other_edge = 0
+                            min_other_dist = 999.0
+                            crowded_other_wires = 0
+                            for osegs in other_edge_segs:
+                                od, _ = _rect_to_polyline_min_dist(cand, osegs)
+                                if od <= 0.01:
+                                    hits_other_edge += 1
+                                if od < min_other_dist:
+                                    min_other_dist = od
+                                if od < 12.0:
+                                    crowded_other_wires += 1
+                            hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
+                            hits_gborder_pad = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand_pad))
+                            d_own, anchor_pt = _rect_to_seg_dist_and_anchor(cand, a, b)
+                            hits_self_bend = sum(
+                                1 for sa, sb in segs
+                                if (sa, sb) != (a, b) and _seg_intersects_rect(sa, sb, cand)
+                            )
+
+                            # Attribution ambiguity & multi-stem crowding penalty: prefer isolated segments over bundled stems (P13/P14)
+                            ambig_pen = 0.0
+                            if min_other_dist < d_own + 3.0:
+                                ambig_pen += 800.0 + max(0.0, (d_own + 3.0) - min_other_dist) * 40.0
+                            elif min_other_dist < 5.0:
+                                ambig_pen += (5.0 - min_other_dist) * 95.0
+                            crowd_pen = crowded_other_wires * 55.0
+
+                            drift_pen = d_own * 11.0 + (max(0.0, d_own - 7.0) * 85.0)
+                            if is_vert:
+                                # On long vertical segments (>=70pt), centered vertical pill cleanly fills vertical corridors (P15)
+                                on_wire_pen = -3.0 if is_on_wire else -1.5
+                            else:
+                                on_wire_pen = (1.6 if can_straddle else 14.0) if is_on_wire else 0.0
+                                if is_on_wire and min_other_dist < 9.0:
+                                    on_wire_pen = 0.4
+
+                            score = (
+                                hits_raw_node * 10000.0
+                                + hits_lbl * 8000.0
+                                + hits_other_edge * 6500.0
+                                + hits_pad_node * 2200.0
+                                + hits_hdr * 2000.0
+                                + hits_head * 1500.0
+                                + hits_gborder * 1800.0
+                                + hits_gborder_pad * 450.0
+                                + hits_self_bend * 120.0
+                                + ambig_pen
+                                + crowd_pen
+                                + drift_pen
+                                + on_wire_pen
+                                + wrap_pen
+                                + seg_idx * 4.5
+                                + abs(t - 0.5) * 4.0
+                            )
+                            if score < best_score - 1e-5:
+                                best_score = score
+                                best_rect = cand
+                                best_lines = lines
+                                best_anchor = anchor_pt
+                                best_drift = d_own
+                                best_min_other = min_other_dist
+                                best_vertical = is_vert
+                            if (
+                                hits_raw_node == 0
+                                and hits_pad_node == 0
+                                and hits_hdr == 0
+                                and hits_head == 0
+                                and hits_lbl == 0
+                                and hits_other_edge == 0
+                                and hits_gborder == 0
+                                and hits_gborder_pad == 0
+                                and hits_self_bend == 0
+                                and ambig_pen == 0.0
+                                and crowded_other_wires == 0
+                                and d_own <= 3.2
+                                and best_score < (0.0 if allow_vertical_pill else 32.0)
+                            ):
+                                break
+                        if best_score < (0.0 if allow_vertical_pill else 32.0):
                             break
-                    if best_score < 3.5:
+                    if best_score < (0.0 if allow_vertical_pill else 32.0):
                         break
-                if best_score < 3.5:
+                if best_score < (0.0 if allow_vertical_pill else 32.0):
                     break
-            if best_score < 3.5:
+            if best_score < 0.0:
                 break
 
         pe.label_lines = best_lines
         if best_rect is not None:
             pe.label_rect = best_rect
+            pe.label_anchor = best_anchor
+            pe.label_drift_pt = round(best_drift, 2)
+            pe.label_vertical = best_vertical
+            # Suppress unnecessary dangling leader stems: only enable when label drifted > 10.5 pt
+            # AND a competing edge wire is nearby (< 16 pt) AND anchor stays well clear of arrowheads (>= 11 pt) (P14)
+            anchor_clear = False
+            if best_anchor is not None and pe.points:
+                d_end = math.hypot(best_anchor[0] - pe.points[-1][0], best_anchor[1] - pe.points[-1][1])
+                d_start = math.hypot(best_anchor[0] - pe.points[0][0], best_anchor[1] - pe.points[0][1])
+                anchor_clear = (d_end >= 11.5) and (d_start >= 8.0)
+            pe.label_needs_leader = bool(best_drift > 10.5 and best_min_other < 16.0 and anchor_clear)
             placed_label_rects.append(best_rect)
 
 
@@ -2179,14 +2479,51 @@ def _compute_metrics(
         for j in range(i + 1, len(lbl_rects)):
             if lbl_rects[i].intersects(lbl_rects[j]):
                 m.label_overlaps += 1
-    # P12: edge-label pills must never overlap node boxes
-    for lr in lbl_rects:
+    # P12 & P13: edge-label pills must never overlap node boxes, other edges, or group borders, nor drift far from own edge
+    all_edge_segs = [list(zip(pe.points[:-1], pe.points[1:])) for pe in edges]
+    grp_border_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for g in groups:
+        gr = g.rect
+        grp_border_segs.extend([
+            ((gr.x, gr.y), (gr.x2, gr.y)),
+            ((gr.x, gr.y2), (gr.x2, gr.y2)),
+            ((gr.x, gr.y), (gr.x, gr.y2)),
+            ((gr.x2, gr.y), (gr.x2, gr.y2)),
+        ])
+    for pe_i, pe in enumerate(edges):
+        lr = pe.label_rect
+        if lr is None:
+            continue
         for n in nodes:
             if lr.intersects(n.rect):
                 m.label_node_overlaps += 1
+        for pe_j, osegs in enumerate(all_edge_segs):
+            if pe_j != pe_i and any(_seg_intersects_rect(a, b, lr) for a, b in osegs):
+                m.label_other_edge_crossings += 1
+                break
+        if any(_seg_intersects_rect(ga, gb, lr) for ga, gb in grp_border_segs):
+            m.label_group_border_overlaps += 1
+        own_d, _ = _rect_to_polyline_min_dist(lr, all_edge_segs[pe_i])
+        if own_d < 900.0 and own_d > m.label_max_drift_pt:
+            m.label_max_drift_pt = round(own_d, 2)
 
-    # LY10: bent orthogonal edges must have >= 11.5 pt final arrowhead lead-in segment (P8)
+    # LY10: bent orthogonal edges must have >= 11.5 pt final arrowhead lead-in segment AND zero 180-deg hairpin folds (P8/P14)
     for pe in edges:
+        if len(pe.points) >= 3:
+            folded = False
+            for k in range(len(pe.points) - 2):
+                dx1 = pe.points[k + 1][0] - pe.points[k][0]
+                dy1 = pe.points[k + 1][1] - pe.points[k][1]
+                dx2 = pe.points[k + 2][0] - pe.points[k + 1][0]
+                dy2 = pe.points[k + 2][1] - pe.points[k + 1][1]
+                if (abs(dy1) < 1e-3 and abs(dy2) < 1e-3 and (dx1 * dx2) < -1e-4) or (
+                    abs(dx1) < 1e-3 and abs(dx2) < 1e-3 and (dy1 * dy2) < -1e-4
+                ):
+                    folded = True
+                    break
+            if folded:
+                m.squished_arrowheads += 1
+                continue
         if pe.spec.op in ("->", "=>", "..>", "<->", "-|") and len(pe.points) >= 3:
             end_seg = math.hypot(pe.points[-1][0] - pe.points[-2][0], pe.points[-1][1] - pe.points[-2][1])
             if end_seg < 11.5:

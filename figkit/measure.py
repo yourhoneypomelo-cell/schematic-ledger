@@ -275,17 +275,24 @@ def measure_png(
         }
 
     w, h, rgb, decoder = _decode_png_rgb(png_path, pure_python=pure_python)
-    # Whole-canvas ink check (sample stride 4)
+    # Whole-canvas ink & over-black corruption check (sample stride 4)
     total_ink = 0
+    total_samples = 0
+    black_samples = 0
     row_stride = w * 3
     for y in range(0, h, 4):
         row_off = y * row_stride
         for x in range(0, w, 4):
             idx = row_off + x * 3
             luma = (rgb[idx] * 299 + rgb[idx + 1] * 587 + rgb[idx + 2] * 114) // 1000
+            total_samples += 1
             if luma < 175:
                 total_ink += 1
+            if luma < 15:
+                black_samples += 1
     is_blank = total_ink < 8
+    black_frac = black_samples / max(1, total_samples)
+    is_corrupt_black = black_frac > 0.50
 
     label_ink: dict[str, bool] = {}
     missing_ink_ids: list[str] = []
@@ -334,10 +341,132 @@ def measure_png(
         "expected_width_mm": w_mm,
         "expected_height_mm": h_mm,
         "blank": is_blank,
+        "black_frac": round(black_frac, 4),
+        "corrupt_black": is_corrupt_black,
         "total_ink_samples": total_ink,
         "label_ink": label_ink,
         "missing_ink_ids": missing_ink_ids,
         "decoder": decoder,
+    }
+
+
+def measure_before_after_png(ba_path: Path) -> dict[str, Any]:
+    """Validate BOTH left (BEFORE) and right (AFTER) panels of before_after.png (rejects blank or all-black halves)."""
+    if not ba_path.is_file() or ba_path.stat().st_size <= 100:
+        return {"ok": False, "reason": "before_after.png missing or empty", "left_black": 1.0, "right_black": 1.0}
+    meta = read_png_meta(ba_path)
+    if not meta.valid:
+        return {"ok": False, "reason": f"invalid PNG: {meta.error}", "left_black": 1.0, "right_black": 1.0}
+    try:
+        w, h, rgb, _ = _decode_png_rgb(ba_path)
+    except Exception as exc:
+        return {"ok": False, "reason": f"PNG decode error: {exc}", "left_black": 1.0, "right_black": 1.0}
+    if w < 40 or h < 40:
+        return {"ok": False, "reason": f"too small ({w}x{h})", "left_black": 0.0, "right_black": 0.0}
+
+    # Skip the dark 34px top header banner and central divider gutter when checking left/right content halves
+    y0 = min(44, h // 4)
+    mid = w // 2
+    row_stride = w * 3
+
+    def _scan_half(x1: int, x2: int) -> tuple[int, int, int]:
+        samples = ink = blk = 0
+        for y in range(y0, h, 3):
+            off = y * row_stride
+            for x in range(x1, x2, 3):
+                idx = off + x * 3
+                luma = (rgb[idx] * 299 + rgb[idx + 1] * 587 + rgb[idx + 2] * 114) // 1000
+                samples += 1
+                if luma < 175:
+                    ink += 1
+                if luma < 15:
+                    blk += 1
+        return samples, ink, blk
+
+    ls, li, lb = _scan_half(12, max(16, mid - 12))
+    rs, ri, rb = _scan_half(min(w - 16, mid + 12), max(w - 12, mid + 16))
+    l_black = lb / max(1, ls)
+    r_black = rb / max(1, rs)
+    reasons: list[str] = []
+    if li < 8:
+        reasons.append("BEFORE half is blank")
+    if ri < 8:
+        reasons.append("AFTER half is blank")
+    if l_black > 0.45:
+        reasons.append(f"BEFORE half is corrupt/all-black ({l_black:.1%})")
+    if r_black > 0.45:
+        reasons.append(f"AFTER half is corrupt/all-black ({r_black:.1%})")
+    return {
+        "ok": len(reasons) == 0,
+        "reason": "; ".join(reasons),
+        "left_black": round(l_black, 4),
+        "right_black": round(r_black, 4),
+        "width_px": w,
+        "height_px": h,
+    }
+
+
+def compare_before_after_halves(before_png: Path, after_png: Path) -> dict[str, Any]:
+    """Compare BEFORE and AFTER preview rasters across unedited regions to catch renderer distortion/darkening."""
+    if not before_png.is_file() or not after_png.is_file():
+        return {"ok": False, "reason": "missing before or after preview PNG", "changed_pixel_frac": 1.0, "lum_shift": 255.0}
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(before_png) as bim, Image.open(after_png) as aim:
+            b_rgb = bim.convert("RGB")
+            a_rgb = aim.convert("RGB")
+            tw = 240
+            th = max(24, int(round(tw * (a_rgb.height / max(1, a_rgb.width)))))
+            b_s = b_rgb.resize((tw, th), Image.BILINEAR)
+            a_s = a_rgb.resize((tw, th), Image.BILINEAR)
+            bp = list(b_s.getdata())
+            ap = list(a_s.getdata())
+    except Exception:
+        try:
+            bw, bh, brgb = decode_png_rgb_pure_python(before_png)
+            aw, ah, argb = decode_png_rgb_pure_python(after_png)
+            # Sample common 40x40 grid without Pillow
+            tw = th = 40
+            bp, ap = [], []
+            for gy in range(th):
+                by = min(bh - 1, int(gy * bh / th))
+                ay = min(ah - 1, int(gy * ah / th))
+                for gx in range(tw):
+                    bx = min(bw - 1, int(gx * bw / tw))
+                    ax = min(aw - 1, int(gx * aw / tw))
+                    bi = (by * bw + bx) * 3
+                    ai = (ay * aw + ax) * 3
+                    bp.append((brgb[bi], brgb[bi + 1], brgb[bi + 2]))
+                    ap.append((argb[ai], argb[ai + 1], argb[ai + 2]))
+        except Exception as exc:
+            return {"ok": False, "reason": f"preview decode failed: {exc}", "changed_pixel_frac": 1.0, "lum_shift": 255.0}
+
+    n = max(1, len(bp))
+    changed = 0
+    b_lum_sum = 0.0
+    a_lum_sum = 0.0
+    for (br, bg, bb), (ar, ag, ab) in zip(bp, ap):
+        b_lum_sum += (br * 299 + bg * 587 + bb * 114) / 1000.0
+        a_lum_sum += (ar * 299 + ag * 587 + ab * 114) / 1000.0
+        if max(abs(br - ar), abs(bg - ag), abs(bb - ab)) > 28:
+            changed += 1
+    changed_frac = changed / n
+    b_lum = b_lum_sum / n
+    a_lum = a_lum_sum / n
+    lum_shift = abs(b_lum - a_lum)
+    reasons: list[str] = []
+    if lum_shift > 45.0:
+        reasons.append(f"global brightness distortion between BEFORE ({b_lum:.1f}) and AFTER ({a_lum:.1f})")
+    if changed_frac > 0.48:
+        reasons.append(f"excessive global pixel diff ({changed_frac:.1%}) across unedited canvas")
+    return {
+        "ok": len(reasons) == 0,
+        "reason": "; ".join(reasons),
+        "changed_pixel_frac": round(changed_frac, 4),
+        "before_mean_lum": round(b_lum, 1),
+        "after_mean_lum": round(a_lum, 1),
+        "lum_shift": round(lum_shift, 1),
     }
 
 
@@ -697,18 +826,29 @@ def build_compliance_checks(
     # --- Layout checks LY1-LY7 ---
     if layout is not None:
         m = layout.metrics
+        ly1_hard_ok = (
+            m.node_overlaps == 0
+            and m.group_overlaps == 0
+            and m.label_overlaps == 0
+            and m.label_node_overlaps == 0
+            and m.label_other_edge_crossings <= 1
+        )
+        ly1_verdict = (
+            "pass"
+            if (ly1_hard_ok and m.label_other_edge_crossings == 0)
+            else ("warn" if ly1_hard_ok else "fail")
+        )
         checks.append({
-            "id": "LY1", "target": "zero node, group, or edge-label overlap", "target_source": target_source,
-            "method": "layout_geometry", "expected": "0 overlaps",
+            "id": "LY1", "target": "zero node, group, or edge-label overlap or foreign-edge label crossing", "target_source": target_source,
+            "method": "layout_geometry", "expected": "0 overlaps, 0 label-to-other-edge crossings",
             "observed": (
                 f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, "
-                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}"
+                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}, "
+                f"label_other_edge_crossings={m.label_other_edge_crossings}, "
+                f"label_group_border_overlaps={m.label_group_border_overlaps}, "
+                f"label_max_drift_pt={m.label_max_drift_pt:.1f}"
             ),
-            "verdict": (
-                "pass"
-                if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0 and m.label_node_overlaps == 0)
-                else "fail"
-            ),
+            "verdict": ly1_verdict,
         })
         checks.append({
             "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,
@@ -864,12 +1004,15 @@ def build_compliance_checks(
             "verdict": ("warn" if png_degraded else "pass") if ex1_ok else "fail",
         })
         miss_ink = png_info.get("missing_ink_ids") or []
-        ex2_ok = (not png_info.get("blank")) and (len(miss_ink) == 0)
+        corrupt_blk = bool(png_info.get("corrupt_black"))
+        ex2_ok = (not png_info.get("blank")) and (not corrupt_blk) and (len(miss_ink) == 0)
         checks.append({
-            "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
-            "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
+            "id": "EX2", "target": "PNG ink present inside every label box and non-corrupt render", "target_source": target_source,
+            "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, non-black-corrupt, 0 empty label boxes",
             "observed": "ok" if ex2_ok else (
-                "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+                f"corrupt/all-black PNG (black_frac={png_info.get('black_frac', 1.0):.1%})" if corrupt_blk else (
+                    "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+                )
             ),
             "verdict": "pass" if ex2_ok else "fail",
         })

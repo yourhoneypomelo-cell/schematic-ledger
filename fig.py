@@ -30,8 +30,10 @@ from figkit.contract import (  # noqa: E402
 )
 from figkit.data import (  # noqa: E402
     audit_svg_panels_on_disk,
+    build_data_content_map_entries,
     build_data_panels,
     load_table,
+    parse_edit_request_clauses,
     resolve_data_edit_request,
     resolve_data_path,
     run_propagation_proof,
@@ -44,16 +46,23 @@ from figkit.evidence import (  # noqa: E402
     find_units,
     load_evidence_units,
 )
-from figkit.export import export_figure, make_before_after_png  # noqa: E402
+from figkit.export import (  # noqa: E402
+    audit_rendered_svg_dom,
+    export_figure,
+    export_verified_before_after,
+    make_before_after_png,
+)
 from figkit.ingest import format_scan_stdout, run_scan  # noqa: E402
 from figkit.layout import FigureLayout, apply_ledger_edits, layout_figure, render_text_map  # noqa: E402
 from figkit.ledger import Ledger, parse_ledger_files  # noqa: E402
-from figkit.measure import build_compliance_checks, measure_pdf, measure_png, measure_svg  # noqa: E402
+from figkit.measure import build_compliance_checks, measure_before_after_png, measure_pdf, measure_png, measure_svg  # noqa: E402
 from figkit.patch import (  # noqa: E402
     apply_svg_patch,
     build_patched_content_map,
+    classify_applied_edits,
     parse_patch_file,
     rebuild_from_raster_notice,
+    verify_raw_byte_preservation,
     verify_workorder_edits_on_svg,
 )
 from figkit.report import (  # noqa: E402
@@ -107,11 +116,137 @@ def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _record_workorder_audit(work_dir: Path, stage: str, contract: Any) -> dict[str, Any]:
+    """Record exact workorder file path and SHA-256 read at each stage (scan/build/patch/check)."""
+    audit_path = work_dir / "workorder_audit.json"
+    existing: dict[str, Any] = {}
+    if audit_path.is_file():
+        try:
+            existing = json.loads(audit_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    stages = existing.get("stages") if isinstance(existing.get("stages"), dict) else {}
+    wo_p = getattr(contract, "workorder_path", None)
+    cur_sha = ""
+    cur_bytes = 0
+    cur_path = ""
+    if wo_p is not None and Path(wo_p).is_file():
+        raw_b = Path(wo_p).read_bytes()
+        cur_sha = hashlib.sha256(raw_b).hexdigest()
+        cur_bytes = len(raw_b)
+        cur_path = str(Path(wo_p).resolve())
+    stages[stage] = {"path": cur_path, "bytes": cur_bytes, "sha256": cur_sha}
+    non_empty_shas = [str(v.get("sha256")) for v in stages.values() if isinstance(v, dict) and v.get("sha256")]
+    consistent = len(set(non_empty_shas)) <= 1
+    mismatch_note = ""
+    if not consistent:
+        mismatch_note = "workorder SHA-256 changed across stages: " + ", ".join(
+            f"{st}={v.get('sha256','')[:12]}" for st, v in sorted(stages.items()) if isinstance(v, dict) and v.get("sha256")
+        )
+    out = {
+        "stages": stages,
+        "consistent": consistent,
+        "mismatch_note": mismatch_note,
+        "current_stage": stage,
+        "workorder_path": cur_path,
+        "workorder_sha256": cur_sha,
+    }
+    _write_json(audit_path, out)
+    return out
+
+
+def _write_edit_request_parse(
+    work_dir: Path,
+    contract: Any,
+    wo_audit: dict[str, Any],
+    parsed: Optional[dict[str, Any]] = None,
+) -> None:
+    """Persist structured edit_request parse (target, old/new value, protected rows, raw clauses) in work/."""
+    raw_er = contract.workorder.get("edit_request") if isinstance(getattr(contract, "workorder", None), dict) else None
+    if not raw_er:
+        return
+    if parsed is None:
+        cl = parse_edit_request_clauses(raw_er)
+        parsed_body: dict[str, Any] = {
+            "has_request": bool(cl.get("raw_text")),
+            "row_key": None,
+            "col_name": None,
+            "old_value": cl.get("old_value_hint"),
+            "new_value": cl.get("new_value_hint"),
+            "protected_rows": [],
+            "candidate_targets": [],
+            "clauses": cl.get("clauses") or [],
+            "raw_text": cl.get("raw_text") or "",
+            "error": "",
+        }
+    else:
+        parsed_body = dict(parsed)
+    _write_json(
+        work_dir / "edit_request_parse.json",
+        {
+            "case_id": getattr(contract, "case_id", ""),
+            "stage": wo_audit.get("current_stage", ""),
+            "workorder_path": wo_audit.get("workorder_path", ""),
+            "workorder_sha256": wo_audit.get("workorder_sha256", ""),
+            "raw_edit_request": raw_er,
+            "parsed": parsed_body,
+        },
+    )
+
+
+def _is_empty_starter_ledger(path: Path) -> bool:
+    """Return True if path holds only comments and a bare `figure` header (unused scan starter)."""
+    if not path.is_file():
+        return False
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        cmd = s.split(None, 1)[0].lower()
+        if cmd != "figure":
+            return False
+    return True
+
+
+_CHECK_FIX_HINTS: dict[str, str] = {
+    "LG1": "fix syntax/ref line listed in LEDGER_ERRORS",
+    "PR1": "replace missing @unit_id with valid ID from brief.md or `fig.py find`",
+    "PR2": "use exact entity name from materials (or remove ungrounded term)",
+    "PR3": "verify number in source text/table or add `calc` line",
+    "PR4": "use exact unit string from source materials",
+    "PR5": "pair values & conditions from the SAME source sentence/row",
+    "JD1": "set verb= to a word/stem present in the cited sentence",
+    "JD2": "match operator polarity (-> activate, -| inhibit, -- bind, => convert)",
+    "JD3": "swap edge endpoints or add ok=direction with why=",
+    "JD4": "remove negated relation or add ok=negation with why=",
+    "JD5": "set basis=hedged (dashed) for proposed/inferred passage",
+    "JD6": "cite sentence perturbing edge src directly, or narrow to basis=hedged / ok=perturbation with why=",
+    "NT1": "use discipline-appropriate type (site/surface/catalyst/material/intermediate/molecule) or neutral type=entity",
+    "RL2": "draw containment with in=<group_id>, never as an edge",
+    "RL6": "fix dropped element error above so every authored item renders",
+    "RL7": "re-run `fig.py build` so SVG arrows and legend match ledger",
+    "LY1": "spread crowded nodes/labels, shorten edge labels, or eliminate label-to-other-edge crossings",
+    "LY6": "keep grid <=4 cols (double) / <=2 cols (single) or shorten multi-line labels",
+    "LY8": "connect orphan node with a grounded edge or remove it",
+    "LY9": "re-check group row/col range so edges do not cut group header",
+    "DT4": "check exact paired error column (err=<paired_err_col>) in brief.md table block",
+    "DT5": "verify exact row key & new value for workorder edit_request",
+    "CP1": "add missing workorder required_elements as drawn nodes/edges/panels",
+    "CP4": "add authored `caption \"... not to scale.\"` when scale=none",
+    "CP5": "apply every item in workorder edit_request/required_edits & ensure non-corrupt before_after.png",
+    "CP6": "bind source CSV/XLSX via `data` + `panel` lines",
+    "EX2": "re-export PNG so canvas is neither blank nor black-corrupted and all labels have ink",
+    "VE1": "re-run `fig.py patch` (never re-serialize or change LF/CRLF of provided SVG)",
+    "VE5": "inspect rendered patched SVG for edited text overlap or canvas-edge clipping",
+}
+
+
 def _build_content_map_entries(
     layout: FigureLayout,
     unit_map: dict[str, Any],
     export_checks: dict[str, dict[str, Optional[bool]]],
     version: str = "v1",
+    bound_panels: Optional[list[Any]] = None,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
 
@@ -134,7 +269,7 @@ def _build_content_map_entries(
     for n in layout.nodes:
         sid, loc, sent = _src_meta(n.spec.sources)
         entries.append({
-            "id": n.spec.id, "kind": "node", "label": n.spec.label,
+            "id": n.spec.id, "kind": "node", "label": n.spec.label, "type": n.spec.ntype,
             "source_id": sid, "locator": loc, "sentence": sent,
             "version": version, "export_check": export_checks.get(n.spec.id, {}),
         })
@@ -146,12 +281,27 @@ def _build_content_map_entries(
             "basis": e.spec.basis, "cond": e.spec.cond, "why": e.spec.why,
             "version": version, "export_check": export_checks.get(e.spec.id, {}),
         })
+    if bound_panels:
+        entries.extend(build_data_content_map_entries(bound_panels, version=version))
     return entries
 
 
 def cmd_scan(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
     res = run_scan(in_dir, work_dir, out_dir)
+    wo_audit = _record_workorder_audit(work_dir, "scan", res.contract)
+    _write_edit_request_parse(work_dir, res.contract, wo_audit, parsed=None)
+    # Record scan workorder hash inside partial result.json as well
+    res_p = out_dir / "result.json"
+    if res_p.is_file():
+        try:
+            robj = json.loads(res_p.read_text(encoding="utf-8"))
+            rrec = robj.get("run_record") if isinstance(robj.get("run_record"), dict) else {}
+            rrec["workorder_audit"] = wo_audit
+            robj["run_record"] = rrec
+            write_result_json(res_p, robj, res.contract)
+        except Exception:
+            pass
     print(format_scan_stdout(res))
     return 0
 
@@ -182,6 +332,12 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         ledger_paths = [Path(p) for p in args.ledger]
     else:
         ledger_paths = sorted(work_dir.glob("ledger*.txt"), key=lambda p: p.name)
+        part_paths = [p for p in ledger_paths if p.name != "ledger.txt"]
+        if part_paths:
+            ledger_paths = [
+                p for p in ledger_paths
+                if not (p.name == "ledger.txt" and _is_empty_starter_ledger(p))
+            ]
 
     if not ledger_paths:
         print(f"FAIL: no ledger*.txt found in {work_dir}")
@@ -197,6 +353,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
 
     # Load case contract if input_dir exists
     contract = load_case_contract(in_dir)
+    wo_audit = _record_workorder_audit(work_dir, "build", contract)
     wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
     target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
     target_width_mm: Optional[float] = None
@@ -418,6 +575,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if bound_panels:
         # Automatically run DT5 single-cell propagation proof with exact longest-first row-key resolution!
         er_resolved = resolve_data_edit_request(contract.workorder, bound_panels)
+        _write_edit_request_parse(work_dir, contract, wo_audit, parsed=er_resolved)
         dt5_raw = run_propagation_proof(
             active_ledger,
             input_dir=data_in_dir,
@@ -442,12 +600,15 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "column": dt5_raw.get("column"),
                 "before_value": dt5_raw.get("before_value"),
                 "after_value": dt5_raw.get("after_value"),
+                "protected_rows": er_resolved.get("protected_rows") or [],
                 "verdict": dt5_raw.get("verdict"),
                 "observed": dt5_raw.get("observed"),
             }
             if edit_record is None:
                 edit_record = dt5_record
                 _write_json(out_dir / "edit_record.json", edit_record)
+    else:
+        _write_edit_request_parse(work_dir, contract, wo_audit, parsed=None)
     if dt6_checks:
         dt_checks.extend(dt6_checks)
 
@@ -475,24 +636,44 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         pdf_item = export_bundle.items.get("pdf")
         png_degraded = bool(png_item and png_item.degraded)
         pdf_degraded = bool(pdf_item and pdf_item.degraded)
-        # Generate before_after.png when v1 -> v2 edit OR data-cell update ran
+        # Generate verified before_after.png (same renderer, white background, viewport, unedited-region audit)
+        ba_audit_build: Optional[dict[str, Any]] = None
         if edit_record is not None and "png" in format_paths:
+            after_rt = png_item.route if png_item else ""
             if edit_record.get("mode") == "data_cell_propagation_proof" and (versions_dir / "v2_data_update.svg").is_file():
-                v2_bundle = export_figure(
-                    versions_dir / "v2_data_update.svg", versions_dir, layout=None, formats=["png"],
-                    dpi=min(150, target_dpi), stem="v2_data_preview",
+                ba_audit_build = export_verified_before_after(
+                    svg_path,
+                    versions_dir / "v2_data_update.svg",
+                    versions_dir,
+                    before_after_path,
+                    after_png_existing=None,
+                    after_route_existing=after_rt,
+                    layout_before=layout,
+                    layout_after=None,
+                    bound_panels=bound_panels,
+                    dpi=min(150, target_dpi),
+                    target_width_mm=target_width_mm,
+                    before_stem="v1_data_preview",
+                    after_stem="v2_data_preview",
                 )
-                v2_png = v2_bundle.path_of("png")
-                if v2_png is not None:
-                    make_before_after_png(format_paths["png"], v2_png, before_after_path)
             else:
-                v1_bundle = export_figure(
-                    v1_svg, versions_dir, layout=layout_v1, formats=["png"],
-                    dpi=min(150, target_dpi), stem="v1_preview",
+                ba_audit_build = export_verified_before_after(
+                    v1_svg,
+                    svg_path,
+                    versions_dir,
+                    before_after_path,
+                    after_png_existing=format_paths.get("png"),
+                    after_route_existing=after_rt,
+                    layout_before=layout_v1,
+                    layout_after=layout,
+                    bound_panels=bound_panels,
+                    dpi=min(150, target_dpi),
+                    target_width_mm=target_width_mm,
+                    before_stem="v1_preview",
+                    after_stem="v2_preview",
                 )
-                v1_png = v1_bundle.path_of("png")
-                if v1_png is not None:
-                    make_before_after_png(v1_png, format_paths["png"], before_after_path)
+            edit_record["before_after_audit"] = ba_audit_build
+            _write_json(out_dir / "edit_record.json", edit_record)
 
     # Measure SVG, PNG, PDF and build full compliance profile
     svg_info = measure_svg(svg_path, require_standard_layers=True)
@@ -585,8 +766,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         contract_notes=contract.notes,
     )
 
-    # Write content_map.json, compliance_report.json, build_history, rework_record, REPORT.md, result.json
-    cmap = _build_content_map_entries(layout, unit_map, export_checks, version=active_version)
+    # Write content_map.json (including traceable data_mark & error_bar table rows/cols), compliance_report.json, etc.
+    cmap = _build_content_map_entries(layout, unit_map, export_checks, version=active_version, bound_panels=bound_panels)
     cmap_path = out_dir / "content_map.json"
     _write_json(cmap_path, cmap)
 
@@ -684,6 +865,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "require_standard_layers": True,
             },
             "artifact_hashes": art_hashes,
+            "workorder_audit": wo_audit,
         },
         "sources": cited_sources,
         "uncertainty": uncertainty,
@@ -701,7 +883,9 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if failed_items:
         fail_lines.append(f"FAILED_CHECKS ({len(failed_items)}):")
         for fc in failed_items[:8]:
-            fail_lines.append(f"  [{fc['id']} FAIL] {fc.get('observed', '')} (expected: {fc.get('expected', '')})")
+            hint = _CHECK_FIX_HINTS.get(str(fc.get("id", "")), "")
+            hint_s = f" -> {hint}" if hint else ""
+            fail_lines.append(f"  [{fc['id']} FAIL] {fc.get('observed', '')}{hint_s}")
     budget_map = max(4, 34 - len(out_lines) - len(fail_lines))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
@@ -736,6 +920,7 @@ def cmd_svg(args: argparse.Namespace, t0: float) -> int:
 def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
     contract = load_case_contract(in_dir)
+    wo_audit_p = _record_workorder_audit(work_dir, "patch", contract)
     wo = contract.workorder
 
     # Locate original provided SVG
@@ -780,9 +965,32 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     orig_copy.write_bytes(orig_svg.read_bytes())
 
     patched_svg = out_dir / "figure.svg"
-    patched_svg.write_text(pres.patched_svg_text, encoding="utf-8")
-    (versions_dir / "patched.svg").write_text(pres.patched_svg_text, encoding="utf-8")
-    _write_json(out_dir / "edit_record.json", pres.to_edit_record(orig_svg, patched_svg))
+    patched_bytes = pres.patched_svg_text.encode("utf-8")
+    patched_svg.write_bytes(patched_bytes)
+    (versions_dir / "patched.svg").write_bytes(patched_bytes)
+    # Real raw-byte comparison on disk outside edited element spans (catches LF->CRLF or stray byte drift!)
+    raw_byte_audit = verify_raw_byte_preservation(orig_copy, patched_svg, pres.applied)
+    pres.untouched_bytes_identical = bool(pres.untouched_bytes_identical and raw_byte_audit.get("byte_preserving"))
+    for chk in pres.compliance_checks:
+        if chk.get("id") == "VE1":
+            lf_note = (
+                f" outside_lf_to_crlf={raw_byte_audit.get('outside_lf_to_crlf', 0)}"
+                if raw_byte_audit.get("outside_lf_to_crlf")
+                else ""
+            )
+            diff_note = (
+                f" outside_byte_diffs={raw_byte_audit.get('outside_byte_diffs', 0)}"
+                if raw_byte_audit.get("outside_byte_diffs")
+                else ""
+            )
+            chk["method"] = "raw_byte_span_comparison"
+            chk["observed"] = (
+                f"applied={len(pres.applied)} refused={len(pres.refused)} "
+                f"byte_preserved={pres.untouched_bytes_identical}{diff_note}{lf_note}"
+            )
+            chk["verdict"] = "pass" if (pres.untouched_bytes_identical and len(pres.refused) == 0 and len(pres.applied) > 0) else "fail"
+    edit_rec_disk = pres.to_edit_record(orig_svg, patched_svg, workorder=wo, raw_byte_audit=raw_byte_audit)
+    _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
     wo_exp = wo.get("export") if isinstance(wo.get("export"), dict) else {}
     target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
@@ -809,15 +1017,24 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         for fmt, it in export_bundle.items.items():
             if it.ok and it.path:
                 format_paths[fmt] = it.path
-        # Generate before_after.png comparing untouched original vs patched
+        # Generate verified before_after.png using identical renderer, white background, viewport & unedited-region audit
+        ba_audit_p: Optional[dict[str, Any]] = None
         if "png" in format_paths:
-            b_bundle = export_figure(
-                orig_copy, versions_dir, layout=None, formats=["png"],
-                dpi=min(150, target_dpi), target_width_mm=target_width_mm, stem="original_preview",
+            after_rt_p = export_bundle.items["png"].route if (export_bundle and "png" in export_bundle.items) else ""
+            ba_audit_p = export_verified_before_after(
+                orig_copy,
+                patched_svg,
+                versions_dir,
+                before_after_path,
+                after_png_existing=format_paths.get("png"),
+                after_route_existing=after_rt_p,
+                dpi=min(150, target_dpi),
+                target_width_mm=target_width_mm,
+                before_stem="original_preview",
+                after_stem="patched_preview",
             )
-            b_png = b_bundle.path_of("png")
-            if b_png is not None:
-                make_before_after_png(b_png, format_paths["png"], before_after_path)
+            edit_rec_disk["before_after_audit"] = ba_audit_p
+            _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
     svg_info = measure_svg(patched_svg, require_standard_layers=False)
     inv_after = inspect_svg(patched_svg)
@@ -836,13 +1053,18 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         target_source=("workorder" if wo_exp else "default"),
         format_paths=format_paths,
     )
-    edit_rec_pre = pres.to_edit_record(orig_svg, patched_svg)
+    edit_rec_pre = edit_rec_disk
     svg_edit_audit = verify_workorder_edits_on_svg(
         patched_svg,
         contract.workorder,
         original_svg_path=orig_copy,
         versions_dir=versions_dir,
         edit_record=edit_rec_pre,
+    )
+    ba_check = (
+        edit_rec_disk.get("before_after_audit")
+        if (not args.no_export and "png" in format_paths and isinstance(edit_rec_disk.get("before_after_audit"), dict))
+        else (measure_before_after_png(before_after_path) if (not args.no_export and "png" in format_paths) else {"ok": True})
     )
     cp_checks = evaluate_completeness_checks(
         contract=contract,
@@ -851,10 +1073,63 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         patched_texts=[t["text"] for t in inv_after["texts"]],
         edit_record=edit_rec_pre,
         svg_edit_audit=svg_edit_audit,
-        before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0,
+        before_after_exists=bool(ba_check.get("ok")),
         exports_ran=(not args.no_export),
     )
-    all_checks = list(pres.compliance_checks) + cp_checks + meas_checks
+    if not ba_check.get("ok"):
+        for c in cp_checks:
+            if c.get("id") == "CP5":
+                c["observed"] = f"{c.get('observed', '')} | before_after_defect={ba_check.get('reason')}"
+                c["verdict"] = "fail"
+    ve5_checks: list[dict[str, Any]] = []
+    ve5_clip_warnings: list[dict[str, str]] = []
+    if not args.no_export:
+        edited_ids = {str(e.get("id") or "") for e in pres.applied if e.get("id")}
+        strict_no_extra = (contract.workorder.get("allow_extra_edits") is False)
+        dom_aud = audit_rendered_svg_dom(
+            patched_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
+        )
+        if dom_aud.get("ran"):
+            ed_iss = dom_aud.get("edited_issues") or []
+            ov_n = len(dom_aud.get("overlaps") or [])
+            cl_list = dom_aud.get("clipped") or []
+            cl_n = len(cl_list)
+            ed_overlaps = [x for x in ed_iss if "overlap" in x.lower()]
+            ed_clips = [c for c in cl_list if c.get("id") in edited_ids]
+            severe_ed_clips = [c for c in ed_clips if float(c.get("overflow_px") or 0.0) > 15.0]
+            # Under strict allow_extra_edits=false, text overlaps and severe (>15px) clips remain hard FAIL,
+            # while minor (<=15px) canvas-edge clips on a required text edit downgrade to WARN + human_confirmation
+            # instead of deadlocking VE5 against CP5's no-extra-edits lock.
+            if ed_overlaps or ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
+                verdict_ve5 = "fail"
+            elif ov_n > 0 or cl_n > 0 or ed_iss:
+                verdict_ve5 = "warn"
+                if strict_no_extra and ed_clips:
+                    for c in ed_clips:
+                        ve5_clip_warnings.append({
+                            "element_id": str(c.get("id") or ""),
+                            "reason": (
+                                f"minor_canvas_clip ({c.get('overflow_px')}px) on required text edit under "
+                                "allow_extra_edits=false (repositioning forbidden by workorder)"
+                            ),
+                        })
+            else:
+                verdict_ve5 = "pass"
+            obs_ve5 = (
+                f"texts={dom_aud.get('text_count', 0)} overlaps={ov_n} clipped={cl_n}"
+                + (f" edited_issues={ed_iss[:3]}" if ed_iss else "")
+                + (" [minor clip downgraded to warn under allow_extra_edits=false]" if ve5_clip_warnings else "")
+            )
+            ve5_checks.append({
+                "id": "VE5",
+                "target": "rendered patched SVG has no severe text overlap or edited text clipping",
+                "target_source": "visual_audit",
+                "method": "chromium_dom_bbox_audit",
+                "expected": "0 edited text overlaps/clips, <4 total overlaps",
+                "observed": obs_ve5,
+                "verdict": verdict_ve5,
+            })
+    all_checks = list(pres.compliance_checks) + ve5_checks + cp_checks + meas_checks
 
     units_path = work_dir / "evidence_units.json"
     unit_map = {u.id: u for u in load_evidence_units(units_path)} if units_path.is_file() else {}
@@ -873,12 +1148,12 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     )
 
     elapsed = _elapsed_seconds(work_dir, t0)
-    edit_rec = pres.to_edit_record(orig_svg, patched_svg)
+    edit_rec = edit_rec_disk
     build_hist = update_build_history(work_dir, stage="patch", status=status, checks=all_checks, elapsed_s=elapsed)
     human_conf_p = [
         {"element_id": d["connector_id"], "reason": f"dangling_connector after moving {d['moved_id']}"}
         for d in pres.dangling_connectors
-    ]
+    ] + ve5_clip_warnings
     rework_rec = build_rework_record(
         human_confirmation=human_conf_p, edit_record=edit_rec,
         total_elements=len(cmap), stage="patch",
@@ -952,6 +1227,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "require_standard_layers": False,
             },
             "artifact_hashes": art_hashes_p,
+            "workorder_audit": wo_audit_p,
         },
     }
     for ck, cpath in mirrored_patch.items():
@@ -978,6 +1254,7 @@ def _file_sha256(path: Path) -> str:
 def cmd_check(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
     contract = load_case_contract(in_dir)
+    wo_audit_c = _record_workorder_audit(work_dir, "check", contract)
     res_path = out_dir / "result.json"
     if not res_path.is_file():
         print(f"FAIL: {res_path} does not exist. Run `fig.py build` or `fig.py patch` first.")
@@ -1097,6 +1374,47 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     for dtc in disk_dt_checks:
         live_overrides[dtc["id"]] = dtc
 
+    # Live disk raw-byte preservation audit (VE1) whenever a provided original SVG exists in versions/original.svg
+    orig_svg_copy = out_dir / "versions" / "original.svg"
+    if orig_svg_copy.is_file() and svg_p.is_file() and run_rec.get("stage") == "patch":
+        er_p_ve = out_dir / "edit_record.json"
+        applied_for_ve: list[dict[str, Any]] = []
+        refused_n_ve = 0
+        er_data_ve: Optional[dict[str, Any]] = None
+        if er_p_ve.is_file():
+            try:
+                er_data_ve = json.loads(er_p_ve.read_text(encoding="utf-8"))
+                applied_for_ve = list(er_data_ve.get("applied") or [])
+                refused_n_ve = len(er_data_ve.get("refused") or []) if isinstance(er_data_ve.get("refused"), list) else int(er_data_ve.get("refused") or 0)
+            except Exception:
+                er_data_ve = None
+        raw_ve = verify_raw_byte_preservation(orig_svg_copy, svg_p, applied_for_ve)
+        bp_actual = bool(raw_ve.get("byte_preserving"))
+        if isinstance(res_obj.get("editable_source"), dict):
+            res_obj["editable_source"]["byte_preserving"] = bp_actual
+        if isinstance(er_data_ve, dict):
+            er_data_ve["byte_preserving"] = bp_actual
+            er_data_ve["raw_byte_audit"] = raw_ve
+            _write_json(er_p_ve, er_data_ve)
+            if isinstance(res_obj.get("change_records"), dict):
+                res_obj["change_records"]["byte_preserving"] = bp_actual
+                res_obj["change_records"]["raw_byte_audit"] = raw_ve
+        lf_n = int(raw_ve.get("outside_lf_to_crlf") or 0)
+        diff_n = int(raw_ve.get("outside_byte_diffs") or 0)
+        ve1_obs = f"applied={len(applied_for_ve)} refused={refused_n_ve} byte_preserved={bp_actual}"
+        if diff_n:
+            ve1_obs += f" outside_byte_diffs={diff_n}"
+        if lf_n:
+            ve1_obs += f" outside_lf_to_crlf={lf_n}"
+        live_overrides["VE1"] = {
+            "id": "VE1",
+            "target": "only intended element spans changed; outside bytes identical",
+            "method": "live_raw_byte_span_comparison",
+            "expected": "untouched bytes identical, 0 refused ops",
+            "observed": ve1_obs,
+            "verdict": "pass" if (bp_actual and refused_n_ve == 0 and len(applied_for_ve) > 0) else "fail",
+        }
+
     # Live disk CP5 per-item audit: compare EVERY requested SVG/data edit against saved figure.svg (+ edit_record & before_after)
     wo_req_edit = bool(contract.workorder.get("edit_request") or contract.workorder.get("required_edits"))
     unmet_requirements: list[str] = []
@@ -1106,6 +1424,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         er_obj: Optional[dict[str, Any]] = None
         er_ok = False
         er_obs = "edit_record.json missing"
+        extra_eds_live: list[dict[str, Any]] = []
         req_edits_list = contract.workorder.get("required_edits")
         req_count = len(req_edits_list) if isinstance(req_edits_list, list) and req_edits_list else 1
         if er_p.is_file() and er_p.stat().st_size > 2:
@@ -1117,7 +1436,24 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 )
                 n_ref = len(er_obj.get("refused") or []) if isinstance(er_obj.get("refused"), list) else int(er_obj.get("refused") or 0)
                 er_ok = (n_app >= req_count) and (n_ref == 0)
-                er_obs = f"applied={n_app}/{req_count} refused={n_ref}"
+                if isinstance(req_edits_list, list) and req_edits_list and isinstance(er_obj.get("applied"), list):
+                    cls_live = classify_applied_edits(er_obj["applied"], contract.workorder)
+                    extra_eds_live = cls_live["extra_edits"]
+                    er_obj["workorder_required_count"] = cls_live["workorder_required_count"]
+                    er_obj["workorder_matched_count"] = cls_live["workorder_matched_count"]
+                    er_obj["workorder_completed"] = cls_live["workorder_completed"]
+                    er_obj["extra_edits_count"] = len(extra_eds_live)
+                    er_obj["extra_edits"] = extra_eds_live
+                    _write_json(er_p, er_obj)
+                    er_obs = f"workorder={cls_live['workorder_completed']} refused={n_ref}"
+                    if extra_eds_live:
+                        ex_s = ", ".join(
+                            f"{ex.get('target_id')}.{ex.get('property')}(allowed={ex.get('allowed_by_workorder', False)})"
+                            for ex in extra_eds_live[:4]
+                        )
+                        er_obs += f" extra_edits={len(extra_eds_live)} [{ex_s}]"
+                else:
+                    er_obs = f"workorder={min(n_app, req_count)}/{req_count} refused={n_ref}"
             except Exception as exc:
                 er_obs = f"edit_record parse error: {exc}"
         svg_ed = verify_workorder_edits_on_svg(
@@ -1131,9 +1467,16 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         )
         unmet_requirements.extend(svg_ed.get("unmet") or [])
         need_ba = "png" in req_formats
-        ba_ok = (not need_ba) or (ba_p.is_file() and ba_p.stat().st_size > 100)
-        if not ba_ok:
-            unmet_requirements.append("before_after.png missing on disk")
+        if need_ba:
+            ba_aud = measure_before_after_png(ba_p)
+            er_ba = er_obj.get("before_after_audit") if isinstance(er_obj, dict) and isinstance(er_obj.get("before_after_audit"), dict) else None
+            ba_ok = bool(ba_aud.get("ok")) and (True if er_ba is None else bool(er_ba.get("ok")))
+            if not ba_aud.get("ok"):
+                unmet_requirements.append(f"before_after.png defect: {ba_aud.get('reason', 'missing')}")
+            elif er_ba is not None and not er_ba.get("ok"):
+                unmet_requirements.append(f"before_after preview distortion: {er_ba.get('reason', 'mismatch')}")
+        else:
+            ba_ok = True
         cp5_live_ok = er_ok and ba_ok and bool(svg_ed.get("ok"))
         obs_str = f"{er_obs} before_after_ok={ba_ok}"
         if unmet_requirements:
@@ -1147,9 +1490,23 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             "observed": obs_str,
             "verdict": "pass" if cp5_live_ok else "fail",
         }
+        if extra_eds_live:
+            cp5_live["extra_edits"] = extra_eds_live
         if unmet_requirements:
             cp5_live["unmet_requirements"] = list(unmet_requirements)
         live_overrides["CP5"] = cp5_live
+
+    # Workorder immutability check across scan/build/patch/check (WO1: catches rewritten/swapped workorder!)
+    if not wo_audit_c.get("consistent", True):
+        live_overrides["WO1"] = {
+            "id": "WO1",
+            "target": "workorder read by scan, build/patch, and check matches untouched original",
+            "target_source": "contract",
+            "method": "workorder_sha256_audit",
+            "expected": "identical workorder SHA-256 across all stages",
+            "observed": str(wo_audit_c.get("mismatch_note") or "workorder hash mismatch across stages"),
+            "verdict": "fail",
+        }
 
     # Run contract audit (CT1-CT3) and in-run 12-defect self-check (< 10 s)
     ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
@@ -1201,6 +1558,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         raw_b = fp.read_bytes()
         new_hashes[fp.name] = {"format": fmt_k, "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
     run_rec["artifact_hashes"] = new_hashes
+    run_rec["workorder_audit"] = wo_audit_c
     run_rec["live_disk_reverified"] = True
     res_obj["run_record"] = run_rec
 
@@ -1260,7 +1618,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     else:
         for fc in merged_checks:
             if fc.get("verdict") == "fail":
-                lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:220]}")
+                hint = _CHECK_FIX_HINTS.get(str(fc.get("id", "")), "")
+                hint_s = f" -> {hint}" if hint else ""
+                lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:200]}{hint_s}")
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
     lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")

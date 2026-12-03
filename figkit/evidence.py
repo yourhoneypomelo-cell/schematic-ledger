@@ -624,13 +624,113 @@ def _check_claim_cooccurrence(
     return None
 
 
+_BIO_ONLY_NODE_TYPES = {"protein", "kinase", "enzyme", "phosphatase", "receptor", "gene", "tf", "cell", "organelle"}
+_INORGANIC_SITE_RE = re.compile(
+    r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|nanoparticle|monolayer|crystal\s+facet)\b"
+    r"|\b(?:ag|cu|pt|au|pd|ni|fe|co|zn|ti|ir|ru|rh|sn|bi|al|si|zn)\b[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
+    flags=re.I,
+)
+_BIO_DOMAIN_GUARD_RE = re.compile(
+    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|metalloprotein|metalloenzyme|heme|cytochrome)\b",
+    flags=re.I,
+)
+_PERT_STOP_WORDS = {
+    "the", "a", "an", "its", "their", "this", "that", "these", "those", "our", "of", "in", "by",
+    "genetic", "functional", "pharmacological", "chemical", "cellular", "specific", "complete",
+    "partial", "selective", "conditional", "endogenous", "exogenous", "enhanced", "reduced",
+    "cell", "cells", "cancer", "tumor", "lung", "human", "mouse", "mice", "gene", "genes",
+    "protein", "proteins", "expression", "level", "levels", "activity", "effect", "effects",
+    "anti", "metastasis", "migration", "invasion", "signaling", "pathway", "function", "marker",
+    "markers", "epithelial", "mesenchymal", "surface", "sites",
+}
+
+
+def _check_node_type_domain(node: NodeSpec) -> Optional[str]:
+    """Generic cross-domain node-type audit (NT1): catch biological types applied to inorganic/metal sites or layers."""
+    nt = (node.ntype or "default").strip().lower()
+    if nt not in _BIO_ONLY_NODE_TYPES:
+        return None
+    raw_lbl = f"{node.label} {node.aka}".strip()
+    if _INORGANIC_SITE_RE.search(raw_lbl) and not _BIO_DOMAIN_GUARD_RE.search(raw_lbl):
+        return (
+            f"node '{node.id}' ({node.label!r}) uses biological type={nt!r} for a non-biological site/catalyst/material; "
+            "use a discipline-appropriate type (site, surface, catalyst, material, intermediate, molecule) or neutral type=entity"
+        )
+    return None
+
+
+def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
+    """Extract normalized entity tokens directly attached to perturbation cues in a cited sentence."""
+    targets: list[str] = []
+
+    def _add_span(span: str) -> None:
+        cleaned = re.sub(r"[^a-z0-9αβγδ\u4e00-\u9fff\-_/]+", " ", span).strip()
+        toks = [t for t in cleaned.split() if len(t) >= 2 and t not in _PERT_STOP_WORDS]
+        if not toks:
+            return
+        # Prefer compact technical identifier tokens first, then joined phrase
+        for tok in toks:
+            if tok not in targets:
+                targets.append(tok)
+        joined = " ".join(toks[:2])
+        if len(toks) >= 2 and joined not in targets:
+            targets.append(joined)
+
+    # 1. Post-nominal English: "loss/deletion/deficiency/knockout/knockdown/depletion/overexpression/rescue of <ENTITY>"
+    for m in re.finditer(
+        r"\b(?:loss|deletion|deficiency|knockout|knockdown|depletion|ablation|silencing|inhibition|inactivation|overexpression|re-?expression|rescue|mutation)\s+of\s+([a-z0-9αβγδ\-_/]+(?:\s+[a-z0-9αβγδ\-_/]+){0,2})",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+
+    # 2. Pre-nominal English: "<ENTITY> loss/deficiency/deletion/knockout/knockdown/KO/KD/depletion/overexpression/re-expression/rescue/mutation"
+    for m in re.finditer(
+        r"\b([a-z0-9αβγδ\-_/]{2,24})\s+(?:loss|deficiency|deletion|knockout|knockdown|depletion|ablation|ko|kd|overexpression|re-?expression|rescue|mutant|mutation|silencing|inactivation)\b",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+
+    # 3. Active rescue / restoration subject: "<ENTITY> (almost|largely|significantly)? rescued/restored/reversed ..."
+    for m in re.finditer(
+        r"\b([a-z0-9αβγδ\-_/]{2,24})\s+(?:(?:almost|largely|significantly|markedly|effectively|completely)\s+)?(?:rescued|restored|reversed|mimics|mimicked)\b",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+
+    # 4. Chinese perturbation targets: "敲除/敲低/缺失/过表达/回补 <ENTITY>" or "<ENTITY> 敲除/敲低/缺失"
+    for m in re.finditer(r"(?:敲除|敲低|缺失|删除|过表达|回补|抑制)\s*([a-z0-9αβγδ\-_/]{2,20}|[\u4e00-\u9fff]{2,8})", sentence_norm):
+        _add_span(m.group(1))
+    for m in re.finditer(r"([a-z0-9αβγδ\-_/]{2,20})\s*(?:敲除|敲低|缺失|删除|过表达|回补)", sentence_norm):
+        _add_span(m.group(1))
+
+    return targets
+
+
+def _entity_matches_perturbed(src_id: str, src_ents: list[str], perturbed_targets: list[str]) -> bool:
+    """Return True if edge source matches any extracted perturbed entity token in the cited sentence."""
+    cands = [normalize_text(src_id)] + [normalize_text(t) for t in src_ents if t]
+    cands = [c for c in cands if len(c) >= 2 and c not in _PERT_STOP_WORDS]
+    for pt in perturbed_targets:
+        pt_c = re.sub(r"[\s\-_/]+", "", pt)
+        for c in cands:
+            c_c = re.sub(r"[\s\-_/]+", "", c)
+            if c == pt or (len(c_c) >= 3 and (c_c == pt_c or c_c in pt_c or pt_c in c_c)):
+                return True
+            # Greek alpha/beta normalization (e.g. ampka2 <-> ampkα2)
+            c_g = c_c.replace("α", "a").replace("β", "b")
+            pt_g = pt_c.replace("α", "a").replace("β", "b")
+            if len(c_g) >= 3 and (c_g == pt_g or c_g in pt_g or pt_g in c_g):
+                return True
+    return False
+
+
 def audit_ledger_evidence(
     ledger: Ledger,
     units: list[EvidenceUnit],
     lexicon: Optional[dict[str, Any]] = None,
     verified_calc_numbers: Optional[set[str]] = None,
 ) -> EvidenceAudit:
-    """Run PR1-PR5, JD1-JD6, and RL1-RL2 across every group, node, and edge in `ledger`."""
+    """Run PR1-PR5, JD1-JD6, RL1-RL2, and NT1 across every group, node, and edge in `ledger`."""
     lex = lexicon or load_lexicon()
     calc_nums = set(verified_calc_numbers or set())
     unit_map = {u.id: u for u in units}
@@ -643,6 +743,7 @@ def audit_ledger_evidence(
     jd_fails: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
     jd_warns: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
     rl_fails: dict[str, list[str]] = {"RL1": [], "RL2": []}
+    nt_fails: list[str] = []
 
     def check_entity_provenance(
         elem_id: str,
@@ -767,12 +868,19 @@ def audit_ledger_evidence(
         if strength == "none":
             audit.dropped_group_ids.add(g.id)
 
-    # 2. Audit nodes
+    # 2. Audit nodes (provenance + NT1 cross-domain node-type check)
     for n in ledger.nodes:
         strength = check_entity_provenance(n.id, n.label, n.aka, n.sources, n.line_no, is_group=False)
         audit.element_strength[n.id] = strength
         if strength == "none":
             audit.dropped_node_ids.add(n.id)
+        nt_err = _check_node_type_domain(n)
+        if nt_err:
+            audit.attention.append(AttentionItem(
+                "NT1", n.line_no, n.id, "fail", nt_err,
+                resolution="Use a discipline-appropriate node type (site, surface, catalyst, material, intermediate, molecule) or neutral type=entity",
+            ))
+            nt_fails.append(f"L{n.line_no} {n.id}: {nt_err}")
 
     # 3. Audit edges: PR1-PR4 + RL1-RL2 + JD1-JD6
     for e in ledger.edges:
@@ -1080,16 +1188,57 @@ def audit_ledger_evidence(
                 ))
                 jd_fails["JD6"].append(f"L{e.line_no} {e.id}: incomplete perturbation why")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
-            elif pert_kind is None and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None and e.ok != "perturbation":
-                msg = (
-                    f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
-                )
-                audit.attention.append(AttentionItem(
-                    "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
-                    resolution="Cite the actual perturbation experiment sentence or change basis=direct",
-                ))
-                jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
-                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
+            else:
+                # Perturbation-target correspondence check: verify the actually perturbed entity in the cited
+                # sentence matches edge.src (e.g., citing upstream AMPK/PHF2 loss does not directly prove CDH1 loss!).
+                pert_targets = _extract_perturbed_targets(cited_norm)
+                if pert_targets and e.src in nmap and not _entity_matches_perturbed(e.src, src_ents_p, pert_targets):
+                    if e.ok == "perturbation" and e.why.strip():
+                        audit.attention.append(AttentionItem(
+                            "JD6", e.line_no, e.id, "resolved",
+                            f"Indirect perturbation scope accepted for {e.id} (perturbed={pert_targets[:3]}, edge_src={e.src})",
+                            sentence=cited_raw, decision=e.why,
+                        ))
+                        audit.uncertainty.append({
+                            "element_id": e.id,
+                            "kind": "indirect_perturbation_scope",
+                            "note": f"Cited sentence perturbs {pert_targets[:3]}, not {e.src}: {e.why}",
+                            "sources": found_ids,
+                        })
+                        audit.human_confirmation.append({
+                            "element_id": e.id,
+                            "line_no": e.line_no,
+                            "reason": f"JD6 indirect perturbation scope (ok=perturbation): perturbed={pert_targets[:3]} != src={e.src}",
+                        })
+                    else:
+                        msg = (
+                            f"Edge {e.src} {e.op} {e.dst}: perturbation-target mismatch — cited sentence perturbs "
+                            f"{pert_targets[:3]}, not edge source {e.src!r} ({nmap[e.src].label!r})"
+                        )
+                        audit.attention.append(AttentionItem(
+                            "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                            resolution=(
+                                f"Cite a sentence directly perturbing/rescuing {e.src!r}, OR switch edge source to "
+                                f"the actually perturbed entity, OR narrow to basis=hedged / ok=perturbation recording indirect scope in why=\"...\""
+                            ),
+                        ))
+                        jd_fails["JD6"].append(f"L{e.line_no} {e.id}: perturbed {pert_targets[:3]} != src {e.src}")
+                        audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
+                elif (
+                    pert_kind is None
+                    and not pert_targets
+                    and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None
+                    and e.ok != "perturbation"
+                ):
+                    msg = (
+                        f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
+                    )
+                    audit.attention.append(AttentionItem(
+                        "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                        resolution="Cite the actual perturbation experiment sentence or change basis=direct",
+                    ))
+                    jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
+                    audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
         elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|"):
             # Only flag when source node is near a loss-of-function cue (avoid flagging e.g. "agonist" direct activation)
             if e.ok == "perturbation" and e.why.strip():
@@ -1186,6 +1335,15 @@ def audit_ledger_evidence(
             "observed": "ok" if not fails else "; ".join(fails[:4]),
             "verdict": "pass" if not fails else "fail",
         })
+
+    audit.compliance_checks.append({
+        "id": "NT1",
+        "target": "node types match entity domain (no biological type on inorganic/metal sites or vice versa)",
+        "method": "node_type_domain_audit",
+        "expected": "0 cross-domain node-type mismatches",
+        "observed": "ok" if not nt_fails else "; ".join(nt_fails[:4]),
+        "verdict": "pass" if not nt_fails else "fail",
+    })
 
     return audit
 

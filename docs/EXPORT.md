@@ -13,7 +13,7 @@ Every compliance target records its `target_source` in `compliance_report.json`:
 | --- | --- | --- | --- | --- | --- | --- |
 | `nature_single` / `nature_double` | 89 / 183 | 5.0 | 0.5 | 300 | Arial, Helvetica | `nature.com/nature/for-authors` |
 | `cell_single` / `cell_double` | 85 / 174 | 6.0 | 0.5 | 300 (1000 line) | Arial, Helvetica | `cell.com/figureguidelines` |
-| `science_single` / `science_double` / `science_full` | 57 / 120 / 175 | 5.0 | 0.5 | 300 (600 line) | Helvetica, Arial | `science.org/content/page/instructions-preparing-initial-manuscript` |
+| `science_single` / `science_double` / `science_full` | 57 / 120 / 175 | 5.0 | 0.5 | 300 (600 line) | Arial, Helvetica | `science.org/content/page/instructions-preparing-initial-manuscript` |
 | `acs_single` / `acs_double` | 82.5 / 177.8 | 6.0 | 0.5 | 300 (1200 line) | Arial, Helvetica | `publish.acs.org/publish/` |
 
 ## Export Route Ladder (`figkit/export.py`)

@@ -59,9 +59,9 @@ def _esc(text: str) -> str:
 
 def _font_stack(primary: str) -> str:
     p = (primary or "Arial").strip()
-    if p.lower() in ("arial", "helvetica"):
-        return "Arial, Helvetica, DejaVu Sans, sans-serif"
-    return f"{p}, Arial, Helvetica, DejaVu Sans, sans-serif"
+    if p.lower() in ("arial", "helvetica", "liberation sans", "dejavu sans", "sans-serif"):
+        return "Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif"
+    return f"{p}, Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif"
 
 
 def _is_chemical_formula_part(part: str) -> bool:
@@ -564,18 +564,65 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
             f'data-head="mutual" points="{poly_e}" fill="{_esc(e.stroke)}" stroke="none"/>'
         )
 
-    # Edge label inside the SAME relation group
-    if e.label_lines and e.label_rect is not None:
-        lr = e.label_rect
+    out.append("    </g>")
+    return out
+
+
+def _nearest_rect_border_pt(lr: "Rect", target: tuple[float, float]) -> tuple[float, float]:
+    """Return the point on rectangle `lr`'s perimeter closest to `target`."""
+    tx, ty = target
+    px = min(max(tx, lr.x), lr.x2)
+    py = min(max(ty, lr.y), lr.y2)
+    # If inside rect (shouldn't happen when drift > 0), snap to closest side
+    if lr.x < tx < lr.x2 and lr.y < ty < lr.y2:
+        dists = [(abs(tx - lr.x), (lr.x, ty)), (abs(lr.x2 - tx), (lr.x2, ty)),
+                 (abs(ty - lr.y), (tx, lr.y)), (abs(lr.y2 - ty), (tx, lr.y2))]
+        return min(dists, key=lambda it: it[0])[1]
+    return (px, py)
+
+
+def _render_edge_label(e: PlacedEdge, font_stack: str) -> list[str]:
+    """Render one color/dash-coded edge-label pill above all edge wires with optional micro-leader (P13)."""
+    if not e.label_lines or e.label_rect is None:
+        return []
+    eid = e.spec.id
+    lr = e.label_rect
+    pill_dash = ' stroke-dasharray="2.6,1.8"' if e.dash else ""
+    out = [
+        f'      <g id="labelwrap-rel-{_esc(eid)}" class="edge-label-group" '
+        f'data-for-edge="{_esc(eid)}" data-op="{_esc(e.spec.op)}">',
+    ]
+    # Draw a subtle leader ONLY when layout flagged true offset ambiguity (never on clean adjacent labels — P14)
+    if e.label_needs_leader and e.label_anchor is not None and e.label_drift_pt > 10.5:
+        ax, ay = e.label_anchor
+        bx, by = _nearest_rect_border_pt(lr, (ax, ay))
+        if math.hypot(ax - bx, ay - by) >= 3.0:
+            out.append(
+                f'        <line id="leader-rel-{_esc(eid)}" class="edge-label-leader" '
+                f'x1="{_f(bx)}" y1="{_f(by)}" x2="{_f(ax)}" y2="{_f(ay)}" '
+                f'stroke="{_esc(e.stroke)}" stroke-width="0.65" stroke-opacity="0.68"{pill_dash} '
+                f'stroke-linecap="round"/>'
+            )
+            out.append(
+                f'        <circle id="anchor-rel-{_esc(eid)}" class="edge-label-anchor" '
+                f'cx="{_f(ax)}" cy="{_f(ay)}" r="1.30" fill="{_esc(e.stroke)}" '
+                f'stroke="#FFFFFF" stroke-width="0.40"/>'
+            )
+    lh = e.label_font_size * 1.22
+    if e.label_vertical:
+        # Rotate pill +90 deg clockwise around (lr.cx, lr.cy) so vertical text reads top-to-bottom (P15/P16)
+        rx0 = lr.cx - lr.h * 0.5
+        ry0 = lr.cy - lr.w * 0.5
+        y0 = ry0 + (lr.w - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
+        out.append(f'        <g transform="rotate(90 {_f(lr.cx)} {_f(lr.cy)})">')
         out.append(
-            f'      <rect id="labelbg-rel-{_esc(eid)}" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.50" ry="2.50" '
-            f'fill="#FFFFFF" fill-opacity="0.94" stroke="#E2E8F0" stroke-width="0.55"/>'
+            f'          <rect id="labelbg-rel-{_esc(eid)}" x="{_f(rx0)}" y="{_f(ry0)}" '
+            f'width="{_f(lr.h)}" height="{_f(lr.w)}" rx="2.60" ry="2.60" '
+            f'fill="#FFFFFF" fill-opacity="0.97" stroke="{_esc(e.stroke)}" '
+            f'stroke-opacity="0.68" stroke-width="0.78"{pill_dash}/>'
         )
-        lh = e.label_font_size * 1.22
-        y0 = lr.y + (lr.h - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
         out.append(
-            "      "
+            "          "
             + _render_multiline_text(
                 f"label-rel-{eid}",
                 e.label_lines,
@@ -589,8 +636,31 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
                 css_class="edge-label",
             )
         )
-
-    out.append("    </g>")
+        out.append("        </g>")
+    else:
+        out.append(
+            f'        <rect id="labelbg-rel-{_esc(eid)}" x="{_f(lr.x)}" y="{_f(lr.y)}" '
+            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.60" ry="2.60" '
+            f'fill="#FFFFFF" fill-opacity="0.97" stroke="{_esc(e.stroke)}" '
+            f'stroke-opacity="0.68" stroke-width="0.78"{pill_dash}/>'
+        )
+        y0 = lr.y + (lr.h - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
+        out.append(
+            "        "
+            + _render_multiline_text(
+                f"label-rel-{eid}",
+                e.label_lines,
+                lr.cx,
+                y0,
+                lh,
+                font_stack,
+                e.label_font_size,
+                "#1F2937",
+                anchor="middle",
+                css_class="edge-label",
+            )
+        )
+    out.append("      </g>")
     return out
 
 
@@ -751,10 +821,15 @@ def render_svg(
         lines.extend(_render_node(n, font_stack))
     lines.append("  </g>")
 
-    # Layer 4: Edges (one group per relation holding line + explicit head + label)
+    # Layer 4: Edges (one group per relation holding line + explicit head; labels drawn above all wires in overlay)
     lines.append('  <g id="layer-edges">')
     for e in layout.edges:
         lines.extend(_render_edge(e, font_stack))
+    if any(e.label_lines and e.label_rect is not None for e in layout.edges):
+        lines.append('    <g id="layer-edge-labels" class="edge-labels">')
+        for e in layout.edges:
+            lines.extend(_render_edge_label(e, font_stack))
+        lines.append("    </g>")
     lines.append("  </g>")
 
     # Layer 5: Data Panels

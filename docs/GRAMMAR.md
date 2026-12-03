@@ -10,7 +10,9 @@ Every scientific relationship in `schematic-ledger` maps to exactly one visual e
 | `-\|` | Inhibition / repression / demethylation | Solid | `#B91C1C` (crimson) | Perpendicular T-bar flush to target |
 | `--` | Physical binding / complex / association | Solid | `#475569` (slate) | Filled circles at both endpoints |
 | `=>` | Conversion / workflow step / charge transfer | Solid | `#1D4ED8` (cobalt) | Filled flow triangle pointing at target |
-| `..>` | Proposed / indirect / hedged relationship | Dashed (`4,3`) | `#64748B` (muted slate) | Hollow white triangle with colored border |
+| `..>` | Proposed / indirect / hedged (polarity unspecified) | Dashed (`4,3`) | `#64748B` (muted slate) | Hollow white triangle with colored border |
+| `-\|` (`basis=hedged`) | Proposed / hedged inhibition | Dashed (`4,3`) | `#B91C1C` (crimson) | Perpendicular T-bar flush to target |
+| `->` (`basis=hedged`) | Proposed / hedged activation | Dashed (`4,3`) | `#0F766E` (teal) | Filled triangle pointing at target |
 | `<->` | Mutual / reversible / equilibrium exchange | Solid | `#6D28D9` (violet) | Filled triangles at both endpoints |
 
 ## Containment vs. Edge Rule

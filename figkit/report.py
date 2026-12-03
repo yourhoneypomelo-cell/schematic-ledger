@@ -20,6 +20,38 @@ from .ledger import Ledger
 # Completeness checks CP1-CP4 & Font substitution check FN1
 # ---------------------------------------------------------------------------
 
+_CP1_STOP = {
+    "the", "and", "for", "with", "from", "into", "that", "this", "using", "show", "draw",
+    "include", "panel", "figure", "values", "exact", "label", "labels", "must", "required",
+    "edit", "update", "verify", "clearly", "keep", "preserve", "direct", "against", "source",
+    "paper", "data", "table", "chart", "plot", "schematic", "diagram", "mechanism", "workflow",
+    "structure", "layer", "layers", "panel", "legend", "grammar", "inside", "above", "below",
+    "across", "between", "under", "over", "each", "both", "all", "only", "real", "true",
+    "node", "nodes", "edge", "edges", "group", "groups", "arrow", "arrows", "bars", "error",
+    "series", "items", "element", "elements", "mode", "file", "files", "path", "unit", "units",
+}
+
+
+def _norm_cp_text(s: str) -> str:
+    t = s.lower()
+    for a, b in (("α", "a"), ("β", "b"), ("γ", "g"), ("δ", "d"), ("μ", "u"), ("−", "-"), ("–", "-"), ("—", "-")):
+        t = t.replace(a, b)
+    return t
+
+
+def _token_in_drawn(tok: str, drawn_norm: str, drawn_compact: str) -> bool:
+    if tok in drawn_norm:
+        return True
+    ct = re.sub(r"[\s\-_/]+", "", tok)
+    if len(ct) >= 3 and ct in drawn_compact:
+        return True
+    # Prefix match for Greek/suffix variants (e.g. ampka2 -> ampk, h3k9me2 -> h3k9)
+    m_base = re.match(r"^([a-z]{3,})\d*[a-z]?$", ct)
+    if m_base and len(m_base.group(1)) >= 4 and m_base.group(1) in drawn_compact:
+        return True
+    return False
+
+
 def evaluate_completeness_checks(
     *,
     contract: CaseContract,
@@ -27,48 +59,183 @@ def evaluate_completeness_checks(
     layout: Optional[FigureLayout],
     bound_panels: Optional[list[Any]] = None,
     patched_texts: Optional[list[str]] = None,
+    edit_record: Optional[dict[str, Any]] = None,
+    before_after_exists: bool = False,
+    exports_ran: bool = True,
+    has_input_tables: bool = False,
+    rendered_mark_count: Optional[int] = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate CP1 (workorder coverage), CP2 (legend/units), CP3 (panel letters), CP4 (caption & scale note)."""
+    """Evaluate strict CP1-CP6: drawn workorder coverage, legend/units, panel letters, caption/scale, edits, data panels."""
     checks: list[dict[str, Any]] = []
     wo = contract.workorder or {}
     req_elems = [str(r) for r in (wo.get("required_elements") or []) if str(r).strip()]
 
-    # Build searchable corpus of drawn elements + declared gaps
-    corpus_parts: list[str] = []
+    # Build strict searchable corpus of ACTUALLY DRAWN elements + declared gaps (NO title/caption prose fallback!)
+    drawn_parts: list[str] = []
+    prose_parts: list[str] = []
     if layout is not None:
-        corpus_parts.extend(n.spec.label + " " + n.spec.aka for n in layout.nodes)
-        corpus_parts.extend(g.spec.label for g in layout.groups)
-        corpus_parts.extend(f"{e.spec.verb} {e.spec.cond} {e.spec.why}" for e in layout.edges)
-        corpus_parts.extend(layout.caption_lines)
-        corpus_parts.extend(layout.title_lines)
+        drawn_parts.extend(f"{n.spec.id} {n.spec.label} {n.spec.aka}" for n in layout.nodes)
+        drawn_parts.extend(f"{g.spec.id} {g.spec.label}" for g in layout.groups)
+        drawn_parts.extend(f"{e.spec.verb} {e.spec.cond} {e.spec.why}" for e in layout.edges)
+        prose_parts.extend(layout.caption_lines)
+        prose_parts.extend(layout.title_lines)
     if ledger is not None:
-        corpus_parts.extend(f"{g.kind} {g.about} {g.note}" for g in ledger.gaps)
-        corpus_parts.extend(f"{p.title} {p.x} {p.y} {p.unit}" for p in ledger.panels)
+        drawn_parts.extend(f"{g.kind} {g.about} {g.note}" for g in ledger.gaps)
+        drawn_parts.extend(f"{p.title} {p.x} {p.y} {p.unit}" for p in ledger.panels)
+    if bound_panels:
+        for bp in bound_panels:
+            tbl = getattr(bp, "table", None)
+            if tbl is not None:
+                drawn_parts.extend(str(c) for c in (getattr(tbl, "columns", None) or []))
+                for rw in (getattr(tbl, "rows", None) or [])[:30]:
+                    if isinstance(rw, dict):
+                        drawn_parts.extend(str(v) for v in rw.values())
     if patched_texts:
-        corpus_parts.extend(patched_texts)
-    corpus = " ".join(corpus_parts).lower()
+        drawn_parts.extend(patched_texts)
+    if isinstance(edit_record, dict):
+        for ed in edit_record.get("edits") or []:
+            if isinstance(ed, dict):
+                drawn_parts.append(f"{ed.get('target', '')} {ed.get('after', '')} {ed.get('before', '')}")
 
-    # CP1: Every workorder requirement is covered in figure OR recorded as a gap
+    drawn_norm = _norm_cp_text(" ".join(drawn_parts))
+    drawn_compact = re.sub(r"[\s\-_/]+", "", drawn_norm)
+    full_norm = _norm_cp_text(" ".join(drawn_parts + prose_parts))
+    full_compact = re.sub(r"[\s\-_/]+", "", full_norm)
+
+    # CP1: Every workorder requirement is covered in ACTUALLY DRAWN elements (or declared as gap) -> FAIL if uncovered!
     uncovered: list[str] = []
     for req in req_elems:
-        toks = [
-            t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]{3,}", req.lower())
-            if t not in ("the", "and", "for", "with", "from", "into", "that", "this", "using", "show", "draw", "include", "panel", "figure", "values", "exact", "label", "labels")
-        ]
-        if not toks:
+        req_l = req.lower()
+        # Behavioral / process requirements are verified directly against actual bound data/edit artifacts
+        if any(k in req_l for k in ("data-change propagation", "propagation verification", "updated value")):
+            prop_ok = bool(
+                isinstance(edit_record, dict)
+                and edit_record.get("mode") == "data_cell_propagation_proof"
+                and edit_record.get("verdict") == "pass"
+            )
+            if not prop_ok:
+                uncovered.append(f"{req[:48]} [DT5 propagation not passed]")
             continue
-        hits = sum(1 for t in toks if t in corpus)
-        if hits == 0:
-            uncovered.append(req[:60])
+        if ("color mapping" in req_l or "colour mapping" in req_l) and ("legend" in req_l or "data-bound" in req_l):
+            has_cmap_leg = bool(bound_panels and all(getattr(bp, "color_map", None) for bp in bound_panels))
+            if not has_cmap_leg:
+                uncovered.append(f"{req[:48]} [no bound color map/legend]")
+            continue
+
+        use_prose = any(k in req_l for k in ("caption", "title", "scale", "not to scale", "legend", "图注", "图例", "比例"))
+        hay_n = full_norm if use_prose else drawn_norm
+        hay_c = full_compact if use_prose else drawn_compact
+
+        # Extract ASCII/Greek technical IDs separately from CJK prose so Chinese requirements never collapse into one 14-char token
+        raw_ascii: list[str] = []
+        for tok0 in re.findall(r"[A-Za-z0-9αβγδμ][A-Za-z0-9αβγδμ/\-]*", req):
+            if tok0.count("/") >= 2:
+                raw_ascii.extend(p for p in tok0.split("/") if p)
+            else:
+                raw_ascii.append(tok0)
+
+        tech_toks: list[str] = []
+        sub_toks: list[str] = []
+        for rt in raw_ascii:
+            nt = _norm_cp_text(rt)
+            if len(nt) < 2 or nt in _CP1_STOP:
+                continue
+            is_tech = bool(
+                re.search(r"[A-Z]{2,}", rt)
+                or (re.search(r"[A-Za-z]", rt) and re.search(r"\d", rt))
+                or ("/" in rt and len(rt) >= 3)
+            )
+            if is_tech and nt not in tech_toks:
+                tech_toks.append(nt)
+            if (len(nt) >= 3 or is_tech) and not nt.isdigit() and nt not in sub_toks:
+                sub_toks.append(nt)
+
+        cjk_toks: list[str] = []
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", req):
+            parts = re.split(
+                r"(?:包含|包括|展示|显示|绘制|标注|说明|体现|以及|及其|或者|并且|其中|主要|关键|完整|通过|导致|引起|影响|对比|关系|路径|过程|机制|结构|步骤|要素|元素|与|和|及|的|对|在|中|为|到|从|向|将|被|用|按|以)",
+                seg,
+            )
+            for p in parts:
+                p = p.strip()
+                if len(p) < 2:
+                    continue
+                if len(p) <= 4:
+                    if p not in cjk_toks:
+                        cjk_toks.append(p)
+                else:
+                    for bi in range(0, len(p) - 1):
+                        bg = p[bi : bi + 2]
+                        if bg not in cjk_toks:
+                            cjk_toks.append(bg)
+
+        _CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
+            "细胞核": ("nucleus", "nuclear"),
+            "细胞质": ("cytoplasm", "cytosol"),
+            "线粒体": ("mitochondr",),
+            "细胞膜": ("membrane",),
+            "抑制": ("inhibit", "suppress", "repress", "decrease"),
+            "激活": ("activat", "promot", "stimulat"),
+            "磷酸化": ("phosphorylat",),
+            "去甲基化": ("demethylat",),
+            "转移": ("metastas", "transfer"),
+            "图例": ("legend",),
+            "图注": ("caption", "not to scale"),
+            "误差": ("error", "err"),
+            "比例": ("scale",),
+            "未按比例": ("not to scale",),
+            "催化": ("cataly",),
+            "选择性": ("selectiv",),
+            "含氧": ("oxygenate",),
+            "柱状图": ("bar",),
+            "折线图": ("line",),
+            "流程": ("workflow",),
+            "编辑": ("edit",),
+            "基因": ("gene",),
+            "蛋白": ("protein",),
+            "激酶": ("kinase",),
+            "药物": ("drug",),
+            "吸收层": ("absorber",),
+            "电子传输": ("electron transport", "etl"),
+            "空穴传输": ("hole transport", "htl"),
+            "钙钛矿": ("perovskite",),
+        }
+
+        def _cjk_hit(ct: str) -> bool:
+            if ct in hay_n or ct in hay_c:
+                return True
+            for k_zh, en_list in _CJK_EN_ALIASES.items():
+                if k_zh in ct or ct in k_zh:
+                    if any(en in hay_n or en.replace(" ", "") in hay_c for en in en_list):
+                        return True
+            return False
+
+        if not tech_toks and not sub_toks and not cjk_toks:
+            continue
+        tech_hits = sum(1 for t in tech_toks if _token_in_drawn(t, hay_n, hay_c))
+        sub_hits = sum(1 for t in sub_toks if _token_in_drawn(t, hay_n, hay_c))
+        cjk_hits = sum(1 for t in cjk_toks if _cjk_hit(t))
+        tech_ok = (not tech_toks) or (tech_hits >= max(1, (len(tech_toks) + 1) // 2))
+        sub_ok = (not sub_toks) or (sub_hits >= (1 if len(sub_toks) <= 3 else max(2, int(len(sub_toks) * 0.35))))
+        # If technical IDs or English tokens already exist in the requirement, do not false-fail an English figure on Chinese glue prose
+        if tech_toks or sub_toks:
+            cjk_ok = True
+        else:
+            cjk_ok = cjk_hits >= (1 if len(cjk_toks) <= 4 else max(2, int(len(cjk_toks) * 0.30)))
+        if not (tech_ok and sub_ok and cjk_ok):
+            missing_t = [t for t in (tech_toks or sub_toks) if not _token_in_drawn(t, hay_n, hay_c)][:4]
+            if not missing_t and cjk_toks:
+                missing_t = [t for t in cjk_toks if not _cjk_hit(t)][:4]
+            uncovered.append(f"{req[:48]} [missing: {', '.join(missing_t)}]")
 
     checks.append({
         "id": "CP1",
-        "target": "work order requirements covered or declared as gap",
+        "target": "work order requirements covered in drawn elements or declared as gap",
         "target_source": "workorder" if req_elems else "default",
-        "method": "requirement_keyword_coverage",
-        "expected": f"{len(req_elems)}/{len(req_elems)} covered" if req_elems else "n/a",
+        "method": "strict_drawn_requirement_coverage",
+        "expected": f"{len(req_elems)}/{len(req_elems)} covered in drawn elements" if req_elems else "n/a",
         "observed": "all covered" if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
-        "verdict": "pass" if not uncovered else "warn",
+        "verdict": "pass" if not uncovered else "fail",
     })
 
     # CP2: Legend and units present where needed
@@ -114,24 +281,86 @@ def evaluate_completeness_checks(
             "expected": "single panel or lettered panels", "observed": "single-panel figure", "verdict": "pass",
         })
 
-    # CP4: Caption with scale note when scale=none
+    # CP4: Authored caption with scale note when scale=none -> FAIL on any workorder/structure figure missing caption or scale note!
     if layout is not None:
-        cap = " ".join(layout.caption_lines).strip()
+        authored_cap = (ledger.caption_text().strip() if ledger is not None else " ".join(layout.caption_lines).strip())
         needs_not_to_scale = (ledger is not None and ledger.figure.scale == "none")
-        has_scale_note = (not needs_not_to_scale) or ("not to scale" in cap.lower())
-        cp4_ok = bool(cap) and has_scale_note
+        cap_l = authored_cap.lower()
+        has_scale_note = (not needs_not_to_scale) or ("not to scale" in cap_l or "未按比例" in cap_l)
+        cp4_ok = bool(authored_cap) and has_scale_note
+        strict_cp4 = bool(wo) or (ledger is not None and ledger.figure.kind == "structure")
         checks.append({
-            "id": "CP4", "target": "caption present with scale note",
-            "target_source": "default", "method": "completeness_audit",
-            "expected": "non-empty caption with scale note",
-            "observed": f"caption_len={len(cap)} scale_note_ok={has_scale_note}",
-            "verdict": "pass" if cp4_ok else "warn",
+            "id": "CP4", "target": "authored caption present with honest scale note",
+            "target_source": "workorder" if wo else "default",
+            "method": "completeness_audit",
+            "expected": "non-empty authored caption with 'not to scale' when scale=none",
+            "observed": f"authored_caption_len={len(authored_cap)} scale_note_ok={has_scale_note}",
+            "verdict": "pass" if cp4_ok else ("fail" if strict_cp4 else "warn"),
         })
     else:
         checks.append({
             "id": "CP4", "target": "caption present or preserved",
             "target_source": "default", "method": "completeness_audit",
             "expected": "preserved", "observed": "provided SVG patch", "verdict": "pass",
+        })
+
+    # CP5: Required source-preserving edit fulfillment (workorder.edit_request or required_edits) -> FAIL if skipped!
+    req_edit = wo.get("edit_request")
+    req_svg_edits = wo.get("required_edits")
+    if req_edit or req_svg_edits:
+        ed_applied = 0
+        ed_refused = 0
+        ed_mode = ""
+        if isinstance(edit_record, dict) and edit_record:
+            ed_mode = str(edit_record.get("mode") or "")
+            if ed_mode == "data_cell_propagation_proof":
+                ed_applied = 1 if edit_record.get("verdict") == "pass" else 0
+            elif isinstance(edit_record.get("edits"), list):
+                ed_applied = len(edit_record["edits"])
+            elif isinstance(edit_record.get("applied"), list):
+                ed_applied = len(edit_record["applied"])
+            elif isinstance(edit_record.get("applied"), int):
+                ed_applied = int(edit_record["applied"])
+            if isinstance(edit_record.get("refused"), list):
+                ed_refused = len(edit_record["refused"])
+            elif isinstance(edit_record.get("refused"), int):
+                ed_refused = int(edit_record["refused"])
+        ba_ok = (not exports_ran) or before_after_exists
+        cp5_ok = (ed_applied >= 1) and (ed_refused == 0) and ba_ok
+        checks.append({
+            "id": "CP5",
+            "target": "requested source-preserving edit executed with edit_record and before/after visual",
+            "target_source": "workorder",
+            "method": "edit_fulfillment_audit",
+            "expected": ">=1 applied edit, 0 refused, before_after.png present",
+            "observed": (
+                f"mode={ed_mode or 'none'} applied={ed_applied} refused={ed_refused} before_after={before_after_exists}"
+            ),
+            "verdict": "pass" if cp5_ok else "fail",
+        })
+
+    # CP6: Required data-table chart panel binding when /input has tables AND workorder asks for a chart/data panel
+    wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()
+    asks_chart = bool(
+        re.search(
+            r"\b(?:bar\s*chart|line\s*chart|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b",
+            wo_blob,
+        )
+    )
+    if has_input_tables and asks_chart and layout is not None:
+        n_bp = len(bound_panels or [])
+        n_mk = rendered_mark_count if rendered_mark_count is not None else sum(
+            len(getattr(getattr(bp, "table", None), "rows", None) or []) for bp in (bound_panels or [])
+        )
+        cp6_ok = (n_bp >= 1) and (n_mk >= 1)
+        checks.append({
+            "id": "CP6",
+            "target": "data-table chart panel bound and rendered when required by workorder",
+            "target_source": "workorder",
+            "method": "data_panel_fulfillment_audit",
+            "expected": ">=1 bound data panel with >=1 rendered marks",
+            "observed": f"bound_panels={n_bp} rendered_marks={n_mk}",
+            "verdict": "pass" if cp6_ok else "fail",
         })
 
     return checks
@@ -479,10 +708,10 @@ def write_report_md(
 
     # Compact machine-verified capability matrix (factual counts only, no self-scores)
     fam_defs = (
-        ("Provenance (`PR1-PR4`)", ("PR",)),
+        ("Provenance (`PR1-PR5`)", ("PR",)),
         ("Relation Judgement (`JD1-JD6`)", ("JD",)),
         ("Geometry Read-back (`RL1-RL5`)", ("RL",)),
-        ("Layout & Typography (`LY1-LY7`, `ED1-ED4`)", ("LY", "ED")),
+        ("Layout & Typography (`LY1-LY7`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
         ("Data Binding (`DT1-DT6`)", ("DT",)),
         ("Source-Preserving Edits (`VE1-VE4`)", ("VE",)),
         ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),

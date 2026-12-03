@@ -130,6 +130,8 @@ class DataSpec:
     id: str
     file: str = ""
     sheet: str = ""
+    cols: str = ""
+    block: str = ""
     key: str = ""
     value: str = ""
     err: str = ""
@@ -704,12 +706,14 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             seen_data.add(did)
-            known = {"file", "sheet", "key", "value", "err", "unit", "map", "legend"}
+            known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend"}
             ledger.data.append(
                 DataSpec(
                     id=did,
                     file=kv.get("file", ""),
                     sheet=kv.get("sheet", ""),
+                    cols=kv.get("cols", kv.get("range", "")),
+                    block=kv.get("block", ""),
                     key=kv.get("key", ""),
                     value=kv.get("value", ""),
                     err=kv.get("err", ""),

@@ -393,6 +393,19 @@ def apply_svg_patch(
                 continue
             open_tag = current[start:open_end]
             rest_frag = current[open_end:end]
+            # Capture original style/attr values cleanly for audit trail
+            before_vals: list[str] = []
+            m_st0 = re.search(r'\bstyle="([^"]*)"', open_tag)
+            st_str0 = m_st0.group(1) if m_st0 else ""
+            for p_k, _ in pairs:
+                m_css = re.search(rf"(?:^|;)\s*{re.escape(p_k)}\s*:\s*([^;]+)", st_str0)
+                m_at = re.search(rf'\b{re.escape(p_k)}="([^"]*)"', open_tag)
+                if m_css:
+                    before_vals.append(f"{p_k}:{m_css.group(1).strip()}")
+                elif m_at:
+                    before_vals.append(f"{p_k}:{m_at.group(1).strip()}")
+                else:
+                    before_vals.append(f"{p_k}:(inherited)")
             new_open = open_tag
             for p_k, p_v in pairs:
                 new_open = _update_style_in_open_tag(new_open, p_k, p_v)
@@ -403,9 +416,9 @@ def apply_svg_patch(
             current = nxt
             applied.append({
                 "line_no": op.line_no, "op": "style", "id": op.target_id,
-                "before": ", ".join(f"{pk} (original)" for pk, _ in pairs),
+                "before": "; ".join(before_vals),
                 "after": "; ".join(f"{pk}:{pv}" for pk, pv in pairs),
-                "reason": op.params.get("reason", ""), "sources": op.sources,
+                "reason": op.params.get("reason") or op.params.get("why", ""), "sources": op.sources,
             })
 
         elif op.op == "attr":

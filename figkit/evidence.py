@@ -537,13 +537,76 @@ def _detect_direction_conflict(
 # Full ledger provenance + judgement audit
 # ---------------------------------------------------------------------------
 
+def _check_claim_cooccurrence(
+    claim_text: str,
+    cited_units: list[EvidenceUnit],
+    all_units: list[EvidenceUnit],
+    unit_map: dict[str, EvidenceUnit],
+    calc_nums: set[str],
+) -> Optional[str]:
+    """Verify PR5: quantitative values + conditions inside one claim clause co-occur in the same single evidence record."""
+    if not claim_text:
+        return None
+    def _all_in_text(nums: list[str], txt: str) -> bool:
+        return all(_number_in_text(n, txt) for n in nums)
+
+    for clause in re.split(r"[;；]", claim_text):
+        clause_s = clause.strip()
+        if not clause_s:
+            continue
+        raw_nums = _extract_numbers(clause_s)
+        # Keep unique non-calc quantitative tokens (e.g. ["60.77", "400"])
+        uniq_nums: list[str] = []
+        for n in raw_nums:
+            if n in calc_nums:
+                continue
+            if n not in uniq_nums:
+                uniq_nums.append(n)
+        if len(uniq_nums) < 2:
+            continue
+
+        # 1. Check each cited single unit (sentence, table row, or workorder item — never concatenate adjacent sentences)
+        if any(_all_in_text(uniq_nums, u.text) for u in cited_units):
+            continue
+
+        # 2. Check all single units (sentences / table rows / JSON fields) in the material corpus
+        found_anywhere = False
+        for u in all_units:
+            if u.kind == "table_cell":
+                continue
+            if _all_in_text(uniq_nums, u.text):
+                found_anywhere = True
+                break
+        if found_anywhere:
+            continue
+
+        # 3. No single sentence or table row pairs these values -> build exact diagnostic naming actual peers!
+        anchor = uniq_nums[0]
+        peers_seen: list[str] = []
+        anchor_uid = ""
+        for u in all_units:
+            if u.kind == "table_cell":
+                continue
+            if _number_in_text(anchor, u.text):
+                if not anchor_uid:
+                    anchor_uid = u.id
+                for other_n in _extract_numbers(u.text):
+                    if other_n != anchor and other_n not in peers_seen:
+                        peers_seen.append(other_n)
+                if len(peers_seen) >= 5:
+                    break
+        hint = f" ({anchor} co-occurs with {peers_seen[:4]} in {anchor_uid})" if anchor_uid and peers_seen else ""
+        return f"condition/value mismatch: {uniq_nums} in {clause_s!r} do not co-occur in any single sentence or table row{hint}"
+    return None
+
+
 def audit_ledger_evidence(
     ledger: Ledger,
     units: list[EvidenceUnit],
     lexicon: Optional[dict[str, Any]] = None,
     verified_calc_numbers: Optional[set[str]] = None,
 ) -> EvidenceAudit:
-    """Run PR1-PR4, JD1-JD6, and RL1-RL2 across every group, node, and edge in `ledger`."""
+    """Run PR1-PR5, JD1-JD6, and RL1-RL2 across every group, node, and edge in `ledger`."""
     lex = lexicon or load_lexicon()
     calc_nums = set(verified_calc_numbers or set())
     unit_map = {u.id: u for u in units}
@@ -552,7 +615,7 @@ def audit_ledger_evidence(
     nmap = ledger.node_map()
 
     audit = EvidenceAudit()
-    pr_fails: dict[str, list[str]] = {"PR1": [], "PR2": [], "PR3": [], "PR4": []}
+    pr_fails: dict[str, list[str]] = {"PR1": [], "PR2": [], "PR3": [], "PR4": [], "PR5": []}
     jd_fails: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
     jd_warns: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
     rl_fails: dict[str, list[str]] = {"RL1": [], "RL2": []}
@@ -647,6 +710,18 @@ def audit_ledger_evidence(
             pr_fails["PR4"].append(f"L{line_no} {elem_id}: {missing_units}")
             return "none"
 
+        # PR5: claim-level number & condition co-occurrence (prevents swapped-condition false claims)
+        co_err = _check_claim_cooccurrence(label, cited_units, units, unit_map, calc_nums)
+        if co_err:
+            audit.attention.append(AttentionItem(
+                "PR5", line_no, elem_id, "fail",
+                f"{elem_id}: {co_err}",
+                sentence=cited_units[0].text,
+                resolution="Match value, unit, and operating condition from the SAME source sentence or table row",
+            ))
+            pr_fails["PR5"].append(f"L{line_no} {elem_id}: {co_err}")
+            return "none"
+
         if soft_gloss_warn:
             return "weak"
 
@@ -736,6 +811,18 @@ def audit_ledger_evidence(
                     resolution="Use exact condition units from materials",
                 ))
                 pr_fails["PR4"].append(f"L{e.line_no} {e.id} cond: {bad_c_units}")
+                audit.element_strength[e.id] = "none"
+                audit.dropped_edge_ids.add(e.id)
+                continue
+            co_c_err = _check_claim_cooccurrence(e.cond, cited_units, units, unit_map, calc_nums)
+            if co_c_err:
+                audit.attention.append(AttentionItem(
+                    "PR5", e.line_no, e.id, "fail",
+                    f"Edge {e.id} cond={e.cond!r}: {co_c_err}",
+                    sentence=cited_raw,
+                    resolution="Pair value and condition from the SAME source sentence or table row",
+                ))
+                pr_fails["PR5"].append(f"L{e.line_no} {e.id} cond: {co_c_err}")
                 audit.element_strength[e.id] = "none"
                 audit.dropped_edge_ids.add(e.id)
                 continue
@@ -974,12 +1061,13 @@ def audit_ledger_evidence(
             "sources": list(gap.sources),
         })
 
-    # Build structured compliance_checks for PR1-PR4, JD1-JD6, RL1-RL2
+    # Build structured compliance_checks for PR1-PR5, JD1-JD6, RL1-RL2
     for cid, target in (
         ("PR1", "cited sentence ids exist"),
         ("PR2", "label names found in materials"),
         ("PR3", "label and condition numbers found in materials"),
         ("PR4", "label and condition units found in materials"),
+        ("PR5", "paired numbers and conditions co-occur in the same source record"),
     ):
         fails = pr_fails[cid]
         audit.compliance_checks.append({

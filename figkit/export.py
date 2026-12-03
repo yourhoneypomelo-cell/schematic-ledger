@@ -364,7 +364,20 @@ def _export_pymupdf(
         if pdf_path is not None:
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
             pdf_bytes = doc.convert_to_pdf()
-            pdf_path.write_bytes(pdf_bytes)
+            # Scale PDF page cleanly to exact requested w_mm x h_mm when SVG natural width differs
+            src_pdf = fitz.open("pdf", pdf_bytes)
+            src_w_mm = src_pdf[0].rect.width / (72.0 / MM_PER_INCH)
+            if w_mm > 10.0 and h_mm > 10.0 and abs(src_w_mm - w_mm) > 2.0:
+                out_pdf = fitz.open()
+                w_pt = w_mm * (72.0 / MM_PER_INCH)
+                h_pt = h_mm * (72.0 / MM_PER_INCH)
+                new_page = out_pdf.new_page(width=w_pt, height=h_pt)
+                new_page.show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
+                out_pdf.save(str(pdf_path))
+                out_pdf.close()
+            else:
+                pdf_path.write_bytes(pdf_bytes)
+            src_pdf.close()
             pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
         doc.close()
         return png_ok, pdf_ok, f"pymupdf-{ver_str}", ""
@@ -381,6 +394,8 @@ def _export_matplotlib(
     targets: dict[str, Path],
     dpi: int,
     bound_panels: Optional[list[Any]] = None,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
 ) -> tuple[dict[str, bool], str, str]:
     results = {k: False for k in targets}
     try:
@@ -395,8 +410,11 @@ def _export_matplotlib(
         plt.rcParams["ps.fonttype"] = 42
         plt.rcParams["font.sans-serif"] = [layout.font_family, "Arial", "DejaVu Sans", "Helvetica"]
 
-        w_in = layout.width_mm / MM_PER_INCH
-        h_in = layout.height_mm / MM_PER_INCH
+        eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
+        eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
+        fs = eff_w_mm / max(1.0, layout.width_mm)
+        w_in = eff_w_mm / MM_PER_INCH
+        h_in = eff_h_mm / MM_PER_INCH
         fig = plt.figure(figsize=(w_in, h_in), dpi=dpi)
         ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
         ax.set_xlim(0.0, layout.width_pt)
@@ -411,7 +429,7 @@ def _export_matplotlib(
             ax.add_patch(FancyBboxPatch(
                 (r.x, r.y), r.w, r.h,
                 boxstyle="round,pad=0,rounding_size=8",
-                facecolor=g.fill, edgecolor=g.stroke, linewidth=1.2, linestyle="--", zorder=1,
+                facecolor=g.fill, edgecolor=g.stroke, linewidth=1.2 * fs, linestyle="--", zorder=1,
             ))
             hr = g.header_rect
             ax.add_patch(FancyBboxPatch(
@@ -423,7 +441,7 @@ def _export_matplotlib(
             tx = hr.x + 10.0 if ha == "left" else (hr.x2 - 10.0 if ha == "right" else hr.cx)
             ax.text(
                 tx, hr.cy, "\n".join(g.label_lines),
-                fontsize=g.font_size, fontweight="bold", color=g.header_text,
+                fontsize=max(5.0, g.font_size * fs), fontweight="bold", color=g.header_text,
                 ha=ha, va="center", zorder=3,
             )
 
@@ -433,12 +451,12 @@ def _export_matplotlib(
             ax.add_patch(FancyBboxPatch(
                 (r.x, r.y), r.w, r.h,
                 boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
-                facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35, zorder=4,
+                facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
             ))
             label_str = "\n".join(n.lines)
             ax.text(
                 r.cx, r.cy, label_str,
-                fontsize=max(5.5, n.font_size * 0.92), fontweight="bold",
+                fontsize=max(5.0, n.font_size * 0.92 * fs), fontweight="bold",
                 color=n.text_color, ha="center", va="center", zorder=5,
             )
 
@@ -478,7 +496,7 @@ def _export_matplotlib(
                 ))
                 ax.text(
                     lr.cx, lr.cy, "\n".join(e.label_lines),
-                    fontsize=max(5.5, e.label_font_size * 0.92), color="#334155",
+                    fontsize=max(5.0, e.label_font_size * 0.92 * fs), color="#334155",
                     ha="center", va="center", zorder=9,
                 )
 
@@ -489,17 +507,18 @@ def _export_matplotlib(
                 ax.add_patch(FancyBboxPatch(
                     (pr.x, pr.y), pr.w, pr.h,
                     boxstyle="round,pad=0,rounding_size=6",
-                    facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.9, zorder=3,
+                    facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.9 * fs, zorder=3,
                 ))
                 ax.text(pr.x + 12, pr.y + 15, f"{bp.panel.letter}  {bp.panel.title}",
-                        fontsize=8.5, fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
+                        fontsize=max(5.5, 8.5 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
                 pl = bp.plot_rect
                 x0, x1 = pl.x, pl.x2
                 y0, y1 = pl.y, pl.y2
-                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=1.0, zorder=5)
+                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=1.0 * fs, zorder=5)
                 x_col = bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else "")
                 y_spec = bp.panel.spec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
                 y_cols = [c.strip() for c in y_spec.split(",") if c.strip()]
+                err_col = bp.panel.spec.err or bp.data_spec.err or ""
                 rows = bp.table.rows
                 ymin_v, ymax_v = bp.y_min, bp.y_max
                 yspan = (ymax_v - ymin_v) or 1.0
@@ -509,7 +528,7 @@ def _export_matplotlib(
 
                 if ymin_v < 0 < ymax_v:
                     zy = _ypt(0.0)
-                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.9, zorder=5)
+                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.9 * fs, zorder=5)
 
                 chart_kind = bp.panel.spec.chart.lower()
                 n_m = max(1, len(rows))
@@ -528,9 +547,9 @@ def _export_matplotlib(
                             lxs.append(cx)
                             lys.append(cy)
                             if s_i == 0:
-                                ax.text(cx, y1 + 8, str(rw.get(x_col, "")), fontsize=6.2, color="#334155", ha="center", va="top", zorder=6)
+                                ax.text(cx, y1 + 8, str(rw.get(x_col, "")), fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
                         if lxs:
-                            ax.plot(lxs, lys, color=col, linewidth=1.4, marker="o", markersize=3.5, zorder=6)
+                            ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker="o", markersize=3.5 * fs, zorder=6)
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(32.0, (slot * 0.62) / n_s)
@@ -538,7 +557,7 @@ def _export_matplotlib(
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
-                        ax.text(cx, y1 + 8, xlbl, fontsize=6.2, color="#334155", ha="center", va="top", zorder=6)
+                        ax.text(cx, y1 + 8, xlbl, fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
                             try:
                                 yv = float(str(rw.get(yc, "")).replace(",", ""))
@@ -553,14 +572,25 @@ def _export_matplotlib(
                             ax.add_patch(FancyBboxPatch(
                                 (bx, by), bw, bh,
                                 boxstyle="round,pad=0,rounding_size=1.2",
-                                facecolor=col, edgecolor="#1E293B", linewidth=0.6, zorder=5,
+                                facecolor=col, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5,
                             ))
+                            if err_col and s_i == 0:
+                                try:
+                                    ev = float(str(rw.get(err_col, "")).replace(",", ""))
+                                except ValueError:
+                                    ev = 0.0
+                                if ev > 0:
+                                    ex = bx + bw * 0.5
+                                    ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
+                                    ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex - 3.5, ex + 3.5], [ey_hi, ey_hi], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex - 3.5, ex + 3.5], [ey_lo, ey_lo], color="#1E293B", linewidth=0.9 * fs, zorder=6)
 
         # 5. Title, legend, caption
         if layout.title_rect and layout.title_lines:
             ax.text(
                 layout.title_rect.x, layout.title_rect.cy, "\n".join(layout.title_lines),
-                fontsize=layout.title_font_size, fontweight="bold", color="#0F172A",
+                fontsize=max(6.0, layout.title_font_size * fs), fontweight="bold", color="#0F172A",
                 ha="left", va="center", zorder=10,
             )
         if layout.legend_rect and layout.legend_items:
@@ -568,17 +598,17 @@ def _export_matplotlib(
             ax.add_patch(FancyBboxPatch(
                 (lr.x, lr.y), lr.w, lr.h,
                 boxstyle="round,pad=0,rounding_size=5",
-                facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, zorder=8,
+                facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8 * fs, zorder=8,
             ))
             for li in layout.legend_items:
                 ax.plot([li.rect.x, li.rect.x + 18], [li.rect.cy, li.rect.cy],
-                        color=li.stroke, linewidth=1.6, linestyle="--" if li.dash else "-", zorder=9)
+                        color=li.stroke, linewidth=1.6 * fs, linestyle="--" if li.dash else "-", zorder=9)
                 ax.text(li.rect.x + 24, li.rect.cy, li.label,
-                        fontsize=7.2, color="#334155", ha="left", va="center", zorder=9)
+                        fontsize=max(5.0, 7.2 * fs), color="#334155", ha="left", va="center", zorder=9)
         if layout.caption_rect and layout.caption_lines:
             ax.text(
                 layout.caption_rect.x, layout.caption_rect.y + 4, "\n".join(layout.caption_lines),
-                fontsize=layout.caption_font_size, color="#475569", ha="left", va="top", zorder=10,
+                fontsize=max(5.0, layout.caption_font_size * fs), color="#475569", ha="left", va="top", zorder=10,
             )
 
         for fmt, out_p in targets.items():
@@ -609,10 +639,21 @@ def _pdf_esc(s: str) -> str:
     return clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
-def _export_fallback_pdf(layout: FigureLayout, pdf_path: Path) -> bool:
+def _export_fallback_pdf(
+    layout: FigureLayout,
+    pdf_path: Path,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+) -> bool:
     """Write a minimal valid PDF 1.4 with vector rectangles and selectable Helvetica text (degraded)."""
     w, h = layout.width_pt, layout.height_pt
-    cmds: list[str] = ["1 1 1 rg", f"0 0 {w:.2f} {h:.2f} re f"]
+    eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
+    eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
+    out_w = eff_w_mm * PT_PER_MM
+    out_h = eff_h_mm * PT_PER_MM
+    scale_x = out_w / max(1.0, w)
+    scale_y = out_h / max(1.0, h)
+    cmds: list[str] = ["q", f"{scale_x:.6f} 0 0 {scale_y:.6f} 0 0 cm", "1 1 1 rg", f"0 0 {w:.2f} {h:.2f} re f"]
 
     def y_pdf(y_svg: float) -> float:
         return h - y_svg
@@ -656,11 +697,12 @@ def _export_fallback_pdf(layout: FigureLayout, pdf_path: Path) -> bool:
     if layout.caption_rect and layout.caption_lines:
         cmds.append(f"0.25 0.30 0.38 rg BT /F1 7 Tf {layout.caption_rect.x:.2f} {y_pdf(layout.caption_rect.y + 10):.2f} Td ({_pdf_esc(' '.join(layout.caption_lines))}) Tj ET")
 
+    cmds.append("Q")
     stream = ("\n".join(cmds) + "\n").encode("latin-1")
     objs = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
         b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        f"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2f} {h:.2f}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n".encode("latin-1"),
+        f"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {out_w:.2f} {out_h:.2f}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n".encode("latin-1"),
         b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
         f"5 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1") + stream + b"endstream endobj\n",
     ]
@@ -680,10 +722,18 @@ def _export_fallback_pdf(layout: FigureLayout, pdf_path: Path) -> bool:
     return True
 
 
-def _export_fallback_png(layout: FigureLayout, png_path: Path, dpi: int = 300) -> bool:
+def _export_fallback_png(
+    layout: FigureLayout,
+    png_path: Path,
+    dpi: int = 300,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+) -> bool:
     """Pure-Python stdlib degraded PNG writer drawing boxes, edges, and 5x7 bitmap labels."""
-    w = max(64, int(round((layout.width_mm / MM_PER_INCH) * dpi)))
-    h = max(64, int(round((layout.height_mm / MM_PER_INCH) * dpi)))
+    eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
+    eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
+    w = max(64, int(round((eff_w_mm / MM_PER_INCH) * dpi)))
+    h = max(64, int(round((eff_h_mm / MM_PER_INCH) * dpi)))
     sx = w / max(1.0, layout.width_pt)
     sy = h / max(1.0, layout.height_pt)
 
@@ -781,13 +831,18 @@ def export_figure(
     bound_panels: Optional[list[Any]] = None,
     formats: Optional[list[str]] = None,
     dpi: int = 300,
+    target_width_mm: Optional[float] = None,
     stem: str = "figure",
     disabled_routes: Optional[set[str]] = None,
 ) -> ExportBundle:
     """Export requested raster/vector formats through tested routes, validating each output before accepting."""
     disabled = _disabled_set(disabled_routes)
     req_fmts = [f.lower() for f in (formats or ["png", "pdf"]) if f.lower() != "svg"]
-    w_mm, h_mm = _svg_dimensions_mm(svg_path, layout)
+    nat_w, nat_h = _svg_dimensions_mm(svg_path, layout)
+    w_mm, h_mm = nat_w, nat_h
+    if target_width_mm is not None and target_width_mm > 10.0 and nat_w > 0 and abs(nat_w - target_width_mm) > 2.0:
+        w_mm = float(target_width_mm)
+        h_mm = round(w_mm * (nat_h / nat_w), 2)
     bundle = ExportBundle()
 
     png_target = (out_dir / f"{stem}.png") if "png" in req_fmts else None
@@ -893,7 +948,7 @@ def export_figure(
         for ef in extra_fmts:
             mpl_targets[ef] = out_dir / f"{stem}.{ef}"
         if mpl_targets:
-            res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels)
+            res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
             if "png" in mpl_targets:
                 if res_map.get("png") and _validate_png(mpl_targets["png"]):
                     attempts_png.append(f"matplotlib({ver}):ok")
@@ -926,14 +981,14 @@ def export_figure(
     if "fallback" not in disabled and layout is not None:
         if png_target and not png_done:
             try:
-                _export_fallback_png(layout, png_target, dpi=dpi)
+                _export_fallback_png(layout, png_target, dpi=dpi, w_mm=w_mm, h_mm=h_mm)
                 attempts_png.append("fallback(stdlib):ok_degraded")
                 png_done = ExportItem("png", png_target, True, "fallback", "stdlib", True, "", list(attempts_png))
             except Exception as exc:
                 attempts_png.append(f"fallback:{exc}")
         if pdf_target and not pdf_done:
             try:
-                _export_fallback_pdf(layout, pdf_target)
+                _export_fallback_pdf(layout, pdf_target, w_mm=w_mm, h_mm=h_mm)
                 attempts_pdf.append("fallback(stdlib):ok_degraded")
                 pdf_done = ExportItem("pdf", pdf_target, True, "fallback", "stdlib", True, "", list(attempts_pdf))
             except Exception as exc:

@@ -29,6 +29,26 @@ class TableData:
     path: Optional[Path]
     columns: list[str]
     rows: list[dict[str, str]]  # 1-based row index stored in `_row_idx`
+    sheet_name: str = ""
+    col_range: str = ""
+    block_title: str = ""
+    col_letters: dict[str, str] = field(default_factory=dict)  # column_name -> Excel column letter (e.g. "AK")
+    cell_refs: list[dict[str, str]] = field(default_factory=list)  # parallel to rows: {col_name: "AK6"}
+
+
+@dataclass
+class XlsxBlock:
+    """One contiguous horizontal table block inside an Excel worksheet, preserving exact cell coordinates."""
+    sheet: str
+    block_id: str          # e.g. "AK:AO"
+    title: str             # e.g. "Fig. 3f"
+    col_start: int
+    col_end: int
+    header_row: int        # 1-based Excel row number
+    columns: list[str]
+    col_letters: dict[str, str]
+    rows: list[dict[str, str]]
+    cell_refs: list[dict[str, str]]
 
 
 @dataclass
@@ -75,11 +95,46 @@ def _col_ref_to_idx(ref: str) -> int:
     return max(0, idx - 1)
 
 
-def _load_xlsx_rows_pure_python(path: Path, sheet_name: str = "") -> tuple[list[str], list[list[str]]]:
-    """Pure-Python stdlib reader for .xlsx worksheets (zero third-party dependencies)."""
+def _idx_to_col_ref(idx: int) -> str:
+    """Convert 0-based column index (e.g. 36) to Excel column letters (e.g. 'AK')."""
+    n = idx + 1
+    out = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out or "A"
+
+
+def _clean_xlsx_num_str(raw_val: str) -> str:
+    """Normalize IEEE-754 float jitter in raw Excel XML values (e.g. 1.0900000000000001 -> 1.09)."""
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if re.match(r"^-?\d+\.0$", s):
+        return s[:-2]
+    try:
+        fv = float(s)
+        if not (math.isnan(fv) or math.isinf(fv)):
+            if abs(fv - round(fv)) < 1e-11 and abs(fv) < 1e12 and ("e" not in s.lower()):
+                return str(int(round(fv)))
+            cleaned = f"{fv:.12g}"
+            # Keep original string if exponent format would obscure a clean decimal
+            if "e" not in cleaned.lower() and len(cleaned) < len(s):
+                return cleaned
+    except ValueError:
+        pass
+    return s
+
+
+def _parse_xlsx_sheet_sparse(
+    path: Path,
+    sheet_name: str = "",
+    *,
+    max_rows: Optional[int] = None,
+) -> tuple[str, dict[int, dict[int, str]]]:
+    """Parse one .xlsx worksheet into sparse `{excel_row_1based: {col_idx_0based: val_str}}` (stdlib only)."""
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
-        # 1. Shared strings table
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
             ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
@@ -88,7 +143,6 @@ def _load_xlsx_rows_pure_python(path: Path, sheet_name: str = "") -> tuple[list[
                     parts = [t.text or "" for t in si.iter() if _local_tag(t.tag) == "t"]
                     shared.append("".join(parts))
 
-        # 2. Map sheet name -> worksheet XML path
         sheet_targets: list[tuple[str, str]] = []
         if "xl/workbook.xml" in names:
             wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
@@ -118,23 +172,28 @@ def _load_xlsx_rows_pure_python(path: Path, sheet_name: str = "") -> tuple[list[
         if not sheet_targets:
             ws_files = sorted(n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n))
             sheet_targets = [(Path(w).stem, w) for w in ws_files]
-
         if not sheet_targets:
             raise ValueError(f"No worksheets found in {path}")
 
-        chosen_target = sheet_targets[0][1]
+        chosen_name, chosen_target = sheet_targets[0]
         if sheet_name:
             sl = sheet_name.strip().lower()
             for sname, tgt in sheet_targets:
                 if sname.lower() == sl:
-                    chosen_target = tgt
+                    chosen_name, chosen_target = sname, tgt
                     break
 
         ws_root = ET.fromstring(zf.read(chosen_target))
-        grid_rows: list[list[str]] = []
+        sparse: dict[int, dict[int, str]] = {}
+        seq_row = 0
         for row_el in ws_root.iter():
             if _local_tag(row_el.tag) != "row":
                 continue
+            seq_row += 1
+            if max_rows is not None and seq_row > max_rows:
+                break
+            rno_s = row_el.attrib.get("r", "")
+            rno = int(rno_s) if rno_s.isdigit() else seq_row
             row_vals: dict[int, str] = {}
             next_col = 0
             for c_el in row_el:
@@ -156,30 +215,158 @@ def _load_xlsx_rows_pure_python(path: Path, sheet_name: str = "") -> tuple[list[
                 else:
                     v_el = next((ch for ch in c_el if _local_tag(ch.tag) == "v"), None)
                     if v_el is not None and v_el.text is not None:
-                        val_str = v_el.text.strip()
-                        # Clean float formatting like "12.0" only if exact integer representation
-                        if ctype == "" and re.match(r"^-?\d+\.0$", val_str):
-                            val_str = val_str[:-2]
-                row_vals[c_idx] = val_str.strip()
+                        val_str = _clean_xlsx_num_str(v_el.text) if ctype in ("", "n") else v_el.text.strip()
+                val_str = val_str.strip()
+                if val_str:
+                    row_vals[c_idx] = val_str
             if row_vals:
-                max_c = max(row_vals.keys())
-                arr = [row_vals.get(i, "") for i in range(max_c + 1)]
-                if any(arr):
-                    grid_rows.append(arr)
+                sparse[rno] = row_vals
+    return chosen_name, sparse
 
-    if not grid_rows:
-        return [], []
 
-    # Skip leading single-cell title banner rows (common in Nature Source Data .xlsx workbooks)
-    header_idx = 0
-    for idx_r, arr in enumerate(grid_rows[:6]):
-        non_empty = [x for x in arr if x]
-        if len(non_empty) >= 2:
-            header_idx = idx_r
+def _build_block_from_sparse(
+    sheet_name: str,
+    sparse: dict[int, dict[int, str]],
+    c_start: int,
+    c_end: int,
+    row_min: Optional[int] = None,
+    row_max: Optional[int] = None,
+) -> Optional[XlsxBlock]:
+    """Build one XlsxBlock from sparse cells strictly within `[c_start..c_end]` and optional `[row_min..row_max]`."""
+    block_rows: list[tuple[int, dict[int, str]]] = []
+    for rno in sorted(sparse.keys()):
+        if row_min is not None and rno < row_min:
+            continue
+        if row_max is not None and rno > row_max:
+            continue
+        sub = {c: v for c, v in sparse[rno].items() if c_start <= c <= c_end and v}
+        if sub:
+            block_rows.append((rno, sub))
+    if not block_rows:
+        return None
+
+    # Identify leading panel/title banner row(s) and local column header row inside this block only
+    title_parts: list[str] = []
+    hdr_pos = 0
+    for idx_b, (rno, sub) in enumerate(block_rows[:6]):
+        vals = list(sub.values())
+        if len(vals) == 1 and _parse_float(vals[0]) is None:
+            if idx_b + 1 < len(block_rows):
+                title_parts.append(vals[0])
+                hdr_pos = idx_b + 1
+                continue
+        if len(vals) >= 2:
+            # Skip sub-banner rows where next row ALSO looks like pure text headers (e.g. group headers above column headers)
+            hdr_pos = idx_b
             break
-    header = [h.strip() or f"col{i + 1}" for i, h in enumerate(grid_rows[header_idx])]
-    body = grid_rows[header_idx + 1 :]
-    return header, body
+    # If row at hdr_pos has fewer filled columns than the next non-numeric header row right below it, combine or advance
+    if hdr_pos + 1 < len(block_rows):
+        _, cur_sub = block_rows[hdr_pos]
+        _, nxt_sub = block_rows[hdr_pos + 1]
+        cur_num = sum(1 for v in cur_sub.values() if _parse_float(v) is not None)
+        nxt_num = sum(1 for v in nxt_sub.values() if _parse_float(v) is not None)
+        if cur_num == 0 and nxt_num == 0 and len(nxt_sub) > len(cur_sub):
+            title_parts.extend(v for v in cur_sub.values() if v not in title_parts)
+            hdr_pos += 1
+
+    header_rno, hdr_cells = block_rows[hdr_pos]
+    cols_in_block = sorted({c for _, sub in block_rows[hdr_pos:] for c in sub.keys()})
+    if not cols_in_block:
+        cols_in_block = list(range(c_start, c_end + 1))
+
+    columns: list[str] = []
+    col_letters: dict[str, str] = {}
+    col_by_idx: dict[int, str] = {}
+    seen_names: set[str] = set()
+    for c in cols_in_block:
+        letter = _idx_to_col_ref(c)
+        base = hdr_cells.get(c, "").strip() or letter
+        cname = base
+        if cname in seen_names:
+            cname = f"{base} ({letter})"
+        seen_names.add(cname)
+        columns.append(cname)
+        col_letters[cname] = letter
+        col_by_idx[c] = cname
+
+    rows: list[dict[str, str]] = []
+    cell_refs: list[dict[str, str]] = []
+    for seq_i, (rno, sub) in enumerate(block_rows[hdr_pos + 1 :], 1):
+        row_d: dict[str, str] = {"_row_idx": str(seq_i), "_excel_row": str(rno)}
+        ref_d: dict[str, str] = {}
+        has_any = False
+        for c in cols_in_block:
+            cname = col_by_idx[c]
+            val = sub.get(c, "").strip()
+            row_d[cname] = val
+            ref_d[cname] = f"{_idx_to_col_ref(c)}{rno}"
+            if val:
+                has_any = True
+        if has_any:
+            rows.append(row_d)
+            cell_refs.append(ref_d)
+
+    bid = f"{_idx_to_col_ref(c_start)}:{_idx_to_col_ref(c_end)}"
+    return XlsxBlock(
+        sheet=sheet_name,
+        block_id=bid,
+        title=" / ".join(title_parts),
+        col_start=c_start,
+        col_end=c_end,
+        header_row=header_rno,
+        columns=columns,
+        col_letters=col_letters,
+        rows=rows,
+        cell_refs=cell_refs,
+    )
+
+
+def extract_xlsx_blocks(
+    path: Path,
+    sheet_name: str = "",
+    *,
+    max_rows: Optional[int] = None,
+) -> list[XlsxBlock]:
+    """Detect all contiguous horizontal table blocks separated by blank columns in an .xlsx worksheet."""
+    actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_name, max_rows=max_rows)
+    if not sparse:
+        return []
+    all_cols = sorted({c for row in sparse.values() for c in row.keys()})
+    if not all_cols:
+        return []
+
+    runs: list[tuple[int, int]] = []
+    run_s = prev = all_cols[0]
+    for c in all_cols[1:]:
+        if c > prev + 1:
+            runs.append((run_s, prev))
+            run_s = c
+        prev = c
+    runs.append((run_s, prev))
+
+    blocks: list[XlsxBlock] = []
+    for cs, ce in runs:
+        blk = _build_block_from_sparse(actual_sheet, sparse, cs, ce)
+        if blk is not None:
+            blocks.append(blk)
+    return blocks
+
+
+def _parse_col_range(range_spec: str) -> Optional[tuple[int, int, Optional[int], Optional[int]]]:
+    """Parse Excel range like 'AK:AM', 'AK3:AM8', or single column 'AK' into (c1, c2, r1, r2)."""
+    s = (range_spec or "").strip().upper().replace("$", "")
+    if not s:
+        return None
+    m = re.match(r"^([A-Z]+)(\d+)?(?::([A-Z]+)(\d+)?)?$", s)
+    if not m:
+        return None
+    c1 = _col_ref_to_idx(m.group(1))
+    r1 = int(m.group(2)) if m.group(2) else None
+    c2 = _col_ref_to_idx(m.group(3)) if m.group(3) else c1
+    r2 = int(m.group(4)) if m.group(4) else None
+    if c2 < c1:
+        c1, c2 = c2, c1
+    return c1, c2, r1, r2
 
 
 def list_xlsx_sheets(path: Path) -> list[str]:
@@ -194,37 +381,98 @@ def list_xlsx_sheets(path: Path) -> list[str]:
         return []
 
 
-def load_table(path: Path, data_id: str = "B", sheet: str = "") -> TableData:
-    """Load CSV, TSV, XLSX, or JSON list-of-dicts table with exact string preservation."""
+def _resolve_col_selector(col_sel: str, table: TableData) -> str:
+    """Allow specifying either exact header name ('Ratio') or Excel column letter ('AL')."""
+    if not col_sel:
+        return ""
+    if col_sel in table.columns:
+        return col_sel
+    up = col_sel.strip().upper()
+    for cname, letter in table.col_letters.items():
+        if letter.upper() == up:
+            return cname
+    low = col_sel.strip().lower()
+    for cname in table.columns:
+        if cname.lower() == low:
+            return cname
+    return col_sel
+
+
+def load_table(
+    path: Path,
+    data_id: str = "B",
+    sheet: str = "",
+    *,
+    cols: str = "",
+    block: str = "",
+    key_hint: str = "",
+    value_hint: str = "",
+) -> TableData:
+    """Load CSV, TSV, multi-block XLSX (preserving cell coords), or JSON table with exact string preservation."""
     suffix = path.suffix.lower()
     if suffix == ".xlsx":
-        try:
-            cols, body = _load_xlsx_rows_pure_python(path, sheet_name=sheet)
-        except Exception:
-            # Optional openpyxl fallback for exotic workbooks
-            import openpyxl  # type: ignore
+        sheet_clean = sheet.strip()
+        cols_clean = cols.strip()
+        if "!" in sheet_clean and not cols_clean:
+            sheet_clean, cols_clean = [p.strip() for p in sheet_clean.split("!", 1)]
+        parsed_rng = _parse_col_range(cols_clean)
+        if parsed_rng is not None:
+            c1, c2, r1, r2 = parsed_rng
+            actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_clean)
+            blk = _build_block_from_sparse(actual_sheet, sparse, c1, c2, row_min=r1, row_max=r2)
+            if blk is None:
+                return TableData(data_id=data_id, path=path, columns=[], rows=[], sheet_name=actual_sheet, col_range=cols_clean)
+            return TableData(
+                data_id=data_id,
+                path=path,
+                columns=blk.columns,
+                rows=blk.rows,
+                sheet_name=blk.sheet,
+                col_range=blk.block_id,
+                block_title=blk.title,
+                col_letters=blk.col_letters,
+                cell_refs=blk.cell_refs,
+            )
 
-            wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
-            ws = wb[sheet] if (sheet and sheet in wb.sheetnames) else wb.active
-            raw_rows = [
-                ["" if v is None else str(v).strip() for v in r]
-                for r in ws.iter_rows(values_only=True)
-                if any(v is not None and str(v).strip() for v in r)
-            ]
-            wb.close()
-            if not raw_rows:
-                return TableData(data_id=data_id, path=path, columns=[], rows=[])
-            h_i = next((i for i, r in enumerate(raw_rows[:6]) if sum(1 for x in r if x) >= 2), 0)
-            cols = [c or f"col{i + 1}" for i, c in enumerate(raw_rows[h_i])]
-            body = raw_rows[h_i + 1 :]
-        rows: list[dict[str, str]] = []
-        for r_idx, arr in enumerate(body, 1):
-            row: dict[str, str] = {"_row_idx": str(r_idx)}
-            for c_i, c_name in enumerate(cols):
-                row[c_name] = arr[c_i].strip() if c_i < len(arr) else ""
-            if any(row.get(c, "") for c in cols):
-                rows.append(row)
-        return TableData(data_id=data_id, path=path, columns=cols, rows=rows)
+        blocks = extract_xlsx_blocks(path, sheet_name=sheet_clean)
+        if not blocks:
+            return TableData(data_id=data_id, path=path, columns=[], rows=[], sheet_name=sheet_clean)
+
+        chosen = blocks[0]
+        if len(blocks) > 1:
+            blk_q = block.strip().lower()
+            cands = blocks
+            if blk_q:
+                by_id = [b for b in blocks if b.block_id.lower() == blk_q]
+                by_title = [b for b in blocks if blk_q in b.title.lower()]
+                cands = by_id or by_title or blocks
+
+            def _score_block(b: XlsxBlock) -> tuple[int, int, int]:
+                hdrs_low = {c.lower() for c in b.columns}
+                lets_up = {v.upper() for v in b.col_letters.values()}
+                m_key = 1 if (key_hint and (key_hint.lower() in hdrs_low or key_hint.upper() in lets_up)) else 0
+                m_val = 1 if (value_hint and (value_hint.lower() in hdrs_low or value_hint.upper() in lets_up)) else 0
+                # Prefer categorical text first-column blocks when key_hint is not a pure time/current axis
+                first_col = b.columns[0] if b.columns else ""
+                non_num_keys = sum(1 for r in b.rows[:8] if r.get(first_col, "") and _parse_float(r[first_col]) is None)
+                return (m_key + m_val, non_num_keys, len(b.rows))
+
+            if len(cands) == 1:
+                chosen = cands[0]
+            elif blk_q or key_hint or value_hint:
+                chosen = max(cands, key=_score_block)
+
+        return TableData(
+            data_id=data_id,
+            path=path,
+            columns=chosen.columns,
+            rows=chosen.rows,
+            sheet_name=chosen.sheet,
+            col_range=chosen.block_id,
+            block_title=chosen.title,
+            col_letters=chosen.col_letters,
+            cell_refs=chosen.cell_refs,
+        )
 
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     if suffix == ".json":
@@ -362,9 +610,11 @@ def _format_sci_label(raw: str) -> str:
     if not raw:
         return ""
     s = raw.strip().replace("_to_", " / ")
-    # Convert FE_Oxygenates / FE_C2H4 -> FE_{Oxygenates} / FE_{C2H4} (protecting the subscript '_')
+    # Preserve already-braced _{...} / ^{...} notation AND convert FE_Oxygenates -> FE_{Oxygenates}
+    s = re.sub(r"_\{([^}]+)\}", r"<SUB>{\1}", s)
+    s = re.sub(r"\^\{([^}]+)\}", r"<SUP>{\1}", s)
     s = re.sub(r"\b([A-Z]{1,3})_([A-Za-z0-9]+)\b", r"\1<SUB>{\2}", s)
-    s = s.replace("_", " ").replace("<SUB>", "_")
+    s = s.replace("_", " ").replace("<SUB>", "_").replace("<SUP>", "^")
     return s
 
 
@@ -386,11 +636,11 @@ def render_data_panel_svg(
     font_stack = _font_stack(font_family)
     chart = pspec.chart.lower()
 
-    x_col = pspec.x or data_spec.key or (table.columns[0] if table.columns else "")
+    x_col = _resolve_col_selector(pspec.x or data_spec.key or (table.columns[0] if table.columns else ""), table)
     y_spec = pspec.y or data_spec.value or (table.columns[1] if len(table.columns) > 1 else "")
-    y_cols = [c.strip() for c in y_spec.split(",") if c.strip()]
+    y_cols = [_resolve_col_selector(c.strip(), table) for c in y_spec.split(",") if c.strip()]
     err_spec = pspec.err or data_spec.err
-    err_cols = [c.strip() for c in err_spec.split(",") if c.strip()] if err_spec else []
+    err_cols = [_resolve_col_selector(c.strip(), table) for c in err_spec.split(",") if c.strip()] if err_spec else []
 
     title_raw = pspec.title or (
         f"{_format_sci_label(pspec.unit or y_spec)} by {_format_sci_label(x_col)}"
@@ -408,18 +658,24 @@ def render_data_panel_svg(
         categories = list(y_cols)
         cmap = color_map if color_map is not None else build_color_map(categories)
 
-    # Compute value range
+    # Compute value range and exact expected mark/error-bar counts for disk-truth verification
     all_vals: list[float] = []
     all_hi: list[float] = []
     all_lo: list[float] = []
+    expected_marks = 0
+    expected_err_bars = 0
     for row in table.rows:
         for s_idx, yc in enumerate(y_cols):
             fv = _parse_float(row.get(yc, ""))
             if fv is None:
                 continue
+            expected_marks += 1
             ev = 0.0
             if s_idx < len(err_cols):
-                ev = _parse_float(row.get(err_cols[s_idx], "")) or 0.0
+                ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
+                if ev_raw is not None and ev_raw > 0:
+                    ev = ev_raw
+                    expected_err_bars += 1
             all_vals.append(fv)
             all_hi.append(fv + abs(ev))
             all_lo.append(fv - abs(ev))
@@ -457,7 +713,9 @@ def render_data_panel_svg(
         f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
         f'data-y-min="{_f(y_min)}" data-y-max="{_f(y_max)}" '
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
-        f'data-zero-y="{_f(zero_y_pt)}">',
+        f'data-zero-y="{_f(zero_y_pt)}" '
+        f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
+        f'data-expected-legend="{len(categories)}">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
         f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
         f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
@@ -791,7 +1049,7 @@ def render_data_panel_svg(
                     eb_y1 = y_to_pt(fv + ev)
                     eb_y2 = y_to_pt(max(y_min, fv - ev))
                     out.append(
-                        f'      <line id="err-{_esc(mark_id)}" x1="{_f(px)}" y1="{_f(eb_y1)}" '
+                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" x1="{_f(px)}" y1="{_f(eb_y1)}" '
                         f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
                     )
                 out.append(
@@ -856,14 +1114,22 @@ def apply_data_node_fills(
                 errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found")
                 continue
             try:
-                tables_cache[dspec.id] = load_table(tpath, data_id=dspec.id, sheet=_extract_sheet_arg(dspec))
+                tables_cache[dspec.id] = load_table(
+                    tpath,
+                    data_id=dspec.id,
+                    sheet=_extract_sheet_arg(dspec),
+                    cols=dspec.cols,
+                    block=dspec.block,
+                    key_hint=dspec.key,
+                    value_hint=dspec.value,
+                )
             except Exception as exc:
                 errors.append(f"Data {dspec.id}: failed to load {dspec.file!r}: {exc}")
                 continue
         if dspec.map_target.lower() != "fill":
             continue
         table = tables_cache[dspec.id]
-        x_col = dspec.key or (table.columns[0] if table.columns else "")
+        x_col = _resolve_col_selector(dspec.key or (table.columns[0] if table.columns else ""), table)
         if not x_col:
             continue
         cats = [r.get(x_col, "") for r in table.rows if r.get(x_col, "")]
@@ -915,7 +1181,15 @@ def build_data_panels(
             if tpath is None:
                 errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found")
                 continue
-            tables_cache[dspec.id] = load_table(tpath, data_id=dspec.id, sheet=_extract_sheet_arg(dspec))
+            tables_cache[dspec.id] = load_table(
+                tpath,
+                data_id=dspec.id,
+                sheet=_extract_sheet_arg(dspec),
+                cols=dspec.cols,
+                block=dspec.block,
+                key_hint=dspec.key,
+                value_hint=dspec.value,
+            )
         table = tables_cache[dspec.id]
         bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family)
         extra_svgs[pp.spec.id] = bp.svg_fragment
@@ -1104,17 +1378,38 @@ def verify_data_svg(
     svg_text: str,
     bound_panels: list[BoundPanel],
     expected_legend_override: Optional[list[str]] = None,
+    *,
+    declared_panel_count: int = 0,
+    data_errors: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Run DT1-DT4 checks strictly against rendered SVG geometry & legend elements."""
+    """Run DT1-DT4 checks strictly against rendered SVG geometry, legends, mark counts, and error bars."""
     root = ET.fromstring(svg_text)
     checks: list[dict[str, Any]] = []
+    d_errs = list(data_errors or [])
 
     if not bound_panels:
+        if declared_panel_count > 0 or d_errs:
+            reason_s = "; ".join(d_errs[:3]) if d_errs else f"{declared_panel_count} declared panel(s) produced 0 plotted marks"
+            for cid, target in (
+                ("DT1", "legend equals used set"),
+                ("DT2", "categories equal data"),
+                ("DT3", "distinct category colors"),
+                ("DT4", "plotted marks & error bars equal table cells"),
+            ):
+                checks.append({
+                    "id": cid,
+                    "target": target,
+                    "method": "svg_geometry_audit",
+                    "expected": "all declared panels bound with plotted marks",
+                    "observed": f"0 bound panels ({reason_s})",
+                    "verdict": "fail",
+                })
+            return checks
         for cid, target in (
             ("DT1", "legend equals used set"),
             ("DT2", "categories equal data"),
             ("DT3", "distinct category colors"),
-            ("DT4", "plotted marks equal table cells"),
+            ("DT4", "plotted marks & error bars equal table cells"),
         ):
             checks.append({
                 "id": cid,
@@ -1131,6 +1426,13 @@ def verify_data_svg(
     dt2_issues: list[str] = []
     dt3_issues: list[str] = []
     dt4_issues: list[str] = []
+
+    if declared_panel_count > len(bound_panels):
+        msg = f"only {len(bound_panels)}/{declared_panel_count} declared panel(s) bound"
+        if d_errs:
+            msg += f" ({d_errs[0]})"
+        dt2_issues.append(msg)
+        dt4_issues.append(msg)
 
     geo_vals = extract_geometry_values(svg_text)
 
@@ -1152,6 +1454,9 @@ def verify_data_svg(
         legend_colors = [e.attrib.get("data-color", "").lower() for e in legend_items]
 
         mark_els = [e for e in panel_el.iter() if "data-mark" in e.attrib.get("class", "")]
+        if not mark_els:
+            dt2_issues.append(f"panel {letter}: 0 plotted marks in SVG")
+            dt4_issues.append(f"panel {letter}: 0 plotted marks in SVG")
         used_cats: list[str] = []
         used_colors_by_cat: dict[str, str] = {}
         for me in mark_els:
@@ -1168,8 +1473,10 @@ def verify_data_svg(
             dt1_issues.append(f"panel {letter}: workorder legend {expected_legend_override} disagrees with data {used_cats}")
 
         # DT2: Drawn categories equal source table categories
-        x_col = bp.panel.spec.x or bp.data_spec.key or bp.table.columns[0]
-        y_cols = [c.strip() for c in (bp.panel.spec.y or bp.data_spec.value).split(",") if c.strip()]
+        x_col = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
+        y_cols = [_resolve_col_selector(c.strip(), bp.table) for c in (bp.panel.spec.y or bp.data_spec.value).split(",") if c.strip()]
+        err_spec = bp.panel.spec.err or bp.data_spec.err
+        err_cols = [_resolve_col_selector(c.strip(), bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
         expected_cats = (
             [r.get(x_col, "") for r in bp.table.rows if r.get(x_col, "")]
             if (bp.panel.spec.chart.lower() == "bar" and len(y_cols) == 1)
@@ -1184,18 +1491,32 @@ def verify_data_svg(
             dt3_issues.append(f"panel {letter}: duplicate color across categories ({color_list})")
 
         # DT4: Every mark's geometry-recomputed value equals its source table cell within tolerance
+        # AND every table-supplied error bar (ev > 0) is actually drawn in SVG!
         tol = max(0.02, 0.015 * ((bp.y_max - bp.y_min) or 1.0))
+        expected_err_n = 0
         for row in bp.table.rows:
             k = row.get(x_col, "")
-            for yc in y_cols:
+            for s_idx, yc in enumerate(y_cols):
                 expected_v = _parse_float(row.get(yc, ""))
                 if expected_v is None:
                     continue
+                if s_idx < len(err_cols):
+                    ev_f = _parse_float(row.get(err_cols[s_idx], ""))
+                    if ev_f is not None and ev_f > 0:
+                        expected_err_n += 1
                 obs_v = geo_vals.get((letter, k, yc))
                 if obs_v is None:
                     dt4_issues.append(f"panel {letter}: missing mark for ({k}, {yc})")
                 elif abs(obs_v - expected_v) > tol:
                     dt4_issues.append(f"panel {letter}: ({k}, {yc}) geom={obs_v:.3f} != cell={expected_v:.3f}")
+
+        if expected_err_n > 0:
+            err_els = [
+                e for e in panel_el.iter()
+                if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")
+            ]
+            if len(err_els) < expected_err_n:
+                dt4_issues.append(f"panel {letter}: missing error bars (observed={len(err_els)}, expected={expected_err_n})")
 
     checks.append({
         "id": "DT1",
@@ -1223,13 +1544,89 @@ def verify_data_svg(
     })
     checks.append({
         "id": "DT4",
-        "target": "plotted marks equal table cells",
+        "target": "plotted marks & error bars equal table cells",
         "method": "svg_geometry_readback",
-        "expected": "all marks within tolerance",
+        "expected": "all marks and error bars match table",
         "observed": "ok" if not dt4_issues else "; ".join(dt4_issues),
         "verdict": "pass" if not dt4_issues else "fail",
     })
     return checks
+
+
+def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0) -> list[dict[str, Any]]:
+    """Live disk audit of data panels in a saved SVG (catches 0-mark panels, deleted error bars, missing legends)."""
+    if not svg_path.is_file() or svg_path.stat().st_size == 0:
+        if expected_panels > 0:
+            return [{
+                "id": "DT4", "target": "plotted marks & error bars in saved SVG",
+                "method": "live_disk_svg_panel_audit", "expected": f"{expected_panels} panel(s)",
+                "observed": "figure.svg missing or empty", "verdict": "fail",
+            }]
+        return []
+    try:
+        root = ET.fromstring(svg_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return [{
+            "id": "DT4", "target": "plotted marks & error bars in saved SVG",
+            "method": "live_disk_svg_panel_audit", "expected": "valid SVG XML",
+            "observed": f"SVG parse failed: {exc}", "verdict": "fail",
+        }]
+
+    panel_els = [el for el in root.iter() if el.attrib.get("data-kind") == "panel"]
+    if not panel_els and expected_panels == 0:
+        return []
+
+    dt1_err: list[str] = []
+    dt2_err: list[str] = []
+    dt4_err: list[str] = []
+    if len(panel_els) < expected_panels:
+        dt2_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
+        dt4_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
+
+    for pel in panel_els:
+        pid = pel.attrib.get("id", "panel")
+        marks = [e for e in pel.iter() if "data-mark" in e.attrib.get("class", "")]
+        legends = [e for e in pel.iter() if "data-legend-item" in e.attrib.get("class", "")]
+        err_bars = [
+            e for e in pel.iter()
+            if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")
+        ]
+        exp_marks = int(pel.attrib.get("data-expected-marks", "0") or 0)
+        exp_err = int(pel.attrib.get("data-expected-err-bars", "0") or 0)
+        exp_leg = int(pel.attrib.get("data-expected-legend", "0") or 0)
+        # Also infer expected error bars from `data-err` attributes on marks even if attribute absent
+        if exp_err == 0:
+            exp_err = sum(1 for m in marks if (_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
+        if not marks:
+            dt2_err.append(f"{pid}: 0 plotted marks in saved SVG")
+            dt4_err.append(f"{pid}: 0 plotted marks in saved SVG")
+        elif exp_marks > 0 and len(marks) < exp_marks:
+            dt4_err.append(f"{pid}: missing plotted marks (observed={len(marks)}, expected={exp_marks})")
+        if exp_err > 0 and len(err_bars) < exp_err:
+            dt4_err.append(f"{pid}: missing error bars in saved SVG (observed={len(err_bars)}, expected={exp_err})")
+        if exp_leg > 0 and len(legends) < exp_leg:
+            dt1_err.append(f"{pid}: missing legend items in saved SVG (observed={len(legends)}, expected={exp_leg})")
+
+    out_checks: list[dict[str, Any]] = []
+    if dt1_err:
+        out_checks.append({
+            "id": "DT1", "target": "legend equals used set (disk audit)",
+            "method": "live_disk_svg_panel_audit", "expected": "all legend items present",
+            "observed": "; ".join(dt1_err), "verdict": "fail",
+        })
+    if dt2_err:
+        out_checks.append({
+            "id": "DT2", "target": "categories equal data (disk audit)",
+            "method": "live_disk_svg_panel_audit", "expected": "non-empty plotted marks",
+            "observed": "; ".join(dt2_err), "verdict": "fail",
+        })
+    if dt4_err:
+        out_checks.append({
+            "id": "DT4", "target": "plotted marks & error bars equal table cells (disk audit)",
+            "method": "live_disk_svg_panel_audit", "expected": "all marks and error bars present",
+            "observed": "; ".join(dt4_err), "verdict": "fail",
+        })
+    return out_checks
 
 
 def run_propagation_proof(

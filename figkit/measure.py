@@ -681,6 +681,7 @@ def build_compliance_checks(
     requested_formats: Optional[list[str]] = None,
     requested_color_mode: str = "RGB",
     target_dpi: int = 300,
+    target_width_mm: Optional[float] = None,
     target_min_font_pt: float = 5.0,
     target_min_stroke_pt: float = 0.5,
     target_source: str = "default",
@@ -697,10 +698,10 @@ def build_compliance_checks(
     if layout is not None:
         m = layout.metrics
         checks.append({
-            "id": "LY1", "target": "zero node or group overlap", "target_source": target_source,
+            "id": "LY1", "target": "zero node, group, or edge-label overlap", "target_source": target_source,
             "method": "layout_geometry", "expected": "0 overlaps",
-            "observed": f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}",
-            "verdict": "pass" if (m.node_overlaps == 0 and m.group_overlaps == 0) else "fail",
+            "observed": f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, label_overlaps={m.label_overlaps}",
+            "verdict": "pass" if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0) else "fail",
         })
         checks.append({
             "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,
@@ -726,18 +727,70 @@ def build_compliance_checks(
             "observed": f"bounds_violations={m.bounds_violations}",
             "verdict": "pass" if m.bounds_violations == 0 else "fail",
         })
+        print_scale = (
+            min(1.0, float(target_width_mm) / float(layout.width_mm))
+            if (target_width_mm and target_width_mm > 10.0 and layout.width_mm > 0)
+            else 1.0
+        )
+        eff_min_font = m.min_font_pt * print_scale
+        eff_min_stroke = m.min_stroke_pt * print_scale
+        font_obs = (
+            f"{eff_min_font:.2f} pt"
+            if print_scale >= 0.995
+            else f"{eff_min_font:.2f} pt printed ({m.min_font_pt:.2f} pt raw * {print_scale:.2f}x fit to {target_width_mm:.0f}mm)"
+        )
+        stroke_obs = (
+            f"{eff_min_stroke:.2f} pt"
+            if print_scale >= 0.995
+            else f"{eff_min_stroke:.2f} pt printed ({m.min_stroke_pt:.2f} pt raw * {print_scale:.2f}x)"
+        )
         checks.append({
             "id": "LY6", "target": f"smallest printed font >= {target_min_font_pt} pt", "target_source": target_source,
             "method": "layout_font_audit", "expected": f">= {target_min_font_pt} pt",
-            "observed": f"{m.min_font_pt:.2f} pt",
-            "verdict": "pass" if m.min_font_pt >= target_min_font_pt - 0.05 else "fail",
+            "observed": font_obs,
+            "verdict": "pass" if eff_min_font >= target_min_font_pt - 0.05 else "fail",
         })
         checks.append({
-            "id": "LY7", "target": f"thinnest stroke >= {target_min_stroke_pt} pt", "target_source": target_source,
+            "id": "LY7", "target": f"thinnest printed stroke >= {target_min_stroke_pt} pt", "target_source": target_source,
             "method": "layout_stroke_audit", "expected": f">= {target_min_stroke_pt} pt",
-            "observed": f"{m.min_stroke_pt:.2f} pt",
-            "verdict": "pass" if m.min_stroke_pt >= target_min_stroke_pt - 0.01 else "fail",
+            "observed": stroke_obs,
+            "verdict": "pass" if eff_min_stroke >= target_min_stroke_pt - 0.01 else "fail",
         })
+        checks.append({
+            "id": "LY8", "target": "zero disconnected orphan nodes in mechanism/workflow diagram", "target_source": target_source,
+            "method": "layout_connectivity_audit", "expected": "0 orphan nodes",
+            "observed": "0 orphans" if m.orphan_nodes == 0 else f"orphan_nodes={m.orphan_nodes}: {m.orphan_node_ids[:6]}",
+            "verdict": "pass" if m.orphan_nodes == 0 else "fail",
+        })
+        checks.append({
+            "id": "LY9", "target": "zero edges crossing group header text", "target_source": target_source,
+            "method": "layout_header_clearance_audit", "expected": "0 header collisions",
+            "observed": f"edges_through_group_headers={m.edges_through_group_headers}",
+            "verdict": "pass" if m.edges_through_group_headers == 0 else "fail",
+        })
+        checks.append({
+            "id": "LY10", "target": "zero squished arrowheads on bent orthogonal edges (>= 11.5 pt lead-in)", "target_source": target_source,
+            "method": "layout_arrowhead_standoff_audit", "expected": "0 squished arrowheads",
+            "observed": f"squished_arrowheads={m.squished_arrowheads}",
+            "verdict": "pass" if m.squished_arrowheads == 0 else "fail",
+        })
+        # SC1: Scale-ratio honesty check for structure/proportional figures
+        cap_low = " ".join(layout.caption_lines).lower()
+        claims_prop = (layout.ledger.figure.scale == "proportional") or ("proportional" in cap_low)
+        if layout.scale_true_ratio > 0 and claims_prop:
+            sc1_ok = layout.scale_distortion <= 1.5
+            checks.append({
+                "id": "SC1",
+                "target": "proportional scale claim agrees with rendered geometry",
+                "target_source": target_source,
+                "method": "layout_scale_ratio_audit",
+                "expected": "distortion <= 1.5x or scale=none with 'not to scale'",
+                "observed": (
+                    f"true={layout.scale_true_ratio:.2f}:1 drawn={layout.scale_drawn_ratio:.2f}:1 "
+                    f"(distortion={layout.scale_distortion:.2f}x)"
+                ),
+                "verdict": "pass" if sc1_ok else "fail",
+            })
 
     # --- SVG Editability checks ED1-ED4 ---
     if not svg_info.get("exists") or not svg_info.get("valid"):
@@ -780,8 +833,18 @@ def build_compliance_checks(
         })
 
     # --- Export checks EX1-EX7 ---
-    w_mm_ref = (layout.width_mm if layout else None) or svg_info.get("width_mm")
-    h_mm_ref = (layout.height_mm if layout else None) or svg_info.get("height_mm")
+    nat_w_mm = (layout.width_mm if layout else None) or svg_info.get("width_mm")
+    nat_h_mm = (layout.height_mm if layout else None) or svg_info.get("height_mm")
+    if target_width_mm is not None and target_width_mm > 10.0:
+        w_mm_ref: Optional[float] = float(target_width_mm)
+        h_mm_ref: Optional[float] = (
+            round(float(target_width_mm) * (float(nat_h_mm) / float(nat_w_mm)), 2)
+            if (nat_w_mm and nat_h_mm and float(nat_w_mm) > 0)
+            else nat_h_mm
+        )
+    else:
+        w_mm_ref = nat_w_mm
+        h_mm_ref = nat_h_mm
 
     if png_info and png_info.get("valid"):
         dpi_obs = png_info.get("dpi_x") or png_info.get("effective_dpi") or 0.0
@@ -820,10 +883,15 @@ def build_compliance_checks(
     if pdf_info and pdf_info.get("valid"):
         pw, ph = pdf_info.get("page_width_mm", 0.0), pdf_info.get("page_height_mm", 0.0)
         size_ok = pw > 10.0 and ph > 10.0
-        if w_mm_ref and h_mm_ref:
+        if target_width_mm is not None and target_width_mm > 10.0:
+            # Strict workorder/preset physical page width audit (must not exceed target width)
+            size_ok = size_ok and abs(pw - float(target_width_mm)) <= max(4.0, float(target_width_mm) * 0.06)
+            if h_mm_ref:
+                size_ok = size_ok and abs(ph - h_mm_ref) <= max(5.0, h_mm_ref * 0.08)
+        elif w_mm_ref and h_mm_ref:
             size_ok = size_ok and abs(pw - w_mm_ref) <= max(4.0, w_mm_ref * 0.06) and abs(ph - h_mm_ref) <= max(4.0, h_mm_ref * 0.06)
         checks.append({
-            "id": "EX3", "target": "PDF page dimensions match figure", "target_source": target_source,
+            "id": "EX3", "target": "PDF page dimensions match workorder/figure width", "target_source": target_source,
             "method": f"pdf_mediabox({pdf_info.get('inspector')})",
             "expected": f"{w_mm_ref:.1f}x{h_mm_ref:.1f} mm" if (w_mm_ref and h_mm_ref) else ">10x10 mm",
             "observed": f"{pw:.1f}x{ph:.1f} mm",

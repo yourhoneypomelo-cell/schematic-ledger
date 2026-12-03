@@ -149,8 +149,13 @@ class LegendItem:
 class LayoutMetrics:
     node_overlaps: int = 0
     group_overlaps: int = 0
+    label_overlaps: int = 0
     text_overflows: int = 0
     edges_through_nodes: int = 0
+    edges_through_group_headers: int = 0
+    squished_arrowheads: int = 0
+    orphan_nodes: int = 0
+    orphan_node_ids: list[str] = field(default_factory=list)
     edge_crossings: int = 0
     bounds_violations: int = 0
     min_font_pt: float = 0.0
@@ -160,8 +165,13 @@ class LayoutMetrics:
         return {
             "node_overlaps": self.node_overlaps,
             "group_overlaps": self.group_overlaps,
+            "label_overlaps": self.label_overlaps,
             "text_overflows": self.text_overflows,
             "edges_through_nodes": self.edges_through_nodes,
+            "edges_through_group_headers": self.edges_through_group_headers,
+            "squished_arrowheads": self.squished_arrowheads,
+            "orphan_nodes": self.orphan_nodes,
+            "orphan_node_ids": list(self.orphan_node_ids),
             "edge_crossings": self.edge_crossings,
             "bounds_violations": self.bounds_violations,
             "min_font_pt": round(self.min_font_pt, 2),
@@ -195,6 +205,9 @@ class FigureLayout:
     metrics: LayoutMetrics
     grid_rows: int
     grid_cols: int
+    scale_true_ratio: float = 0.0
+    scale_drawn_ratio: float = 0.0
+    scale_distortion: float = 1.0
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -804,28 +817,30 @@ def layout_figure(
     base_width_mm = fig.width_mm if fig.width_mm else SIZE_WIDTH_MM.get(fig.size, 180.0)
     is_narrow = base_width_mm <= 105.0
 
-    # Typography tuned to exact final print size (points). Nature/Cell compliant >= 6.0 pt.
-    title_font = 9.5 if is_narrow else 11.0
-    node_title_font = 6.6 if is_narrow else 7.6
-    node_detail_font = 6.0 if is_narrow else 6.6
-    group_font = 6.6 if is_narrow else 7.5
-    edge_font = 6.0 if is_narrow else 6.5
-    caption_font = 6.2 if is_narrow else 6.8
-    legend_font = 6.2 if is_narrow else 6.6
+    # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
+    # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
+    title_font = 10.0 if is_narrow else 11.5
+    node_title_font = 7.0 if is_narrow else 8.0
+    node_detail_font = 6.4 if is_narrow else 7.2
+    group_font = 7.0 if is_narrow else 7.8
+    edge_font = 6.4 if is_narrow else 7.2
+    caption_font = 6.6 if is_narrow else 7.2
+    legend_font = 6.6 if is_narrow else 7.2
 
-    margin_x = 12.0 if is_narrow else 18.0
-    margin_top = 12.0 if is_narrow else 16.0
-    margin_bottom = 12.0 if is_narrow else 16.0
+    margin_x = 11.0 if is_narrow else 14.0
+    margin_top = 12.0 if is_narrow else 15.0
+    margin_bottom = 12.0 if is_narrow else 15.0
 
     grid_pos, n_rows, n_cols = _assign_grid(ledger)
     gmap = ledger.group_map()
 
-    # Canvas width in pt: widen cleanly if a dense graph (>5 cols) needs room to avoid crowding
+    # Canvas width in pt: keep 2-4 col layouts strictly inside target width_mm so PDF scaling stays ~1.0x
+    # (preserving true >=6.0 pt printed fonts); only widen if >=5 columns genuinely need extra room.
     target_w_pt = base_width_mm * MM_TO_PT
-    if n_cols > 0:
-        min_col_w = 62.0 if is_narrow else 82.0
-        col_gap_est = 18.0 if is_narrow else 28.0
-        min_needed_w = 2.0 * margin_x + n_cols * min_col_w + max(0, n_cols - 1) * col_gap_est + 36.0
+    if n_cols >= 5:
+        min_col_w = 58.0 if is_narrow else 74.0
+        col_gap_est = 16.0 if is_narrow else 24.0
+        min_needed_w = 2.0 * margin_x + n_cols * min_col_w + max(0, n_cols - 1) * col_gap_est + 28.0
         if min_needed_w > target_w_pt:
             target_w_pt = min_needed_w
     canvas_w = locked_canvas_w if (locked_canvas_w and locked_canvas_w > 0) else target_w_pt
@@ -849,7 +864,7 @@ def layout_figure(
         cursor_y += 14.0
 
     # Reserve horizontal gutter space on left & right of grid for bypass corridors
-    corridor_pad_x = 18.0 if is_narrow else 26.0
+    corridor_pad_x = 12.0 if is_narrow else 14.0
     grid_usable_w = max(120.0, usable_w - 2.0 * corridor_pad_x)
 
     # 2. Compute column widths, node wrapping, and row heights
@@ -872,13 +887,13 @@ def layout_figure(
                 pad_x = 9.0 if kind == "workflow" else 7.0
                 lines = wrap_node_label(node.label, n_title_f, n_detail_f, max(24.0, lw - 2.0 * pad_x))
                 line_h = n_title_f * 1.30
-                # Keep exact locked box height whenever tighter typography fits cleanly inside lh
+                # Keep exact locked box height whenever tighter padding/leading fits cleanly at full font size first
                 if len(lines) * line_h + 2.0 > lh:
-                    for scale_f, px_try in ((0.92, 6.0), (0.86, 5.0), (0.80, 4.5), (0.74, 4.0), (0.68, 3.5)):
+                    for scale_f, px_try in ((1.0, 4.5), (0.96, 4.5), (0.92, 5.0), (0.86, 4.5), (0.80, 4.0), (0.74, 3.5)):
                         tf_try = max(5.1, node_title_font * scale_f)
                         df_try = max(5.0, node_detail_font * scale_f)
                         l_try = wrap_node_label(node.label, tf_try, df_try, max(24.0, lw - 2.0 * px_try))
-                        lh_try = tf_try * 1.18
+                        lh_try = tf_try * 1.14
                         if len(l_try) * lh_try + 2.0 <= lh:
                             n_title_f, n_detail_f, lines, line_h = tf_try, df_try, l_try, lh_try
                             break
@@ -913,12 +928,12 @@ def layout_figure(
     elif n_rows > 0 and n_cols > 0:
         # Compute per-column gap (extra gap for group boundaries, horizontal edge labels,
         # and structure-stack side carrier arrows with generous U-bracket standoff — P2/P4)
-        base_col_gap = 22.0 if is_narrow else (34.0 if kind == "workflow" else 36.0)
+        base_col_gap = 18.0 if is_narrow else (24.0 if kind == "workflow" else 28.0)
         col_gaps: list[float] = []
         for c in range(n_cols - 1):
             g_left = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c and n.group}
             g_right = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c + 1 and n.group}
-            extra = 14.0 if (g_left != g_right and (g_left or g_right)) else 0.0
+            extra = 10.0 if (g_left != g_right and (g_left or g_right)) else 0.0
             # Structure stacks route vertical carrier arrows along the right side of col c
             if kind == "structure":
                 has_same_col_edges = any(
@@ -927,10 +942,11 @@ def layout_figure(
                     for e in ledger.edges
                 )
                 if has_same_col_edges:
-                    extra = max(extra, 54.0)
+                    extra = max(extra, 48.0)
             # Ensure horizontal edges between col c and c+1 have room for their label pills
             lbl_need = 0.0
             if n_cols <= 5:
+                max_lbl_gap = 52.0 if n_cols >= 4 else 62.0
                 for e in ledger.edges:
                     if e.src in grid_pos and e.dst in grid_pos:
                         sr, sc = grid_pos[e.src]
@@ -938,11 +954,11 @@ def layout_figure(
                         if sr == dr and min(sc, dc) == c and max(sc, dc) == c + 1:
                             et = _format_edge_label(e)
                             if et:
-                                lw_est = min(72.0, measure_text_pt(et, edge_font) + 18.0)
+                                lw_est = min(max_lbl_gap, measure_text_pt(et, edge_font) + 14.0)
                                 lbl_need = max(lbl_need, lw_est)
             col_gaps.append(max(base_col_gap + extra, lbl_need))
         total_col_gaps = sum(col_gaps)
-        avail_for_cols = max(80.0 * n_cols, grid_usable_w - total_col_gaps)
+        avail_for_cols = max(72.0 * n_cols, grid_usable_w - total_col_gaps)
 
         # Estimate label width demand per column so wider columns get proportionally more space
         # and no single scientific word (e.g. "Immunopurification") is awkwardly broken mid-word.
@@ -951,18 +967,18 @@ def layout_figure(
         for c in range(n_cols):
             cnodes = [n for n in ledger.nodes if grid_pos[n.id][1] == c]
             if not cnodes:
-                col_demand.append(80.0)
-                col_min_word.append(56.0)
+                col_demand.append(72.0)
+                col_min_word.append(54.0)
             else:
                 max_lbl = max(measure_text_pt(n.label, node_title_font, bold=True) for n in cnodes)
                 longest_word_w = max(
                     (measure_text_pt(w, node_title_font, bold=True) for n in cnodes for w in n.label.split()),
                     default=40.0,
                 )
-                pad_x_est = 9.0 if kind == "workflow" else 7.0
-                min_w_for_word = min(145.0, longest_word_w + 2.0 * pad_x_est + 6.0)
-                col_min_word.append(max(60.0 if is_narrow else 72.0, min_w_for_word))
-                col_demand.append(max(min_w_for_word, min(195.0, max_lbl * 0.62 + 24.0)))
+                pad_x_est = 7.0 if kind == "workflow" else 6.0
+                min_w_for_word = min(132.0, longest_word_w + 2.0 * pad_x_est + 4.0)
+                col_min_word.append(max(56.0 if is_narrow else 66.0, min_w_for_word))
+                col_demand.append(max(min_w_for_word, min(180.0, max_lbl * 0.58 + 20.0)))
 
         # If total single-word floor exceeds available width, widen canvas cleanly rather than splitting words
         min_sum = sum(col_min_word)
@@ -983,10 +999,10 @@ def layout_figure(
             slack = [max(0.0, col_widths[c] - col_min_word[c]) for c in range(n_cols)]
             slack_sum = sum(slack) or 1.0
             col_widths = [col_widths[c] - excess * (slack[c] / slack_sum) for c in range(n_cols)]
-        # Clamp widths cleanly when only 1-2 columns exist so cards aren't absurdly stretched
-        max_card_w = 185.0 if not is_narrow else 148.0
+        # Clamp widths cleanly so cards aren't over-stretched and side bypass corridors + labels stay inside width_mm
+        max_card_w = 136.0 if (not is_narrow and n_cols >= 3) else (165.0 if not is_narrow else 132.0)
         if kind == "structure":
-            max_card_w = 190.0 if not is_narrow else 140.0
+            max_card_w = 148.0 if not is_narrow else 124.0
         col_widths = [max(col_min_word[c], min(col_widths[c], max_card_w)) for c in range(n_cols)]
 
         # Center the grid horizontally inside usable_w
@@ -1038,6 +1054,21 @@ def layout_figure(
             else:
                 nh = min_nh
             node_h_map[node.id] = nh
+
+        # Tighten column widths to actual widest wrapped node box per column so outer bypass corridors
+        # and edge labels fit cleanly inside target width_mm without dead column air (preserves printed LY6 >= 6 pt)
+        if kind != "structure":
+            for c in range(n_cols):
+                cnodes = [n for n in ledger.nodes if grid_pos[n.id][1] == c]
+                if cnodes:
+                    col_widths[c] = max(node_w_map[n.id] for n in cnodes)
+            total_grid_w = sum(col_widths) + total_col_gaps
+            grid_x0 = margin_x + max(corridor_pad_x, (usable_w - total_grid_w) * 0.5)
+            col_x = []
+            cx_acc = grid_x0
+            for c in range(n_cols):
+                col_x.append(cx_acc)
+                cx_acc += col_widths[c] + (col_gaps[c] if c < n_cols - 1 else 0.0)
 
         # Compute row heights & row gaps (extra vertical gap when entering a new group container)
         row_heights: list[float] = []
@@ -1231,14 +1262,37 @@ def layout_figure(
         if legend_rect:
             cursor_y = legend_rect.y2 + 10.0
 
-    # 7. Caption & Scale note
+    # 7. Caption & Scale-ratio honesty check (SC1)
+    qty_nodes = [n for n in placed_nodes if n.spec.qty is not None and n.spec.qty > 0]
+    scale_true_ratio = 0.0
+    scale_drawn_ratio = 0.0
+    scale_distortion = 1.0
+    if len(qty_nodes) >= 2:
+        q_vals = [float(n.spec.qty) for n in qty_nodes if n.spec.qty is not None]
+        h_vals = [n.rect.h for n in qty_nodes if n.rect.h > 0]
+        if min(q_vals) > 0 and min(h_vals) > 0:
+            scale_true_ratio = max(q_vals) / min(q_vals)
+            scale_drawn_ratio = max(h_vals) / min(h_vals)
+            scale_distortion = max(
+                scale_true_ratio / max(1e-6, scale_drawn_ratio),
+                scale_drawn_ratio / max(1e-6, scale_true_ratio),
+            )
+
     scale_note = ""
     raw_caption = ledger.caption_text()
     if fig.scale == "none" and "not to scale" not in raw_caption.lower():
         scale_note = "Schematic, not to scale."
         raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
     elif fig.scale == "proportional":
-        scale_note = "Proportional layer heights (clamped for label legibility)."
+        if scale_distortion > 1.5:
+            scale_note = (
+                f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
+                f"{scale_drawn_ratio:.1f}:1; nominal values labeled)."
+            )
+            if "not to scale" not in raw_caption.lower():
+                raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
+        else:
+            scale_note = "Layer heights drawn proportional to nominal values."
 
     caption_lines: list[str] = []
     caption_rect: Optional[Rect] = None
@@ -1252,7 +1306,7 @@ def layout_figure(
     width_mm = canvas_w / MM_TO_PT
     height_mm = height_pt / MM_TO_PT
 
-    # 8. Mechanical layout verification metrics (LY1 - LY7)
+    # 8. Mechanical layout verification metrics (LY1 - LY9)
     metrics = _compute_metrics(
         canvas_w,
         height_pt,
@@ -1262,6 +1316,7 @@ def layout_figure(
         title_font if title_rect else 99.0,
         caption_font if caption_rect else 99.0,
         legend_font if legend_rect else 99.0,
+        kind=kind,
     )
 
     return FigureLayout(
@@ -1289,6 +1344,9 @@ def layout_figure(
         metrics=metrics,
         grid_rows=n_rows,
         grid_cols=n_cols,
+        scale_true_ratio=round(scale_true_ratio, 3),
+        scale_drawn_ratio=round(scale_drawn_ratio, 3),
+        scale_distortion=round(scale_distortion, 3),
     )
 
 
@@ -1489,9 +1547,9 @@ def _route_edges(
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
             side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
             ss, ds = side, side
-        # Avoid crossing a target group's top header text (P5): when entering a grouped node from outside
-        # its group across columns, enter cleanly from its horizontal side below the header bar!
-        if ds == "top" and e.dst in node_by_id and scol != dcol:
+        # Avoid crossing a target group's top header text (P5): whenever an edge enters a grouped node
+        # from OUTSIDE its group (cross-column OR same-column), enter cleanly from its horizontal side below the header bar!
+        if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
             src_grp = node_by_id[e.src].spec.group if e.src in node_by_id else None
             if dst_grp and dst_grp != src_grp:
@@ -1605,10 +1663,33 @@ def _route_edges(
         src_inner = sr.inflated(-1.5)
         dst_inner = dr.inflated(-1.5)
 
-        # Same-side U-brackets get generous standoff so arrowheads never look squished (P2)
-        stub = 22.0 if ss == ds else 8.0
-        s1 = _stub_point(p_start, ss, stub)
-        e1 = _stub_point(p_end, ds, stub)
+        # Give every orthogonal edge a generous destination lead-in (>= 15 pt, 22 pt on same-side U-brackets)
+        # so 90-degree bends NEVER crowd or collide with arrowheads (P2, P8).
+        if ss == ds:
+            stub_src = 22.0
+            stub_dst = 22.0
+        else:
+            stub_src = 10.0
+            stub_dst = 15.0
+            # Cap only if opposing faces are closer than 28 pt (straight-line candidate handles direct opposing faces)
+            if ss == "right" and ds == "left" and dr.x > sr.x2:
+                gap_d = dr.x - sr.x2
+                if gap_d < 28.0:
+                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
+            elif ss == "left" and ds == "right" and sr.x > dr.x2:
+                gap_d = sr.x - dr.x2
+                if gap_d < 28.0:
+                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
+            elif ss == "bottom" and ds == "top" and dr.y > sr.y2:
+                gap_d = dr.y - sr.y2
+                if gap_d < 28.0:
+                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
+            elif ss == "top" and ds == "bottom" and sr.y > dr.y2:
+                gap_d = sr.y - dr.y2
+                if gap_d < 28.0:
+                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
+        s1 = _stub_point(p_start, ss, stub_src)
+        e1 = _stub_point(p_end, ds, stub_dst)
 
         candidates: list[list[tuple[float, float]]] = []
 
@@ -1720,8 +1801,8 @@ def _route_edges(
             length = _polyline_length(pts)
             return (
                 obs_hits * 10000.0
+                + header_hits * 4000.0
                 + border_overlap * 700.0
-                + header_hits * 650.0
                 + collinear * 120.0
                 + crossings * 55.0
                 + bends * 14.0
@@ -1890,8 +1971,10 @@ def _place_edge_labels(
                 shifts = (
                     (0.0, -lh * 0.5 - 3.5),
                     (0.0, lh * 0.5 + 3.5),
-                    (0.0, -lh - 7.0),
-                    (0.0, lh + 7.0),
+                    (0.0, -lh - 7.5),
+                    (0.0, lh + 7.5),
+                    (0.0, -lh - 12.5),
+                    (0.0, lh + 12.5),
                     (0.0, 0.0),
                 ) if is_horiz else (
                     (lw * 0.5 + 4.5, 0.0),
@@ -1914,8 +1997,8 @@ def _place_edge_labels(
                     hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
                     hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
                     score = (
-                        hits_node * 1000.0
-                        + hits_lbl * 600.0
+                        hits_lbl * 2500.0
+                        + hits_node * 1000.0
                         + hits_other_edge * 350.0
                         + hits_gborder * 90.0
                         + hits_self * 18.0
@@ -1938,6 +2021,16 @@ def _place_edge_labels(
             placed_label_rects.append(best_rect)
 
 
+_HEDGED_LEGEND_LABELS = {
+    "->": "Proposed / hedged activation",
+    "-|": "Proposed / hedged inhibition",
+    "--": "Proposed / hedged binding",
+    "=>": "Proposed / hedged conversion",
+    "<->": "Proposed / hedged mutual",
+    "..>": "Proposed / hedged",
+}
+
+
 def _layout_legend(
     ledger: Ledger,
     x0: float,
@@ -1945,19 +2038,25 @@ def _layout_legend(
     usable_w: float,
     font_size: float,
 ) -> tuple[Optional[Rect], list[LegendItem]]:
-    """Build a compact visual grammar legend listing only operators/bases present in the figure."""
-    used_ops: list[str] = []
+    """Build a compact visual grammar legend matching exact drawn operators AND dashed hedged encoding."""
+    used_keys: list[tuple[str, bool]] = []
     for e in ledger.edges:
-        if e.op not in used_ops:
-            used_ops.append(e.op)
+        is_hedged_dashed = (e.basis == "hedged" and e.op != "..>")
+        key = (e.op, is_hedged_dashed)
+        if key not in used_keys:
+            used_keys.append(key)
     has_pert = any(e.basis == "perturbation" for e in ledger.edges)
-    if not used_ops and not has_pert:
+    if not used_keys and not has_pert:
         return None, []
 
     entries: list[tuple[str, str, str, str, str]] = []
-    for op in used_ops:
+    for op, is_hedged_dashed in used_keys:
         st = EDGE_STYLES.get(op, EDGE_STYLES["->"])
-        entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
+        if is_hedged_dashed:
+            lbl = _HEDGED_LEGEND_LABELS.get(op, f"Proposed / hedged ({st['legend']})")
+            entries.append(("edge", op, lbl, str(st["stroke"]), "4,3"))
+        else:
+            entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
     if has_pert:
         entries.append(("note", "pert", "Perturbation-inferred relation (recorded in content_map)", "#64748B", ""))
 
@@ -1984,6 +2083,20 @@ def _layout_legend(
     return Rect(x0, y0, usable_w, total_h), items
 
 
+def _group_header_text_rect(g: PlacedGroup) -> Rect:
+    """Return the exact bounding rect of a group's aligned header text for LY9 collision auditing."""
+    hr = g.header_rect
+    tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
+    w = min(max(8.0, hr.w - 12.0), tw + 4.0)
+    if g.header_align == "end":
+        x = max(hr.x + 6.0, hr.x2 - tw - 10.0)
+    elif g.header_align == "middle":
+        x = max(hr.x + 6.0, hr.cx - tw * 0.5 - 2.0)
+    else:
+        x = hr.x + 6.0
+    return Rect(x, hr.y, w, hr.h)
+
+
 def _compute_metrics(
     canvas_w: float,
     canvas_h: float,
@@ -1993,11 +2106,12 @@ def _compute_metrics(
     title_font: float,
     caption_font: float,
     legend_font: float,
+    kind: str = "mechanism",
 ) -> LayoutMetrics:
     m = LayoutMetrics()
     canvas = Rect(0.0, 0.0, canvas_w, canvas_h)
 
-    # LY1: pairwise node overlaps & non-nested sibling group overlaps
+    # LY1: pairwise node overlaps, non-nested sibling group overlaps, AND edge-label pill overlaps (P9)
     for i in range(len(nodes)):
         for j in range(i + 1, len(nodes)):
             if nodes[i].rect.intersects(nodes[j].rect):
@@ -2011,6 +2125,23 @@ def _compute_metrics(
                 continue
             if gi.rect.intersects(gj.rect):
                 m.group_overlaps += 1
+
+    lbl_rects = [pe.label_rect for pe in edges if pe.label_rect is not None]
+    for i in range(len(lbl_rects)):
+        for j in range(i + 1, len(lbl_rects)):
+            if lbl_rects[i].intersects(lbl_rects[j]):
+                m.label_overlaps += 1
+
+    # LY10: bent orthogonal edges must have >= 11.5 pt final arrowhead lead-in segment (P8)
+    for pe in edges:
+        if pe.spec.op in ("->", "=>", "..>", "<->", "-|") and len(pe.points) >= 3:
+            end_seg = math.hypot(pe.points[-1][0] - pe.points[-2][0], pe.points[-1][1] - pe.points[-2][1])
+            if end_seg < 11.5:
+                m.squished_arrowheads += 1
+            elif pe.spec.op == "<->":
+                st_seg = math.hypot(pe.points[1][0] - pe.points[0][0], pe.points[1][1] - pe.points[0][1])
+                if st_seg < 11.5:
+                    m.squished_arrowheads += 1
 
     # LY2: text overflow inside node boxes
     for n in nodes:
@@ -2031,6 +2162,27 @@ def _compute_metrics(
             if inner.w > 0 and inner.h > 0 and any(_seg_intersects_rect(a, b, inner) for a, b in segs):
                 m.edges_through_nodes += 1
                 break
+
+    # LY9: edges cutting across any group's final aligned header text rect (P5)
+    header_rects = [_group_header_text_rect(g) for g in groups]
+    for pe in edges:
+        segs = list(zip(pe.points[:-1], pe.points[1:]))
+        if any(_seg_intersects_rect(a, b, hrect) for a, b in segs for hrect in header_rects):
+            m.edges_through_group_headers += 1
+
+    # LY8: orphan nodes (0 incident edges) in connected mechanism/workflow diagrams
+    if kind in ("mechanism", "workflow") and len(edges) >= 2:
+        touched_ids: set[str] = set()
+        for pe in edges:
+            touched_ids.add(pe.spec.src)
+            touched_ids.add(pe.spec.dst)
+        for n in nodes:
+            if n.spec.ntype in ("note", "annotation", "metric"):
+                continue
+            anc = _group_ancestors(n.spec.group, gmap)
+            if n.spec.id not in touched_ids and not (anc & touched_ids):
+                m.orphan_nodes += 1
+                m.orphan_node_ids.append(n.spec.id)
 
     # LY4: edge crossings
     edge_segs = [list(zip(pe.points[:-1], pe.points[1:])) for pe in edges]
@@ -2087,6 +2239,7 @@ def render_text_map(layout: FigureLayout) -> str:
     lines.append(
         f"Metrics: overlaps={mt.node_overlaps} group_ov={mt.group_overlaps} "
         f"text_ov={mt.text_overflows} edge_thru={mt.edges_through_nodes} "
+        f"hdr_hits={mt.edges_through_group_headers} orphan={mt.orphan_nodes} "
         f"crossings={mt.edge_crossings} bounds={mt.bounds_violations} "
         f"min_font={mt.min_font_pt:.1f}pt min_stroke={mt.min_stroke_pt:.2f}pt"
     )

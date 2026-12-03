@@ -598,7 +598,7 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
     if layout.legend_rect is None or not layout.legend_items:
         return []
     lr = layout.legend_rect
-    font_sz = 6.2 if layout.width_mm <= 105.0 else 6.6
+    font_sz = 6.6 if layout.width_mm <= 105.0 else 7.2
     out = [
         '    <g id="legend-grammar" class="legend" data-kind="legend">',
         f'      <rect id="box-legend-grammar" x="{_f(lr.x)}" y="{_f(lr.y)}" '

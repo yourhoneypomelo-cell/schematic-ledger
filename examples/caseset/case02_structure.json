@@ -17,7 +17,7 @@
     "export": {"journal_preset": "nature_double", "dpi": 300, "font": "Arial", "formats": ["svg", "png", "pdf"]}
   },
   "gold_ledger": [
-    "figure  kind=structure size=double font=Arial title=\"Layered Photovoltaic Device Architecture (Synthetic)\" scale=proportional",
+    "figure  kind=structure size=double font=Arial title=\"Layered Photovoltaic Device Architecture (Synthetic)\" scale=none",
     "group   stack \"Device Stack\" at=1-5,1 @A:p1.s1",
     "node    ag    \"Ag Electrode (100 nm)\" type=electrode in=stack at=1,1 qty=100 unit=\"nm\" @A:p1.s1",
     "node    htl   \"Spiro HTL (140 nm)\" type=layer in=stack at=2,1 qty=140 unit=\"nm\" @A:p1.s1",
@@ -32,6 +32,6 @@
     "edge    abs   => etl verb=\"transfers\" basis=direct @A:p1.s2",
     "edge    add   -| rec verb=\"decreases\" basis=direct @A:p1.s4",
     "edge    add   -> pce verb=\"increases\" basis=direct @A:p1.s4",
-    "caption \"Synthetic photovoltaic device architecture with proportional layer heights.\" @A:p1.s1"
+    "caption \"Synthetic photovoltaic device architecture. Schematic, not to scale; nominal layer thicknesses (nm) are labeled on each layer.\" @A:p1.s1"
   ]
 }

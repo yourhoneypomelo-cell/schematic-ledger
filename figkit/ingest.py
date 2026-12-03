@@ -283,13 +283,23 @@ def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tupl
         except Exception:
             pages = []
 
-    # OCR fallback for scanned / low-text pages when fitz + tesseract exist
-    ocr_ok = tools["python_modules"]["fitz"]["available"] and tools["cli_tools"]["tesseract"]["available"]
+    # OCR fallback for scanned / low-text pages when tesseract + (fitz OR pdftoppm) exist
+    has_fitz = bool(tools["python_modules"]["fitz"]["available"])
+    pdftoppm_info = tools["cli_tools"].get("pdftoppm") or {}
+    has_pdftoppm = bool(pdftoppm_info.get("available"))
+    tess_info = tools["cli_tools"].get("tesseract") or {}
+    ocr_ok = bool(tess_info.get("available")) and (has_fitz or has_pdftoppm)
     fixed_pages: list[tuple[int, str]] = []
     for pno, txt in pages:
         if len(txt.strip()) < 20:
             if ocr_ok:
-                ocr_txt = _ocr_pdf_page(pdf_path, pno, tools["cli_tools"]["tesseract"]["path"])
+                ocr_txt = _ocr_pdf_page(
+                    pdf_path,
+                    pno,
+                    str(tess_info.get("path") or "tesseract"),
+                    pdftoppm_bin=str(pdftoppm_info.get("path") or "") if has_pdftoppm else None,
+                    use_fitz=has_fitz,
+                )
                 if ocr_txt.strip():
                     fixed_pages.append((pno, ocr_txt))
                     continue
@@ -298,17 +308,52 @@ def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tupl
     return fixed_pages, extractor, unread
 
 
-def _ocr_pdf_page(pdf_path: Path, page_no: int, tesseract_bin: str) -> str:
+def _ocr_pdf_page(
+    pdf_path: Path,
+    page_no: int,
+    tesseract_bin: str,
+    pdftoppm_bin: Optional[str] = None,
+    use_fitz: bool = True,
+) -> str:
     try:
         import tempfile
-        import fitz  # type: ignore
 
-        doc = fitz.open(str(pdf_path))
-        page = doc[page_no - 1]
-        pix = page.get_pixmap(dpi=200, alpha=False)
         with tempfile.TemporaryDirectory() as td:
-            img_p = Path(td) / "page.png"
-            pix.save(str(img_p))
+            img_p: Optional[Path] = None
+            if use_fitz:
+                try:
+                    import fitz  # type: ignore
+
+                    doc = fitz.open(str(pdf_path))
+                    page = doc[page_no - 1]
+                    pix = page.get_pixmap(dpi=200, alpha=False)
+                    cand = Path(td) / "page.png"
+                    pix.save(str(cand))
+                    doc.close()
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        img_p = cand
+                except Exception:
+                    img_p = None
+
+            if img_p is None and pdftoppm_bin:
+                prefix = Path(td) / "page"
+                p_ren = subprocess.run(
+                    [pdftoppm_bin, "-png", "-r", "200", "-f", str(page_no), "-l", str(page_no), str(pdf_path), str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20.0,
+                    check=False,
+                )
+                if p_ren.returncode == 0:
+                    pngs = sorted(Path(td).glob("page*.png"))
+                    if pngs:
+                        img_p = pngs[0]
+
+            if img_p is None:
+                return ""
+
             proc = subprocess.run(
                 [tesseract_bin, str(img_p), "stdout"],
                 capture_output=True,
@@ -318,8 +363,7 @@ def _ocr_pdf_page(pdf_path: Path, page_no: int, tesseract_bin: str) -> str:
                 timeout=20.0,
                 check=False,
             )
-        doc.close()
-        return proc.stdout if proc.returncode == 0 else ""
+            return proc.stdout if proc.returncode == 0 else ""
     except Exception:
         return ""
 
@@ -423,8 +467,8 @@ def extract_docx_units(path: Path, prefix: str, rel_name: str) -> list[EvidenceU
 
 
 def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[EvidenceUnit], dict[str, Any]]:
-    """Extract row & cell evidence units from CSV, TSV, or multi-sheet XLSX tables and return preview metadata."""
-    from .data import list_xlsx_sheets, load_table
+    """Extract row & cell evidence units from CSV, TSV, or multi-sheet/multi-block XLSX tables with cell coordinates."""
+    from .data import extract_xlsx_blocks, list_xlsx_sheets, load_table
 
     units: list[EvidenceUnit] = []
     meta: dict[str, Any] = {
@@ -432,72 +476,128 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
         "file": rel_name,
         "sheets": [],
         "sheet_details": [],
+        "blocks": [],
         "columns": [],
         "row_count": 0,
         "preview": [],
     }
     try:
         if path.suffix.lower() == ".xlsx":
-            meta["sheets"] = list_xlsx_sheets(path)
+            sheets = list_xlsx_sheets(path)
+            meta["sheets"] = sheets
+            first_blk_set = False
+            for s_idx, sname in enumerate(sheets[:8], 1):
+                blocks = extract_xlsx_blocks(path, sheet_name=sname, max_rows=120)
+                for b_idx, blk in enumerate(blocks[:12], 1):
+                    # Preserve backward-compatible `B:r1` IDs for sheet 1 / block 1
+                    if s_idx == 1 and b_idx == 1:
+                        upref = prefix
+                    elif len(blocks) == 1:
+                        upref = f"{prefix}s{s_idx}"
+                    else:
+                        upref = f"{prefix}s{s_idx}b{b_idx}"
+
+                    hdr_desc = [f"{c}({blk.col_letters.get(c, '')})" for c in blk.columns[:8]]
+                    sample_keys = [r.get(blk.columns[0], "") for r in blk.rows[:5] if blk.columns and r.get(blk.columns[0], "")]
+                    meta["blocks"].append({
+                        "prefix": upref,
+                        "sheet": sname,
+                        "cols": blk.block_id,
+                        "title": blk.title,
+                        "rows": len(blk.rows),
+                        "headers": hdr_desc,
+                        "sample_keys": sample_keys,
+                    })
+                    meta["sheet_details"].append({
+                        "sheet": f"{sname}!{blk.block_id}" + (f" ({blk.title})" if blk.title else ""),
+                        "prefix": upref,
+                        "rows": len(blk.rows),
+                        "columns": hdr_desc,
+                    })
+                    if not first_blk_set:
+                        meta["columns"] = list(blk.columns)
+                        meta["row_count"] = len(blk.rows)
+                        first_blk_set = True
+
+                    for r_pos, row in enumerate(blk.rows[:40]):
+                        r_idx = int(row.get("_row_idx", "0") or 0)
+                        ex_row = row.get("_excel_row", str(r_idx))
+                        refs = blk.cell_refs[r_pos] if r_pos < len(blk.cell_refs) else {}
+                        pairs = []
+                        for c in blk.columns:
+                            v = row.get(c, "").strip()
+                            if v:
+                                cref = refs.get(c, "")
+                                pairs.append(f"{cref}[{c}]={v}" if cref else f"{c}={v}")
+                        if not pairs:
+                            continue
+                        if s_idx == 1 and b_idx == 1 and len(meta["preview"]) < 5:
+                            meta["preview"].append("; ".join(pairs[:6]))
+                        ttl_tag = f"{blk.title} | " if blk.title else ""
+                        loc = f"{sname}!{blk.block_id} (row {ex_row})"
+                        units.append(
+                            EvidenceUnit(
+                                id=f"{upref}:r{r_idx}",
+                                source_file=rel_name,
+                                kind="table",
+                                locator=loc,
+                                text=ttl_tag + "; ".join(pairs),
+                                page=0,
+                            )
+                        )
+                        for c_idx, c in enumerate(blk.columns, 1):
+                            val = row.get(c, "").strip()
+                            if val:
+                                cref = refs.get(c, f"r{r_idx}.c{c_idx}")
+                                units.append(
+                                    EvidenceUnit(
+                                        id=f"{upref}:r{r_idx}.c{c_idx}",
+                                        source_file=rel_name,
+                                        kind="table_cell",
+                                        locator=f"{sname}!{cref}",
+                                        text=f"{cref}[{c}]={val}",
+                                        page=0,
+                                    )
+                                )
+            return units, meta
+
         tbl = load_table(path, data_id=prefix)
     except Exception as exc:
         meta["error"] = str(exc)
         return units, meta
 
-    def _index_sheet(tbl_obj: Any, unit_prefix: str, sheet_label: str = "") -> None:
-        s_cols = tbl_obj.columns
-        for row in tbl_obj.rows:
-            r_idx = int(row.get("_row_idx", "0") or 0)
-            pairs = [f"{c}={row.get(c, '').strip()}" for c in s_cols if row.get(c, "").strip()]
-            if not pairs:
-                continue
-            loc_prefix = f"{sheet_label}!" if sheet_label else ""
-            if not sheet_label and len(meta["preview"]) < 5:
-                meta["preview"].append("; ".join(pairs[:6]))
-            units.append(
-                EvidenceUnit(
-                    id=f"{unit_prefix}:r{r_idx}",
-                    source_file=rel_name,
-                    kind="table",
-                    locator=f"{loc_prefix}row {r_idx}",
-                    text="; ".join(pairs),
-                    page=0,
-                )
-            )
-            for c_idx, c in enumerate(s_cols, 1):
-                val = row.get(c, "").strip()
-                if val:
-                    units.append(
-                        EvidenceUnit(
-                            id=f"{unit_prefix}:r{r_idx}.c{c_idx}",
-                            source_file=rel_name,
-                            kind="table_cell",
-                            locator=f"{loc_prefix}r{r_idx}.{c}",
-                            text=f"{c}={val}",
-                            page=0,
-                        )
-                    )
-
     meta["columns"] = list(tbl.columns)
     meta["row_count"] = len(tbl.rows)
-    _index_sheet(tbl, prefix, sheet_label="")
-
-    # Index additional sheets of multi-sheet .xlsx workbooks (e.g. Nature Source Data Fig 1 / Fig 2 / Fig 3 tabs)
-    if path.suffix.lower() == ".xlsx" and len(meta["sheets"]) > 1:
-        meta["sheet_details"].append({"sheet": meta["sheets"][0], "prefix": prefix, "rows": len(tbl.rows), "columns": list(tbl.columns)})
-        for s_idx, sname in enumerate(meta["sheets"][1:12], 2):
-            sub_pref = f"{prefix}s{s_idx}"
-            try:
-                sub_tbl = load_table(path, data_id=sub_pref, sheet=sname)
-                _index_sheet(sub_tbl, sub_pref, sheet_label=sname)
-                meta["sheet_details"].append({
-                    "sheet": sname,
-                    "prefix": sub_pref,
-                    "rows": len(sub_tbl.rows),
-                    "columns": list(sub_tbl.columns),
-                })
-            except Exception:
-                continue
+    for row in tbl.rows:
+        r_idx = int(row.get("_row_idx", "0") or 0)
+        pairs = [f"{c}={row.get(c, '').strip()}" for c in tbl.columns if row.get(c, "").strip()]
+        if not pairs:
+            continue
+        if len(meta["preview"]) < 5:
+            meta["preview"].append("; ".join(pairs[:6]))
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:r{r_idx}",
+                source_file=rel_name,
+                kind="table",
+                locator=f"row {r_idx}",
+                text="; ".join(pairs),
+                page=0,
+            )
+        )
+        for c_idx, c in enumerate(tbl.columns, 1):
+            val = row.get(c, "").strip()
+            if val:
+                units.append(
+                    EvidenceUnit(
+                        id=f"{prefix}:r{r_idx}.c{c_idx}",
+                        source_file=rel_name,
+                        kind="table_cell",
+                        locator=f"r{r_idx}.{c}",
+                        text=f"{c}={val}",
+                        page=0,
+                    )
+                )
     return units, meta
 
 
@@ -778,10 +878,17 @@ def retrieve_target_evidence(
             break
         add(u)
 
-    # Always append concise table row summaries (up to 24, prioritizing target-figure sheets when present)
+    # Always append concise table row summaries (up to 24, prioritizing target-figure & keyword-matched blocks)
     all_trows = [u for u in units if u.kind == "table"]
-    if fig_re is not None and len(all_trows) > 24:
-        all_trows.sort(key=lambda u: (0 if fig_re.search(u.locator) else 1, u.id))
+    if len(all_trows) > 24:
+        t_terms = all_terms or _tokenize_query(" ".join(u.text for u in doc_units[:10]))
+        all_trows.sort(
+            key=lambda u: (
+                0 if (fig_re is not None and fig_re.search(u.locator)) else 1,
+                -sum(1 for t in t_terms if t in (u.locator + " " + u.text).lower()),
+                u.id,
+            )
+        )
     table_rows = all_trows[:24]
     return list(selected.values()) + table_rows
 
@@ -1003,11 +1110,32 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     if table_metas:
         brief_lines.append("")
         brief_lines.append("## Data Tables (for `data` / `panel` / `calc` binding)")
+        brief_fig_re = _compile_fig_ref_regex(wo, contract)
+        brief_qterms = _tokenize_query(
+            " ".join(_workorder_items(wo, contract.task_text))
+            + " "
+            + " ".join(u.text for u in ranked[:8] if u.kind in ("pdf", "text"))
+        )
         for tm in table_metas:
             sh_info = f" sheets={tm['sheets']}" if tm.get("sheets") else ""
             brief_lines.append(f"- `{tm['id']}` file=`{tm['file']}` ({tm['row_count']} rows{sh_info}) columns={tm['columns']}")
-            for sd in tm.get("sheet_details", [])[1:6]:
-                brief_lines.append(f"  - sheet `{sd['sheet']}` (`{sd['prefix']}`: {sd['rows']} rows) columns={sd['columns'][:8]}")
+            if tm.get("blocks"):
+                def _blk_rank(b: dict[str, Any]) -> tuple[int, int, int]:
+                    blob = f"{b.get('sheet', '')} {b.get('title', '')} {' '.join(b.get('headers') or [])} {' '.join(b.get('sample_keys') or [])}".lower()
+                    f_hit = 0 if (brief_fig_re is not None and brief_fig_re.search(f"{b.get('sheet', '')} {b.get('title', '')}")) else 1
+                    q_hits = sum(1 for t in brief_qterms if t in blob)
+                    return (f_hit, -q_hits, 0)
+
+                ranked_blks = sorted(tm["blocks"], key=_blk_rank)
+                for blk in ranked_blks[:40]:
+                    ttl = f' title="{blk["title"]}"' if blk.get("title") else ""
+                    sk = f" keys={blk['sample_keys'][:5]}" if blk.get("sample_keys") else ""
+                    brief_lines.append(
+                        f"  - block `{blk['prefix']}` sheet=`{blk['sheet']}` cols=`{blk['cols']}`{ttl} ({blk['rows']} rows) headers={blk['headers']}{sk}"
+                    )
+            else:
+                for sd in tm.get("sheet_details", [])[1:6]:
+                    brief_lines.append(f"  - sheet `{sd['sheet']}` (`{sd['prefix']}`: {sd['rows']} rows) columns={sd['columns'][:8]}")
             for pv in tm.get("preview", []):
                 brief_lines.append(f"  - {pv}")
     if svg_inv:
@@ -1039,7 +1167,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         size = "single" if (exp.get("width_mm") and float(exp["width_mm"]) <= 110) else "double"
         font = str(exp.get("font") or "Arial")
         title = str(wo.get("title") or contract.case_id).replace('"', "'")
-        scale = "proportional" if kind == "structure" else "none"
+        scale = "none"
         extra_hints: list[str] = []
         for tm in table_metas:
             cols = tm.get("columns") or []

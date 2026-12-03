@@ -1,0 +1,76 @@
+{
+  "version": "1.0",
+  "description": "Strict visual grammar keeping activation, inhibition, binding, conversion, hedged, mutual, and containment visually unambiguous.",
+  "relation_operators": {
+    "->": {
+      "name": "activation",
+      "legend": "Activation / promotion",
+      "line": "solid",
+      "head": "filled_triangle",
+      "stroke": "#0F766E"
+    },
+    "-|": {
+      "name": "inhibition",
+      "legend": "Inhibition / repression",
+      "line": "solid",
+      "head": "perpendicular_tbar",
+      "stroke": "#B91C1C"
+    },
+    "--": {
+      "name": "binding",
+      "legend": "Binding / association",
+      "line": "solid",
+      "head": "dual_endpoints_circle",
+      "stroke": "#475569"
+    },
+    "=>": {
+      "name": "conversion",
+      "legend": "Conversion / next step",
+      "line": "solid",
+      "head": "filled_flow_triangle",
+      "stroke": "#1D4ED8"
+    },
+    "..>": {
+      "name": "hedged",
+      "legend": "Proposed / indirect (hedged)",
+      "line": "dashed",
+      "head": "hollow_triangle",
+      "stroke": "#64748B"
+    },
+    "<->": {
+      "name": "mutual",
+      "legend": "Mutual / reversible",
+      "line": "solid",
+      "head": "dual_filled_triangles",
+      "stroke": "#6D28D9"
+    }
+  },
+  "containment_rule": {
+    "representation": "nested_container_group",
+    "ledger_field": "in=<group_id>",
+    "prohibition": "Never draw containment, localization, or subunit membership as an edge (enforced by RL2 and RL5)."
+  },
+  "node_types": {
+    "ligand": {"shape": "pill", "rx": 12},
+    "drug": {"shape": "rounded_rect", "rx": 9},
+    "protein": {"shape": "rounded_rect", "rx": 6},
+    "kinase": {"shape": "rounded_rect", "rx": 6},
+    "enzyme": {"shape": "rounded_rect", "rx": 6},
+    "gene": {"shape": "rounded_rect", "rx": 5},
+    "modification": {"shape": "rounded_rect", "rx": 8},
+    "phenotype": {"shape": "rounded_rect", "rx": 7},
+    "clinical": {"shape": "rounded_rect", "rx": 7},
+    "process": {"shape": "accent_card", "rx": 5},
+    "output": {"shape": "accent_card", "rx": 5},
+    "layer": {"shape": "slab", "rx": 2},
+    "electrode": {"shape": "slab", "rx": 2}
+  },
+  "svg_layers": [
+    "layer-background",
+    "layer-groups",
+    "layer-nodes",
+    "layer-edges",
+    "layer-panels",
+    "layer-annotations"
+  ]
+}

@@ -1,0 +1,527 @@
+"""SVG inspection (provided & generated), geometry-based read-back safeguard (DF8, RL3-RL5),
+and SVG-to-SVG element diffing (VE1) (W5 / T16 & W7 / T18).
+
+Pure Python standard library (Python 3.8+).
+"""
+from __future__ import annotations
+
+import math
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Optional
+
+from .ledger import Ledger
+
+
+def _ltag(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_float(val: Optional[str], default: float = 0.0) -> float:
+    if not val:
+        return default
+    m = re.match(r"^\s*([-+]?[0-9]*\.?[0-9]+)", val.strip())
+    return float(m.group(1)) if m else default
+
+
+def _parse_style(style_str: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (style_str or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _parse_path_points(d: str) -> list[tuple[float, float]]:
+    """Extract ordered anchor/endpoint coordinates from an SVG path `d` attribute (M/L/H/V/C/Q/Z)."""
+    if not d:
+        return []
+    tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d)
+    pts: list[tuple[float, float]] = []
+    cmd = ""
+    i = 0
+    cx = cy = 0.0
+    start_x = start_y = 0.0
+
+    def _next_num() -> float:
+        nonlocal i
+        v = float(tokens[i])
+        i += 1
+        return v
+
+    while i < len(tokens):
+        if tokens[i].isalpha():
+            cmd = tokens[i]
+            i += 1
+            if cmd in ("Z", "z"):
+                pts.append((start_x, start_y))
+                cx, cy = start_x, start_y
+            continue
+        try:
+            if cmd == "M":
+                cx, cy = _next_num(), _next_num()
+                start_x, start_y = cx, cy
+                pts.append((cx, cy))
+                cmd = "L"
+            elif cmd == "m":
+                cx += _next_num()
+                cy += _next_num()
+                start_x, start_y = cx, cy
+                pts.append((cx, cy))
+                cmd = "l"
+            elif cmd == "L":
+                cx, cy = _next_num(), _next_num()
+                pts.append((cx, cy))
+            elif cmd == "l":
+                cx += _next_num()
+                cy += _next_num()
+                pts.append((cx, cy))
+            elif cmd == "H":
+                cx = _next_num()
+                pts.append((cx, cy))
+            elif cmd == "h":
+                cx += _next_num()
+                pts.append((cx, cy))
+            elif cmd == "V":
+                cy = _next_num()
+                pts.append((cx, cy))
+            elif cmd == "v":
+                cy += _next_num()
+                pts.append((cx, cy))
+            elif cmd == "C":
+                _next_num(); _next_num(); _next_num(); _next_num()
+                cx, cy = _next_num(), _next_num()
+                pts.append((cx, cy))
+            elif cmd == "c":
+                _next_num(); _next_num(); _next_num(); _next_num()
+                cx += _next_num()
+                cy += _next_num()
+                pts.append((cx, cy))
+            elif cmd in ("S", "Q"):
+                _next_num(); _next_num()
+                cx, cy = _next_num(), _next_num()
+                pts.append((cx, cy))
+            elif cmd in ("s", "q"):
+                _next_num(); _next_num()
+                cx += _next_num()
+                cy += _next_num()
+                pts.append((cx, cy))
+            elif cmd == "A":
+                for _ in range(5):
+                    _next_num()
+                cx, cy = _next_num(), _next_num()
+                pts.append((cx, cy))
+            elif cmd == "a":
+                for _ in range(5):
+                    _next_num()
+                cx += _next_num()
+                cy += _next_num()
+                pts.append((cx, cy))
+            else:
+                i += 1
+        except (IndexError, ValueError):
+            break
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# 1. Provided SVG inventory (`fig.py svg FILE`)
+# ---------------------------------------------------------------------------
+
+def inspect_svg(svg_path: Path) -> dict[str, Any]:
+    """Inventory IDs, texts, groups, shapes, connectors, and raster status of any SVG."""
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+
+    texts: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
+    connectors: list[dict[str, Any]] = []
+    shapes: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    all_ids: list[str] = []
+
+    parent_map = {c: p for p in root.iter() for c in p}
+
+    def _parent_group_id(el: ET.Element) -> str:
+        cur = parent_map.get(el)
+        while cur is not None:
+            if _ltag(cur.tag) == "g" and cur.attrib.get("id"):
+                return cur.attrib["id"]
+            cur = parent_map.get(cur)
+        return ""
+
+    for el in root.iter():
+        tag = _ltag(el.tag)
+        eid = el.attrib.get("id", "")
+        if eid:
+            all_ids.append(eid)
+        st = _parse_style(el.attrib.get("style", ""))
+
+        if tag == "g" and eid:
+            lbl = (
+                el.attrib.get("{http://www.inkscape.org/namespaces/inkscape}label")
+                or el.attrib.get("data-label")
+                or eid
+            )
+            groups.append({"id": eid, "label": lbl, "children": len(list(el))})
+        elif tag == "text":
+            txt = " ".join("".join(el.itertext()).split())
+            x = _parse_float(el.attrib.get("x"))
+            y = _parse_float(el.attrib.get("y"))
+            if x == 0.0 and y == 0.0:
+                for ts in el:
+                    if _ltag(ts.tag) == "tspan":
+                        x = _parse_float(ts.attrib.get("x"), x)
+                        y = _parse_float(ts.attrib.get("y"), y)
+                        break
+            fill = st.get("fill") or el.attrib.get("fill") or ""
+            texts.append({
+                "id": eid, "text": txt, "x": round(x, 2), "y": round(y, 2),
+                "fill": fill, "group": _parent_group_id(el),
+            })
+        elif tag == "image":
+            images.append({
+                "id": eid,
+                "w": _parse_float(el.attrib.get("width")),
+                "h": _parse_float(el.attrib.get("height")),
+            })
+        elif tag == "path":
+            d = el.attrib.get("d", "")
+            pts = _parse_path_points(d)
+            m_end = st.get("marker-end") or el.attrib.get("marker-end") or ""
+            is_open = not d.strip().endswith(("Z", "z"))
+            if len(pts) >= 2 and (m_end or is_open):
+                connectors.append({
+                    "id": eid, "tag": "path",
+                    "start": [round(pts[0][0], 2), round(pts[0][1], 2)],
+                    "end": [round(pts[-1][0], 2), round(pts[-1][1], 2)],
+                    "marker_end": m_end,
+                    "stroke": st.get("stroke") or el.attrib.get("stroke") or "",
+                })
+        elif tag == "line":
+            connectors.append({
+                "id": eid, "tag": "line",
+                "start": [round(_parse_float(el.attrib.get("x1")), 2), round(_parse_float(el.attrib.get("y1")), 2)],
+                "end": [round(_parse_float(el.attrib.get("x2")), 2), round(_parse_float(el.attrib.get("y2")), 2)],
+                "marker_end": st.get("marker-end") or el.attrib.get("marker-end") or "",
+                "stroke": st.get("stroke") or el.attrib.get("stroke") or "",
+            })
+        elif tag == "rect" and eid:
+            shapes.append({
+                "id": eid, "tag": "rect",
+                "x": round(_parse_float(el.attrib.get("x")), 2),
+                "y": round(_parse_float(el.attrib.get("y")), 2),
+                "w": round(_parse_float(el.attrib.get("width")), 2),
+                "h": round(_parse_float(el.attrib.get("height")), 2),
+            })
+
+    return {
+        "file": str(svg_path),
+        "width": root.attrib.get("width", ""),
+        "height": root.attrib.get("height", ""),
+        "viewBox": root.attrib.get("viewBox", ""),
+        "is_raster_only": len(images) > 0 and len(texts) == 0,
+        "counts": {
+            "ids": len(all_ids),
+            "texts": len(texts),
+            "groups": len(groups),
+            "connectors": len(connectors),
+            "shapes": len(shapes),
+            "images": len(images),
+        },
+        "groups": groups,
+        "texts": texts,
+        "connectors": connectors,
+        "shapes": shapes,
+    }
+
+
+def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
+    c = inv["counts"]
+    lines = [
+        f"SVG: {Path(inv['file']).name} ({inv['width']}x{inv['height']} vb={inv['viewBox'] or 'none'})",
+        f"Counts: ids={c['ids']} texts={c['texts']} groups={c['groups']} connectors={c['connectors']} images={c['images']} raster_only={inv['is_raster_only']}",
+        "Texts (sample id | text | pos | fill):",
+    ]
+    for t in inv["texts"][:limit]:
+        lines.append(f"  {t['id']}: \"{t['text'][:55]}\" @({t['x']},{t['y']}) fill={t['fill'] or 'inherit'}")
+    if len(inv["texts"]) > limit:
+        lines.append(f"  ... ({len(inv['texts']) - limit} more in svg_inventory.json)")
+    return "\n".join(lines[:36])
+
+
+# ---------------------------------------------------------------------------
+# 2. Geometry-based Read-back Safeguard for generated SVGs (DF8, RL3-RL5)
+# ---------------------------------------------------------------------------
+
+def _point_to_rect_perimeter_dist(px: float, py: float, rx: float, ry: float, rw: float, rh: float) -> float:
+    """Minimum Euclidean distance from point (px, py) to the perimeter of rectangle (rx, ry, rw, rh)."""
+    x2, y2 = rx + rw, ry + rh
+    # Clamp to each of the 4 sides
+    d_top = math.hypot(px - max(rx, min(x2, px)), py - ry)
+    d_bot = math.hypot(px - max(rx, min(x2, px)), py - y2)
+    d_left = math.hypot(px - rx, py - max(ry, min(y2, py)))
+    d_right = math.hypot(px - x2, py - max(ry, min(y2, py)))
+    return min(d_top, d_bot, d_left, d_right)
+
+
+def _parse_polyline_points(points_str: str) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for pair in (points_str or "").strip().split():
+        if "," in pair:
+            xs, ys = pair.split(",", 1)
+            try:
+                pts.append((float(xs), float(ys)))
+            except ValueError:
+                pass
+    return pts
+
+
+def _infer_head_from_rel_group(rel_g: ET.Element) -> str:
+    """Infer drawn edge operator strictly from child SVG geometry (never trusting data-op)."""
+    polygons: list[ET.Element] = []
+    head_lines: list[ET.Element] = []
+    circles: list[ET.Element] = []
+    dashed = False
+    path_stroke = ""
+
+    for child in list(rel_g):
+        tag = _ltag(child.tag)
+        if tag in ("path", "polyline"):
+            if child.attrib.get("stroke-dasharray"):
+                dashed = True
+            path_stroke = (child.attrib.get("stroke") or "").upper()
+        elif tag == "polygon":
+            polygons.append(child)
+        elif tag == "line":
+            head_lines.append(child)
+        elif tag == "circle":
+            circles.append(child)
+
+    if len(head_lines) >= 1 and not polygons:
+        return "-|"
+    if len(circles) >= 2 and not polygons:
+        return "--"
+    if len(polygons) >= 2:
+        return "<->"
+    if len(polygons) == 1:
+        fill = (polygons[0].attrib.get("fill") or "").upper()
+        if dashed or fill in ("#FFFFFF", "WHITE", "NONE"):
+            return "..>"
+        # Distinguish conversion (=>, blue #1D4ED8 / #2563EB) vs activation (->, teal/green #0F766E)
+        if path_stroke in ("#1D4ED8", "#2563EB"):
+            return "=>"
+        return "->"
+    return "unknown"
+
+
+def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
+    """Parse finished SVG back into nodes, groups, typed directed edges & nesting, then verify against ledger (RL3-RL5)."""
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+
+    # Read group outer rects & node box rects strictly from SVG XML
+    group_rects: dict[str, tuple[float, float, float, float]] = {}
+    node_rects: dict[str, tuple[float, float, float, float]] = {}
+    node_texts: dict[str, str] = {}
+    rel_groups: dict[str, ET.Element] = {}
+
+    for el in root.iter():
+        if _ltag(el.tag) != "g":
+            continue
+        eid = el.attrib.get("id", "")
+        if eid.startswith("group-"):
+            gid = eid[len("group-") :]
+            for ch in list(el):
+                if _ltag(ch.tag) == "rect":
+                    w = _parse_float(ch.attrib.get("width"))
+                    h = _parse_float(ch.attrib.get("height"))
+                    if w > 0 and h > 0:
+                        group_rects[gid] = (
+                            _parse_float(ch.attrib.get("x")),
+                            _parse_float(ch.attrib.get("y")),
+                            w,
+                            h,
+                        )
+                        break
+        elif eid.startswith("node-"):
+            nid = eid[len("node-") :]
+            rects = [ch for ch in list(el) if _ltag(ch.tag) == "rect"]
+            if rects:
+                # Choose largest rect in node group (main card box, not narrow accent bar)
+                main_r = max(rects, key=lambda r: _parse_float(r.attrib.get("width")) * _parse_float(r.attrib.get("height")))
+                node_rects[nid] = (
+                    _parse_float(main_r.attrib.get("x")),
+                    _parse_float(main_r.attrib.get("y")),
+                    _parse_float(main_r.attrib.get("width")),
+                    _parse_float(main_r.attrib.get("height")),
+                )
+            txts = ["".join(ch.itertext()).strip() for ch in list(el) if _ltag(ch.tag) == "text"]
+            node_texts[nid] = " ".join(txts).strip()
+        elif eid.startswith("rel-"):
+            rid = eid[len("rel-") :]
+            rel_groups[rid] = el
+
+    all_boxes = {**group_rects, **node_rects}
+    rl3_fails: list[str] = []
+    rl4_fails: list[str] = []
+    rl5_fails: list[str] = []
+    parsed_edges: list[dict[str, Any]] = []
+
+    # Check RL3 (endpoints on src & dst perimeter) & RL4 (drawn head matches ledger operator)
+    for edge in ledger.edges:
+        rg = rel_groups.get(edge.id)
+        if rg is None:
+            rl3_fails.append(f"{edge.id}: missing <g id='rel-{edge.id}'> in SVG")
+            rl4_fails.append(f"{edge.id}: missing <g id='rel-{edge.id}'> in SVG")
+            continue
+
+        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path")), None)
+        pts: list[tuple[float, float]] = []
+        if line_el is not None:
+            if _ltag(line_el.tag) == "polyline":
+                pts = _parse_polyline_points(line_el.attrib.get("points", ""))
+            else:
+                pts = _parse_path_points(line_el.attrib.get("d", ""))
+        if len(pts) < 2:
+            rl3_fails.append(f"{edge.id}: edge path has <2 points")
+            continue
+
+        start_pt, end_pt = pts[0], pts[-1]
+        src_box = all_boxes.get(edge.src)
+        dst_box = all_boxes.get(edge.dst)
+        # Account for explicit head trim (polyline shortened by <=5.5pt so arrow tip sits flush on perimeter)
+        d_src = _point_to_rect_perimeter_dist(start_pt[0], start_pt[1], *src_box) if src_box else 999.0
+        d_dst = _point_to_rect_perimeter_dist(end_pt[0], end_pt[1], *dst_box) if dst_box else 999.0
+
+        # Check explicit head geometry anchor against dst_box when present
+        polys = [ch for ch in list(rg) if _ltag(ch.tag) == "polygon"]
+        head_lines = [ch for ch in list(rg) if _ltag(ch.tag) == "line"]
+        if len(polys) == 1 and dst_box and src_box:
+            pcoords = _parse_polyline_points(polys[0].attrib.get("points", ""))
+            if pcoords:
+                tip = pcoords[0]
+                tip_to_dst = _point_to_rect_perimeter_dist(tip[0], tip[1], *dst_box)
+                tip_to_src = _point_to_rect_perimeter_dist(tip[0], tip[1], *src_box)
+                if tip_to_dst > 6.5 and tip_to_src < tip_to_dst:
+                    rl3_fails.append(f"{edge.id}: arrowhead tip sits on source '{edge.src}' instead of target '{edge.dst}' (reversed)")
+                elif tip_to_dst <= 4.0 and d_dst <= 8.0:
+                    d_dst = tip_to_dst
+        elif len(head_lines) == 1 and dst_box:
+            mx = (_parse_float(head_lines[0].attrib.get("x1")) + _parse_float(head_lines[0].attrib.get("x2"))) * 0.5
+            my = (_parse_float(head_lines[0].attrib.get("y1")) + _parse_float(head_lines[0].attrib.get("y2"))) * 0.5
+            d_bar = _point_to_rect_perimeter_dist(mx, my, *dst_box)
+            if d_bar <= 4.5 and d_dst <= 8.0:
+                d_dst = d_bar
+
+        if d_src > 7.5:
+            rl3_fails.append(f"{edge.id}: start {start_pt} is {d_src:.1f}pt off source '{edge.src}'")
+        if d_dst > 7.5:
+            rl3_fails.append(f"{edge.id}: end {end_pt} is {d_dst:.1f}pt off target '{edge.dst}'")
+
+        inferred_op = _infer_head_from_rel_group(rg)
+        # Allow -> and => head compatibility ONLY when exact match; fail if inhibition/activation/binding/hedged mismatch!
+        op_match = (inferred_op == edge.op) or (edge.op in ("->", "=>") and inferred_op == edge.op)
+        if not op_match:
+            rl4_fails.append(f"{edge.id}: ledger expects '{edge.op}', SVG geometry draws '{inferred_op}'")
+
+        parsed_edges.append({
+            "id": edge.id, "src": edge.src, "dst": edge.dst,
+            "expected_op": edge.op, "drawn_op": inferred_op,
+            "d_src_pt": round(d_src, 2), "d_dst_pt": round(d_dst, 2),
+        })
+
+    # Check RL5: geometric nesting of every node/group with `in=`
+    for n in ledger.nodes:
+        if not n.group:
+            continue
+        nb = node_rects.get(n.id)
+        gb = group_rects.get(n.group)
+        if not nb or not gb:
+            rl5_fails.append(f"{n.id}: missing box for member or parent group '{n.group}'")
+            continue
+        nx, ny, nw, nh = nb
+        gx, gy, gw, gh = gb
+        eps = 1.5
+        if not (nx >= gx - eps and ny >= gy - eps and nx + nw <= gx + gw + eps and ny + nh <= gy + gh + eps):
+            rl5_fails.append(f"{n.id} box {nb} not contained inside group '{n.group}' box {gb}")
+
+    checks = [
+        {
+            "id": "RL3", "target": "every drawn edge starts on source and ends on target perimeter",
+            "method": "svg_geometry_readback", "expected": "0 endpoint/direction mismatches",
+            "observed": "ok" if not rl3_fails else "; ".join(rl3_fails[:4]),
+            "verdict": "pass" if not rl3_fails else "fail",
+        },
+        {
+            "id": "RL4", "target": "every drawn arrowhead geometry matches ledger operator",
+            "method": "svg_geometry_readback", "expected": "0 head-type mismatches",
+            "observed": "ok" if not rl4_fails else "; ".join(rl4_fails[:4]),
+            "verdict": "pass" if not rl4_fails else "fail",
+        },
+        {
+            "id": "RL5", "target": "every member node geometrically nested inside its `in=` group box",
+            "method": "svg_geometry_readback", "expected": "0 nesting violations",
+            "observed": "ok" if not rl5_fails else "; ".join(rl5_fails[:4]),
+            "verdict": "pass" if not rl5_fails else "fail",
+        },
+    ]
+
+    return {
+        "nodes_found": len(node_rects),
+        "groups_found": len(group_rects),
+        "edges_found": len(rel_groups),
+        "parsed_edges": parsed_edges,
+        "checks": checks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. SVG-to-SVG element diff for generated figure v1 -> v2 edits (VE1)
+# ---------------------------------------------------------------------------
+
+def _index_svg_elements(svg_path: Path) -> dict[str, dict[str, Any]]:
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+    out: dict[str, dict[str, Any]] = {}
+    for el in root.iter():
+        eid = el.attrib.get("id")
+        if not eid:
+            continue
+        tag = _ltag(el.tag)
+        # Skip root/layer wrapper containers so descendant text changes don't pollute top-level layer diffs
+        if tag == "svg" or eid.startswith("layer-"):
+            continue
+        txt = " ".join("".join(el.itertext()).split())
+        sig_attrs = {
+            k: v for k, v in el.attrib.items()
+            if k in ("x", "y", "width", "height", "fill", "stroke", "style", "d", "points", "transform", "data-op")
+        }
+        out[eid] = {"tag": tag, "text": txt, "attrs": sig_attrs}
+    return out
+
+
+def diff_svgs(svg_v1: Path, svg_v2: Path) -> dict[str, Any]:
+    """Compare semantic elements between v1 and v2 SVGs by ID."""
+    m1 = _index_svg_elements(svg_v1)
+    m2 = _index_svg_elements(svg_v2)
+    ids1, ids2 = set(m1.keys()), set(m2.keys())
+    added = sorted(ids2 - ids1)
+    removed = sorted(ids1 - ids2)
+    changed: list[dict[str, Any]] = []
+    unchanged = 0
+    for eid in sorted(ids1 & ids2):
+        if m1[eid] != m2[eid]:
+            changed.append({"id": eid, "before": m1[eid], "after": m2[eid]})
+        else:
+            unchanged += 1
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged_count": unchanged,
+        "total_v1": len(ids1),
+        "total_v2": len(ids2),
+    }

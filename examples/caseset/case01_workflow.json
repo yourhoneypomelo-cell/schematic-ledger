@@ -1,0 +1,34 @@
+{
+  "case_id": "SYN-CASE01-WORKFLOW",
+  "kind": "synthetic-benchmark",
+  "figure_kind": "workflow",
+  "description": "Two-stage proteomics sample preparation and quantitative profiling workflow (synthetic).",
+  "materials": {
+    "material.txt": "During sample preparation, frozen biopsy tissue (50 mg) undergoes lysis and enzymatic digestion with trypsin.\nDigested peptides are subjected to affinity enrichment on an immobilized metal column.\nFor quantitative profiling, enriched peptides are labeled with tandem mass tags (0.25 mg per channel).\nLabeled fractions undergo LC-MS/MS analysis by liquid chromatography tandem mass spectrometry.\nAcquired spectra produce quantified phosphoprotein profiles across 24 fractions."
+  },
+  "workorder": {
+    "case_id": "SYN-CASE01-WORKFLOW",
+    "figure_kind": "workflow",
+    "title": "Two-Stage Proteomics Workflow (Synthetic)",
+    "required_elements": [
+      "Stage 1 Sample Prep: Lysis (50 mg) -> Affinity Enrichment",
+      "Stage 2 Profiling: Tag Labeling (0.25 mg) -> LC-MS/MS -> Quantified Profiles (24 fractions)"
+    ],
+    "export": {"journal_preset": "nature_double", "dpi": 300, "font": "Arial", "formats": ["svg", "png", "pdf"]}
+  },
+  "gold_ledger": [
+    "figure  kind=workflow size=double font=Arial title=\"Two-Stage Proteomics Workflow (Synthetic)\" scale=none",
+    "group   prep  \"Stage 1: Sample Preparation\" at=1,1-2 @A:p1.s1",
+    "group   prof  \"Stage 2: Quantitative Profiling\" at=2,1-3 @A:p1.s3",
+    "node    lysis \"Biopsy Lysis (50 mg, Trypsin)\" type=process in=prep at=1,1 @A:p1.s1",
+    "node    enr   \"Affinity Enrichment\" type=process in=prep at=1,2 @A:p1.s2",
+    "node    tag   \"Tag Labeling (0.25 mg)\" type=process in=prof at=2,1 @A:p1.s3",
+    "node    ms    \"LC-MS/MS Analysis\" type=process in=prof at=2,2 @A:p1.s4",
+    "node    out   \"Quantified Profiles (24 fractions)\" type=output in=prof at=2,3 @A:p1.s5",
+    "edge    lysis => enr verb=\"subjected\" basis=direct @A:p1.s2",
+    "edge    enr   => tag verb=\"labeled\" basis=direct @A:p1.s3",
+    "edge    tag   => ms  verb=\"analysis\" basis=direct @A:p1.s4",
+    "edge    ms    => out verb=\"produce\" basis=direct @A:p1.s5",
+    "caption \"Synthetic two-stage proteomics workflow. Schematic, not to scale.\" @A:p1.s1"
+  ]
+}

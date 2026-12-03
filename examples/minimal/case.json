@@ -1,0 +1,14 @@
+{
+  "case_id": "EXAMPLE-MINIMAL-01",
+  "kind": "synthetic-example",
+  "figure_kind": "mechanism",
+  "output_contract": [
+    "case_id",
+    "status",
+    "editable_source",
+    "export_artifact",
+    "content_map",
+    "compliance_checks",
+    "exceptions"
+  ]
+}

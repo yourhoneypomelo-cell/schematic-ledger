@@ -1,0 +1,24 @@
+{
+  "case_id": "EXAMPLE-MINIMAL-01",
+  "figure_kind": "mechanism",
+  "title": "LIG1-REC2-KIN3-TF4 Signaling (Synthetic Example)",
+  "required_elements": [
+    "LIG1 (10 nM) binds REC2",
+    "REC2 phosphorylates KIN3",
+    "KIN3 inhibits nuclear TF4 (inferred from KIN3 knockdown)",
+    "Hedged indirect link from LIG1 to TF4"
+  ],
+  "edit_request": {
+    "action": "rename",
+    "target": "tf4",
+    "new_label": "TF4 (repressor)",
+    "reason": "Clarify functional role in version 2 on a locked layout."
+  },
+  "export": {
+    "journal_preset": "nature_single",
+    "width_mm": 89,
+    "dpi": 300,
+    "font": "Arial",
+    "formats": ["svg", "png", "pdf"]
+  }
+}

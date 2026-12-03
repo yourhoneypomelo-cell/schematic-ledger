@@ -1,0 +1,12 @@
+# Starter template: Mechanism / Signaling Schematic
+# Replace placeholder entities and cite real unit IDs from /app/work/brief.md after @.
+figure  kind=mechanism size=double font=Arial title="Signaling Mechanism Overview" scale=none
+group   comp1 "Compartment (e.g., Nucleus)" at=2-3,1-3 @A:p1.s1
+node    src1  "Upstream Stimulus" type=ligand at=1,1 @A:p1.s1
+node    mid1  "Kinase / Mediator" type=kinase in=comp1 at=2,1 @A:p1.s2
+node    mid2  "Substrate / Effector" type=enzyme in=comp1 at=2,2 @A:p1.s2
+node    out1  "Downstream Phenotype" type=phenotype at=3,2 @A:p1.s3
+edge    src1 -> mid1 verb="activates" basis=direct cond="condition from source" @A:p1.s1
+edge    mid1 -> mid2 verb="phosphorylates" basis=direct @A:p1.s2
+edge    mid2 -| out1 verb="enhanced" basis=perturbation why="Loss of mid2 enhanced out1, implying mid2 inhibits out1" @A:p1.s3
+caption "Mechanism schematic derived from primary text. Schematic, not to scale." @A:p1.s1

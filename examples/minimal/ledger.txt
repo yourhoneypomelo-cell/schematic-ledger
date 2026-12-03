@@ -1,0 +1,13 @@
+# Synthetic Example Gold Ledger (demonstrates binding, activation, perturbation sign reversal, hedging, containment, and locked v2 edit)
+figure  kind=mechanism size=single font=Arial title="LIG1-REC2-KIN3-TF4 Signaling (Example)" scale=none
+group   nuc  "Nucleus" at=3,1-2 @A:p1.s3
+node    lig1 "LIG1 (10 nM)" type=ligand at=1,1 @A:p1.s1
+node    rec2 "REC2" type=protein at=1,2 @A:p1.s1
+node    kin3 "KIN3" type=kinase at=2,2 @A:p1.s2
+node    tf4  "TF4" type=protein in=nuc at=3,2 @A:p1.s3
+edge    lig1 -- rec2 verb="binds" basis=direct @A:p1.s1
+edge    rec2 -> kin3 verb="phosphorylates" basis=direct cond="15 min" @A:p1.s2
+edge    kin3 -| tf4  verb="raised" basis=perturbation cond="HeLa cells, 24 h" why="KIN3 knockdown raised TF4, implying KIN3 inhibits TF4" @A:p1.s4
+edge    lig1 ..> tf4 verb="may regulate" basis=hedged @A:p1.s5
+caption "Synthetic LIG1-REC2-KIN3-TF4 signaling example. Schematic, not to scale." @A:p1.s1
+edit    rename tf4 "TF4 (repressor)" @W:/edit_request

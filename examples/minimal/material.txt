@@ -1,0 +1,5 @@
+LIG1 (10 nM) binds REC2 at the plasma membrane and initiates downstream signaling.
+Activated REC2 phosphorylates KIN3 in the cytoplasm within 15 min.
+TF4 is located in the nucleus and regulates epithelial gene transcription.
+KIN3 knockdown raised TF4 levels in HeLa cells at 24 h.
+LIG1 may regulate TF4 through an indirect secondary pathway.

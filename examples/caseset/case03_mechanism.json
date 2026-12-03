@@ -1,0 +1,44 @@
+{
+  "case_id": "SYN-CASE03-MECHANISM",
+  "kind": "synthetic-benchmark",
+  "figure_kind": "mechanism",
+  "description": "Signaling pathway combining direct phosphorylation, epigenetic repression, perturbation sign reversal, hedging, and v2 locked edit (synthetic).",
+  "materials": {
+    "material.txt": "DrugX (1 mM) activates KinA in epithelial cells at 24 h.\nKinA interacts with EnzB and phosphorylates EnzB inside the nucleus.\nEnzB demethylates MarkC on the GeneD promoter in the nucleus.\nMarkC silences GeneD transcription.\nDeletion of EnzB enhanced invasion in tumor cells.\nFactorE stimulates invasion via downstream transcription.\nDrugX may promote clinical survival in patient cohorts."
+  },
+  "workorder": {
+    "case_id": "SYN-CASE03-MECHANISM",
+    "figure_kind": "mechanism",
+    "title": "KinA-EnzB-MarkC Epigenetic Mechanism (Synthetic)",
+    "required_elements": [
+      "DrugX (1 mM) activates KinA",
+      "Nucleus containing KinA, EnzB, MarkC, GeneD",
+      "EnzB inhibits invasion (perturbation deletion)",
+      "FactorE stimulates invasion and hedged clinical link"
+    ],
+    "edit_request": {"action": "rename", "target": "enzb", "new_label": "EnzB (active demethylase)", "reason": "Annotate active state in v2"},
+    "export": {"journal_preset": "nature_double", "dpi": 300, "font": "Arial", "formats": ["svg", "png", "pdf"]}
+  },
+  "gold_ledger": [
+    "figure  kind=mechanism size=double font=Arial title=\"KinA-EnzB-MarkC Epigenetic Mechanism (Synthetic)\" scale=none",
+    "group   nuc   \"Nucleus\" at=2-3,1-3 @A:p1.s2",
+    "node    drugx \"DrugX (1 mM)\" type=drug at=1,1 @A:p1.s1",
+    "node    face  \"FactorE\" type=ligand at=1,3 @A:p1.s6",
+    "node    kina  \"KinA\" type=kinase in=nuc at=2,1 @A:p1.s1",
+    "node    enzb  \"EnzB\" type=enzyme in=nuc at=2,2 @A:p1.s2",
+    "node    markc \"MarkC\" type=modification in=nuc at=3,2 @A:p1.s3",
+    "node    gened \"GeneD\" type=gene in=nuc at=3,3 @A:p1.s3",
+    "node    inv   \"Invasion\" type=phenotype at=4,3 @A:p1.s5",
+    "node    surv  \"Clinical Survival\" type=clinical at=4,1 @A:p1.s7",
+    "edge    drugx -> kina  verb=\"activates\" basis=direct cond=\"24 h\" @A:p1.s1",
+    "edge    kina  -- enzb  verb=\"interacts\" basis=direct @A:p1.s2",
+    "edge    kina  -> enzb  verb=\"phosphorylates\" basis=direct @A:p1.s2",
+    "edge    enzb  -| markc verb=\"demethylates\" basis=direct @A:p1.s3",
+    "edge    markc -| gened verb=\"silences\" basis=direct @A:p1.s4",
+    "edge    enzb  -| inv   verb=\"enhanced\" basis=perturbation why=\"Deletion of EnzB enhanced invasion, implying EnzB inhibits invasion\" @A:p1.s5",
+    "edge    face  -> inv   verb=\"stimulates\" basis=direct @A:p1.s6",
+    "edge    drugx ..> surv verb=\"may promote\" basis=hedged @A:p1.s7",
+    "caption \"Synthetic epigenetic signaling mechanism. Schematic, not to scale.\" @A:p1.s1",
+    "edit    rename enzb \"EnzB (active demethylase)\" @W:/edit_request"
+  ]
+}

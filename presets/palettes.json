@@ -1,0 +1,42 @@
+{
+  "version": "1.0",
+  "description": "Colorblind-safe publication palettes for categorical data panels, semantic node roles, relation edges, and compartment containers.",
+  "data_okabe_ito": [
+    "#0072B2",
+    "#E69F00",
+    "#009E73",
+    "#D55E00",
+    "#CC79A7",
+    "#56B4E9",
+    "#F0E442",
+    "#332288"
+  ],
+  "edges": {
+    "activation": {"op": "->", "stroke": "#0F766E", "dash": ""},
+    "inhibition": {"op": "-|", "stroke": "#B91C1C", "dash": ""},
+    "binding": {"op": "--", "stroke": "#475569", "dash": ""},
+    "conversion": {"op": "=>", "stroke": "#1D4ED8", "dash": ""},
+    "hedged": {"op": "..>", "stroke": "#64748B", "dash": "4,3"},
+    "mutual": {"op": "<->", "stroke": "#6D28D9", "dash": ""}
+  },
+  "groups": [
+    {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
+    {"fill": "#F0F9FF", "stroke": "#0284C7", "header_bg": "#E0F2FE", "header_text": "#075985"},
+    {"fill": "#F0FDF4", "stroke": "#059669", "header_bg": "#DCFCE7", "header_text": "#065F46"},
+    {"fill": "#FFFBEB", "stroke": "#D97706", "header_bg": "#FEF3C7", "header_text": "#92400E"}
+  ],
+  "structure_slabs": [
+    {"fill": "#E2E8F0", "stroke": "#334155"},
+    {"fill": "#F3E8FF", "stroke": "#7E22CE"},
+    {"fill": "#FEF3C7", "stroke": "#B45309"},
+    {"fill": "#DBEAFE", "stroke": "#1D4ED8"},
+    {"fill": "#E0F2FE", "stroke": "#0369A1"}
+  ],
+  "contrast_policy": {
+    "canvas_bg": "#FFFFFF",
+    "primary_text": "#0F172A",
+    "secondary_text": "#334155",
+    "caption_text": "#475569",
+    "min_stroke_pt": 0.5
+  }
+}

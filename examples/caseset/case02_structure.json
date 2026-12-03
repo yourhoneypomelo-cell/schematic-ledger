@@ -1,0 +1,37 @@
+{
+  "case_id": "SYN-CASE02-STRUCTURE",
+  "kind": "synthetic-benchmark",
+  "figure_kind": "structure",
+  "description": "Layered photovoltaic device stack with proportional layer thicknesses and interface modifier (synthetic).",
+  "materials": {
+    "material.txt": "The solar device stack consists of an Ag electrode (100 nm) over a Spiro hole transport layer (HTL, 140 nm).\nThe CH3NH3PbI3 absorber (420 nm; Eg=1.5 eV) transfers holes into the Spiro HTL and electrons into SnO2.\nThe SnO2 electron transport layer (ETL, 30 nm) sits atop an ITO glass front contact (150 nm).\nA Ti3C2 additive decreases interface recombination and increases power conversion efficiency from 18.2% to 21.4%."
+  },
+  "workorder": {
+    "case_id": "SYN-CASE02-STRUCTURE",
+    "figure_kind": "structure",
+    "title": "Layered Photovoltaic Device Architecture (Synthetic)",
+    "required_elements": [
+      "Device stack: Ag (100 nm), Spiro (140 nm), CH3NH3PbI3 (420 nm), SnO2 (30 nm), ITO (150 nm)",
+      "Ti3C2 additive decreases recombination and increases efficiency (18.2% to 21.4%)"
+    ],
+    "export": {"journal_preset": "nature_double", "dpi": 300, "font": "Arial", "formats": ["svg", "png", "pdf"]}
+  },
+  "gold_ledger": [
+    "figure  kind=structure size=double font=Arial title=\"Layered Photovoltaic Device Architecture (Synthetic)\" scale=proportional",
+    "group   stack \"Device Stack\" at=1-5,1 @A:p1.s1",
+    "node    ag    \"Ag Electrode (100 nm)\" type=electrode in=stack at=1,1 qty=100 unit=\"nm\" @A:p1.s1",
+    "node    htl   \"Spiro HTL (140 nm)\" type=layer in=stack at=2,1 qty=140 unit=\"nm\" @A:p1.s1",
+    "node    abs   \"CH3NH3PbI3 Absorber (420 nm; Eg=1.5 eV)\" type=layer in=stack at=3,1 qty=420 unit=\"nm\" @A:p1.s2",
+    "node    etl   \"SnO2 ETL (30 nm)\" type=layer in=stack at=4,1 qty=30 unit=\"nm\" @A:p1.s3",
+    "node    ito   \"ITO Glass Contact (150 nm)\" type=electrode in=stack at=5,1 qty=150 unit=\"nm\" @A:p1.s3",
+    "node    rec   \"Interface Recombination\" type=phenotype at=2,2 @A:p1.s4",
+    "node    add   \"Ti3C2 Additive\" type=drug at=3,2 @A:p1.s4",
+    "node    pce   \"Efficiency (18.2% -> 21.4%)\" type=output at=4,2 @A:p1.s4",
+    "edge    abs   => htl verb=\"transfers\" basis=direct @A:p1.s2",
+    "edge    htl   => ag  verb=\"over\" basis=figure @A:p1.s1",
+    "edge    abs   => etl verb=\"transfers\" basis=direct @A:p1.s2",
+    "edge    add   -| rec verb=\"decreases\" basis=direct @A:p1.s4",
+    "edge    add   -> pce verb=\"increases\" basis=direct @A:p1.s4",
+    "caption \"Synthetic photovoltaic device architecture with proportional layer heights.\" @A:p1.s1"
+  ]
+}

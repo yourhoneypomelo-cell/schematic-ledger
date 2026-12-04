@@ -670,6 +670,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
             new_value=er_resolved.get("new_value"),
             error_reason=str(er_resolved.get("error") or ""),
+            base_layout=layout,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt_checks.append(dt5_raw)
@@ -1319,12 +1320,13 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             cl_list = dom_aud.get("clipped") or []
             cl_n = len(cl_list)
             ed_overlaps = [x for x in ed_iss if "overlap" in x.lower()]
+            ed_squished = [x for x in ed_iss if "squished" in x.lower()]
             ed_clips = [c for c in cl_list if c.get("id") in edited_ids and c.get("id") not in orig_cl_ids]
             severe_ed_clips = [c for c in ed_clips if float(c.get("overflow_px") or 0.0) > 40.0]
             # Differential BEFORE-vs-AFTER DOM audit: ignore pre-existing author overlaps/clips;
-            # under strict allow_extra_edits=false, newly introduced text overlaps and severe (>40px) clips
-            # remain hard FAIL while font-metric canvas-edge clips downgrade to WARN + human_confirmation.
-            if ed_overlaps or new_ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
+            # under strict allow_extra_edits=false, newly introduced text overlaps, stale-textLength glyph squishing,
+            # and severe (>40px) clips remain hard FAIL while font-metric canvas-edge clips downgrade to WARN + human_confirmation.
+            if ed_overlaps or ed_squished or new_ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
                 verdict_ve5 = "fail"
             elif ov_n > 0 or cl_n > 0 or ed_iss:
                 verdict_ve5 = "warn"

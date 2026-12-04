@@ -68,9 +68,19 @@ _ION_SIMPLE_BASES = {
     "F", "Cl", "Br", "I", "O", "S", "N", "P", "OH", "OD", "CN", "SH", "CO", "NO", "e", "h",
 }
 
+# Physically valid unit exponents only (guards amino-acid residues like K63, K158, K48, S6 from superscripting!)
 _UNIT_EXP_RE = re.compile(
-    r"^(cm|mm|nm|μm|um|m|s|min|h|L|mL|mol|mmol|K|g|mg|kg)((?:[-−]?\d+))$"
+    r"^(?:(cm|mm|nm|μm|um|m|s)([-−][1-4]|[23])|(min|h|L|mL|mol|mmol|μmol|K|g|mg|kg|V|A|W)([-−][1-4]))$"
 )
+
+
+def _match_unit_exp(tok: str) -> Optional[tuple[str, str]]:
+    m = _UNIT_EXP_RE.match(tok)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return m.group(1), m.group(2)
+    return m.group(3), m.group(4)
 _EXPLICIT_SCRIPT_RE = re.compile(r"([_^])\{([^}]+)\}")
 
 
@@ -192,12 +202,16 @@ def _split_ion_token(body: str) -> Optional[list[tuple[str, str]]]:
     prefix = body[:-1]
     if not prefix:
         return None
-    # 1) Single-charge verified chemical formula or ion base: NO3-, NO2-, O2-, NH4+, NOx-, OH-, H+, Cl-, e-, h+
+    # 1) Partial charge species: Auδ+, Cuδ+, Niδ+, Oδ-, Ptδ+, Feδ+, Coδ+, Tiδ+
+    m_delta = re.match(r"^([A-Z][a-z]?)([δΔ])([+-−])$", body)
+    if m_delta and m_delta.group(1) in _ION_SIMPLE_BASES:
+        return [(m_delta.group(1), ""), (f"{m_delta.group(2)}{sign_disp}", "sup")]
+    # 2) Single-charge verified chemical formula or ion base: NO3-, NO2-, O2-, NH4+, NOx-, OH-, H+, Cl-, e-, h+
     if prefix in _ION_SIMPLE_BASES:
         return [(prefix, ""), (sign_disp, "sup")]
     if _is_chemical_formula_part(prefix):
         return _split_chemical_part(prefix) + [(sign_disp, "sup")]
-    # 2) Multi-charge ion (2+, 3+, 2-, 3-, 4+): Ca2+, Fe3+, Cu2+, SO42-, CO32-, PO43-, N3-
+    # 3) Multi-charge ion (2+, 3+, 2-, 3-, 4+): Ca2+, Fe3+, Cu2+, SO42-, CO32-, PO43-, N3-
     m_mc = re.match(r"^(.+?)([2-4])$", prefix)
     if m_mc:
         base, mag = m_mc.group(1), m_mc.group(2)
@@ -281,9 +295,9 @@ def _tokenize_single_chem_or_plain(tok: str) -> list[tuple[str, str]]:
     """Tokenize one slash/hyphen-free scientific atom (ion, formula, reaction shorthand, unbraced sub/sup, or plain)."""
     if not tok:
         return []
-    m_unit = _UNIT_EXP_RE.match(tok)
-    if m_unit:
-        return [(m_unit.group(1), ""), (m_unit.group(2), "sup")]
+    mu = _match_unit_exp(tok)
+    if mu is not None:
+        return [(mu[0], ""), (mu[1], "sup")]
     # Electrocatalytic reaction acronyms (eNO3RR, CO2RR, NO3RR, NO2RR)
     m_rr = re.match(r"^(e?)([A-Z][a-z]?(?:[A-Z][a-z]?)?)(\d+)(RR)$", tok)
     if m_rr and _is_chemical_formula_part(m_rr.group(2) + m_rr.group(3)):
@@ -358,11 +372,11 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
                 runs.append((trail, ""))
             continue
 
-        # 1) Whole-token match first (unit exponent, ion like NO3-/Ca2+/e-/h+, bandgap Eg, formula like Ni(OH)x)
-        m_unit = _UNIT_EXP_RE.match(body)
-        if m_unit:
-            runs.append((m_unit.group(1), ""))
-            runs.append((m_unit.group(2), "sup"))
+        # 1) Whole-token match first (unit exponent, ion like NO3-/Ca2+/Auδ+/e-/h+, bandgap Eg, formula like Ni(OH)x)
+        mu = _match_unit_exp(body)
+        if mu is not None:
+            runs.append((mu[0], ""))
+            runs.append((mu[1], "sup"))
         elif body in ("e-", "e−"):
             runs.append(("e", ""))
             runs.append((body[1:], "sup"))

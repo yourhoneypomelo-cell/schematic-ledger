@@ -1481,6 +1481,8 @@ def layout_figure(
                 cursor_y = prect.y2 + (10.0 * v_scale)
         else:
             # 2D Multi-Panel Grid Composition (e.g. a / (b | c) or 2x2) honoring PanelSpec.at!
+            # Compress sparse grid row coordinates into logical vertical bands so e.g. at=5-8,1-6 + at=5-8,7-12
+            # occupies ONE balanced chart row (~156pt) instead of 4 redundant stacked row heights (~640pt).
             panel_gutter = (10.0 if is_narrow else 14.0)
             placed_specs: list[tuple[int, PanelSpec, int, int, int, int]] = []
             max_spec_r = max((p.at.row_end for p in ledger.panels if p.at is not None), default=0)
@@ -1494,36 +1496,74 @@ def layout_figure(
                     auto_r += 1
                 placed_specs.append((idx, pspec, r1, r2, c1, c2))
 
-            all_grid_rows = sorted({r for _, _, r1, r2, _, _ in placed_specs for r in range(r1, r2 + 1)})
-            # Determine column count per row (or unified grid columns when any panel spans multiple rows)
-            has_row_span = any(r2 > r1 for _, _, r1, r2, _, _ in placed_specs)
-            global_max_c = max((c2 for _, _, _, _, _, c2 in placed_specs), default=1)
-            row_max_c: dict[int, int] = {}
-            for gr in all_grid_rows:
-                if has_row_span:
-                    row_max_c[gr] = global_max_c
-                else:
-                    row_max_c[gr] = max((c2 for _, _, r1, r2, _, c2 in placed_specs if r1 <= gr <= r2), default=1)
+            r_cuts = sorted({cut for _, _, r1, r2, _, _ in placed_specs for cut in (r1, r2 + 1)})
+            # Keep only logical row bands that actually contain at least one panel
+            active_bands: list[tuple[int, int]] = []
+            for bi in range(len(r_cuts) - 1):
+                b_lo, b_hi = r_cuts[bi], r_cuts[bi + 1]
+                if any(r1 < b_hi and (r2 + 1) > b_lo for _, _, r1, r2, _, _ in placed_specs):
+                    active_bands.append((b_lo, b_hi))
 
-            row_top: dict[int, float] = {}
-            row_bot: dict[int, float] = {}
-            for gr in all_grid_rows:
-                nc_r = row_max_c[gr]
-                base_h = (150.0 if nc_r >= 2 else 166.0) if not is_narrow else 132.0
-                p_sf = 1.0 if _compact_level == 0 else (0.86 if _compact_level == 1 else 0.74)
-                row_h = base_h * p_sf
-                row_top[gr] = cursor_y
-                row_bot[gr] = cursor_y + row_h
-                cursor_y = row_bot[gr] + panel_gutter
-
+            # Map each panel's (r1, r2) to compressed logical band indices [br1..br2]
+            band_specs: list[tuple[int, PanelSpec, int, int, int, int]] = []
             for idx, pspec, r1, r2, c1, c2 in placed_specs:
+                br_idxs = [bi for bi, (b_lo, b_hi) in enumerate(active_bands) if r1 < b_hi and (r2 + 1) > b_lo]
+                br1, br2 = (br_idxs[0], br_idxs[-1]) if br_idxs else (0, 0)
+                band_specs.append((idx, pspec, br1, br2, c1, c2))
+
+            has_band_span = any(br2 > br1 for _, _, br1, br2, _, _ in band_specs)
+            global_max_c = max((c2 for _, _, _, _, _, c2 in band_specs), default=1)
+            band_max_c: dict[int, int] = {}
+            band_panel_cnt: dict[int, int] = {}
+            for bi in range(len(active_bands)):
+                in_b = [bs for bs in band_specs if bs[2] <= bi <= bs[3]]
+                band_panel_cnt[bi] = len(in_b)
+                if has_band_span:
+                    band_max_c[bi] = global_max_c
+                else:
+                    band_max_c[bi] = max((bs[5] for bs in in_b), default=1)
+
+            band_top: dict[int, float] = {}
+            band_bot: dict[int, float] = {}
+            p_sf = 1.0 if _compact_level == 0 else (0.86 if _compact_level == 1 else 0.74)
+            for bi in range(len(active_bands)):
+                in_b = [bs for bs in band_specs if bs[2] <= bi <= bs[3]]
+                nc_r = max(1, band_max_c.get(bi, 1))
+                n_side = band_panel_cnt.get(bi, 1)
+                # Proportional Nature-grade panel height bounded cleanly by side-by-side column width
+                unit_w_b = (usable_w - max(0, nc_r - 1) * panel_gutter) / nc_r
+                min_pw = min(((bs[5] - bs[4] + 1) * unit_w_b + (bs[5] - bs[4]) * panel_gutter) for bs in in_b) if in_b else usable_w
+                base_h = (156.0 if n_side >= 2 else 166.0) if not is_narrow else 132.0
+                if n_side >= 2 and not is_narrow:
+                    base_h = min(base_h, max(136.0, min_pw * 0.76))
+                row_h = base_h * p_sf
+                band_top[bi] = cursor_y
+                band_bot[bi] = cursor_y + row_h
+                cursor_y = band_bot[bi] + panel_gutter
+
+            for idx, pspec, br1, br2, c1, c2 in band_specs:
                 letter = pspec.id.lower() if len(pspec.id) == 1 else chr(base_letter_ord + idx)
-                nc_r = max(1, row_max_c.get(r1, 1))
-                unit_w = (usable_w - max(0, nc_r - 1) * panel_gutter) / nc_r
-                px = margin_x + (c1 - 1) * (unit_w + panel_gutter)
-                pw = (c2 - c1 + 1) * unit_w + (c2 - c1) * panel_gutter
-                py = row_top[r1]
-                ph = row_bot[r2] - row_top[r1]
+                nc_r = max(1, band_max_c.get(br1, 1))
+                # Preserve exact horizontal slot proportions while keeping a single uniform gutter between sibling panels
+                in_same_row = [bs for bs in band_specs if bs[2] <= br1 <= bs[3]]
+                distinct_col_slots = sorted({(bs[4], bs[5]) for bs in in_same_row})
+                if not has_band_span and len(distinct_col_slots) >= 2 and (c1, c2) in distinct_col_slots:
+                    total_span = sum(sc2 - sc1 + 1 for sc1, sc2 in distinct_col_slots)
+                    avail_w = usable_w - (len(distinct_col_slots) - 1) * panel_gutter
+                    slot_x = margin_x
+                    px, pw = margin_x, usable_w
+                    for sc1, sc2 in distinct_col_slots:
+                        sw = avail_w * ((sc2 - sc1 + 1) / max(1, total_span))
+                        if (sc1, sc2) == (c1, c2):
+                            px, pw = slot_x, sw
+                            break
+                        slot_x += sw + panel_gutter
+                else:
+                    unit_w = (usable_w - max(0, nc_r - 1) * panel_gutter) / nc_r
+                    px = margin_x + (c1 - 1) * (unit_w + panel_gutter)
+                    pw = (c2 - c1 + 1) * unit_w + (c2 - c1) * panel_gutter
+                py = band_top[br1]
+                ph = band_bot[br2] - band_top[br1]
                 prect = Rect(px, py, pw, ph)
                 ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
                 placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=ptitle))

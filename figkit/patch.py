@@ -242,6 +242,11 @@ def _find_top_level_tspans(frag: str) -> list[tuple[int, int, int, int]]:
     return out
 
 
+def _strip_stale_text_length(tag_str: str) -> str:
+    """Remove fixed textLength/lengthAdjust from edited <text>/<tspan> open tags so lengthened labels never squish."""
+    return re.sub(r"""\s+(?:textLength|lengthAdjust)\s*=\s*(?:"[^"]*"|'[^']*')""", "", tag_str)
+
+
 def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     """Replace inner text inside `<text>` (depth-balanced top-level `<tspan>` safe) preserving opening/closing tags."""
     top_tspans = _find_top_level_tspans(frag)
@@ -303,15 +308,18 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
             outside_parts.append(frag[cur_o:inner_end])
             has_outside_txt = bool("".join(outside_parts).strip())
             if has_outside_txt:
-                first_ot = open_tags[0]
-                return m_outer.group(1) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
+                first_ot = _strip_stale_text_length(open_tags[0])
+                return _strip_stale_text_length(m_outer.group(1)) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
 
         pieces: list[str] = []
         cursor = 0
         for idx_m, (st, oe, cs, en) in enumerate(top_tspans):
-            pieces.append(frag[cursor:st])
+            prefix_chunk = frag[cursor:st]
+            if idx_m == 0:
+                prefix_chunk = _strip_stale_text_length(prefix_chunk)
+            pieces.append(prefix_chunk)
             slot_txt = escape(line_slots[idx_m]) if idx_m < len(line_slots) else ""
-            pieces.append(frag[st:oe] + slot_txt + frag[cs:en])
+            pieces.append(_strip_stale_text_length(frag[st:oe]) + slot_txt + frag[cs:en])
             cursor = en
         pieces.append(frag[cursor:])
         return "".join(pieces)
@@ -320,7 +328,7 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     esc_new = escape(new_text)
     m_open = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
     if m_open:
-        return m_open.group(1) + esc_new + m_open.group(3)
+        return _strip_stale_text_length(m_open.group(1)) + esc_new + m_open.group(3)
     return frag
 
 

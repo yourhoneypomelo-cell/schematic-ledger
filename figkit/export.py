@@ -252,11 +252,14 @@ _DOM_TEXT_BBOX_JS = """() => {
         if (!txt) continue;
         const r = el.getBoundingClientRect();
         if (r.width < 1 || r.height < 1) continue;
+        const fs = parseFloat(getComputedStyle(el).fontSize) || 12;
+        const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
         out.push({
             id: el.getAttribute('id') || '',
             text: txt.slice(0, 40),
             x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
-            w: r.width, h: r.height
+            w: r.width, h: r.height,
+            fs: fs, has_tl: hasTl, len: txt.length
         });
     }
     return out;
@@ -272,6 +275,7 @@ def _summarize_dom_boxes(
     ed_set = edited_ids or set()
     clipped: list[dict[str, Any]] = []
     overlaps: list[dict[str, Any]] = []
+    squished: list[dict[str, Any]] = []
     edited_issues: list[str] = []
 
     for b in boxes:
@@ -281,6 +285,14 @@ def _summarize_dom_boxes(
             clipped.append(rec)
             if b["id"] in ed_set:
                 edited_issues.append(f"edited text '{b['id']}' clips canvas by {ov_px:.1f}px")
+        # Detect stale SVG textLength glyph compression on edited labels
+        t_len = int(b.get("len") or len(b.get("text") or ""))
+        fs_px = float(b.get("fs") or 12.0)
+        if b.get("has_tl") and t_len >= 3 and fs_px > 0 and (b["w"] / (t_len * fs_px)) < 0.44:
+            srec = {"id": b["id"], "text": b["text"], "w": round(b["w"], 1), "chars": t_len}
+            squished.append(srec)
+            if b["id"] in ed_set:
+                edited_issues.append(f"edited text '{b['id']}' squished by stale textLength ({b['w']:.1f}px for {t_len} chars)")
 
     for i in range(len(boxes)):
         bi = boxes[i]
@@ -303,6 +315,7 @@ def _summarize_dom_boxes(
         "text_count": len(boxes),
         "clipped": clipped,
         "overlaps": overlaps,
+        "squished": squished,
         "edited_issues": edited_issues,
     }
 

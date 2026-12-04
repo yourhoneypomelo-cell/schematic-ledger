@@ -4282,6 +4282,7 @@ def run_propagation_proof(
     col_name: Optional[str] = None,
     new_value: Optional[float] = None,
     error_reason: str = "",
+    base_layout: Optional[FigureLayout] = None,
 ) -> dict[str, Any]:
     """Prove DT5: changing one table cell updates ONLY that mark & its error-bar endpoints accurately."""
     if error_reason:
@@ -4293,7 +4294,7 @@ def run_propagation_proof(
             "observed": error_reason,
             "verdict": "fail",
         }
-    layout_base = layout_figure(ledger)
+    layout_base = base_layout if base_layout is not None else layout_figure(ledger)
     base_svgs, base_bound, errs = build_data_panels(layout_base, input_dir=input_dir, work_dir=work_dir)
     if errs or not base_bound:
         return {

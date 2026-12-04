@@ -17,7 +17,7 @@ Every scientific relationship in `schematic-ledger` maps to one restrained CNS /
 
 ## CNS Open-Canvas & Chart Editorial Standards
 
-Calibrated directly against 443 real published *Nature*, *Science*, *Cell*, *Nature Reviews* (`NRMCB`, `NRDD`, `NRMater`, `NRChem`, `NatRevImm`, `NatRevCancer`), *Nature Catalysis*, *Nature Chemistry*, *Nature Energy*, *Nature Materials*, *Nature Cell Biology*, *Nature Methods*, *Nature Medicine*, and *Molecular Cell* figures:
+Calibrated against published *Nature*, *Science*, *Cell*, *Nature Reviews* (`NRMCB`, `NRDD`, `NRMater`, `NRChem`, `NatRevImm`, `NatRevCancer`), *Nature Catalysis*, *Nature Chemistry*, *Nature Energy*, *Nature Materials*, *Nature Cell Biology*, *Nature Methods*, *Nature Medicine*, and *Molecular Cell* figures:
 - **Open white canvas**: multi-panel figures (`a`, `b`, `c`, `d`) float directly on `#FFFFFF` separated by `14 pt` whitespace gutters with bold `10.5 pt` `#000000` lowercase panel letters — never boxed web-dashboard panel cards.
 - **Zero background gridlines & hairline L-axes**: charts use pure `#FFFFFF` plot interiors, crisp `0.65 pt` `#111827` L-shaped axes, `2.6 pt` (`0.60 pt`) outward major ticks, and `1.5 pt` (`0.45 pt`) logarithmic minor decade ticks (`2..9 × 10^k`) on `scale=log` plots.
 - **Authoritative typography & balanced scales**: `7.8 pt` bold `#111827` axis titles (`7.4 pt` in compact 2-column grids), `6.8 pt` tick/legend labels with true Unicode minus `−` (`\u2212`), uniform decimal precision on numeric X-axis ticks, automatic `100%` ceiling on percentage axes (`line`/`bar`/`hbar`/`scatter`), open-corner regression `R²` placement opposite the trendline, subtle translucent `±SD` confidence ribbons on multi-series line charts, and balanced `~2.55:1` centered plot width + soft under-curve wash on sparse single-series log panels.
@@ -43,9 +43,9 @@ Compartment membership, cellular localization, device stack layers, and multi-su
 
 ## Typography & Scientific Notation
 
-- Chemical formulas — including parenthesized stoichiometry with italic variables (`Ni(OH)x`, `Ni(OH)2`, `Co(OH)2`, `(NH4)2S2O8`) and ionic charges (`NO3-`, `NO2-`, `OH-`, `NH4+`, `Ca2+`, `Fe3+`, `SO42-`, `H+`, `e-`) — physical symbols (`Eg`), unit exponents (`cm-2`, `min-1`, `mL-1`), and explicit `_{...}`/`^{...}` tokens render with true relative-`dy` `<tspan>` subscripts and superscripts.
+- Chemical formulas — including parenthesized stoichiometry with italic variables (`M(OH)x`, `Fe(OH)3`, `Co(OH)2`, `(NH4)2SO4`) and ionic charges (`NO3-`, `NO2-`, `OH-`, `NH4+`, `Ca2+`, `Fe3+`, `SO42-`, `H+`, `e-`) — physical symbols (`Eg`), unit exponents (`cm-2`, `min-1`, `mL-1`), and explicit `_{...}`/`^{...}` tokens render with true relative-`dy` `<tspan>` subscripts and superscripts.
 - Inline ASCII arrows (`->`, `-->`, `<->`, `=>`) automatically normalize to solid typographic Unicode arrows (`→`, `↔`, `⇒`).
-- Biological gene/protein/site identifiers (`H3K9me2`, `AMPKα2`, `PHF2`, `CDH1`, `GPX4`, `Cys66`, `S655`, `STAT3,5`, `PI3K`, `Cu/30Ag`) stay unsplit on the baseline.
+- Biological gene/protein/site identifiers (`H3K4me3`, `MAPK1`, `TP53`, `PI3K`, `Cys123`, `Ser473`, `Lys48`, `Au/Pd`, `Pt/C`) stay unsplit on the baseline.
 - Universal Arial font stack (`Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif`, automatically appending CJK sans-serif fallbacks when Chinese characters are present); minimum printed font stays `>= 5.0 pt` (`>= 6.0 pt` target).
 
 ## Legend Placement Rules

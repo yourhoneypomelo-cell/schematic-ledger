@@ -275,8 +275,16 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
             closed = False
             while i < n:
                 ch = line[i]
-                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\"):
-                    buf.append(line[i + 1])
+                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\", "n", "t", "r"):
+                    esc_c = line[i + 1]
+                    if esc_c == "n":
+                        buf.append("\n")
+                    elif esc_c == "t":
+                        buf.append(" ")
+                    elif esc_c == "r":
+                        pass
+                    else:
+                        buf.append(esc_c)
                     i += 2
                     continue
                 if ch == end_q:
@@ -300,8 +308,16 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
                 closed = False
                 while i < n:
                     qch = line[i]
-                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\"):
-                        buf.append(line[i + 1])
+                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\", "n", "t", "r"):
+                        esc_c = line[i + 1]
+                        if esc_c == "n":
+                            buf.append("\n")
+                        elif esc_c == "t":
+                            buf.append(" ")
+                        elif esc_c == "r":
+                            pass
+                        else:
+                            buf.append(esc_c)
                         i += 2
                         continue
                     if qch == end_q:
@@ -1106,36 +1122,47 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
             "reason": ed.params.get("why", ed.params.get("reason", "work order edit")),
             "applied": False,
         }
+        def _merge_src(target_obj: Any) -> None:
+            for sid in ed.sources:
+                if sid and sid not in target_obj.sources:
+                    target_obj.sources.append(sid)
+
         if ed.action == "rename":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].label
                 nmap[ed.target].label = ed.value
+                _merge_src(nmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].label
                 gmap[ed.target].label = ed.value
+                _merge_src(gmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "recolor":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].color
                 nmap[ed.target].color = ed.value
+                _merge_src(nmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].color
                 gmap[ed.target].color = ed.value
+                _merge_src(gmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "retype" and ed.target in nmap:
             rec["before"] = nmap[ed.target].ntype
             nmap[ed.target].ntype = ed.value
+            _merge_src(nmap[ed.target])
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "reverb" and ed.target in emap:
             rec["before"] = emap[ed.target].verb
             emap[ed.target].verb = ed.value
+            _merge_src(emap[ed.target])
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "remove":

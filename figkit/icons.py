@@ -1,7 +1,7 @@
-"""Pure-SVG deterministic scientific vector iconography & sculpted compartment motifs (v0.2.1, P22/D45).
+"""Pure-SVG deterministic scientific vector iconography & sculpted compartment motifs.
 
-Grounded in 443 screened CNS flagship figures (Nature, Science, Cell, Nature Reviews,
-Nature Catalysis, Nature Energy, Nature Methods, Nature Cell Biology, Molecular Cell).
+Grounded in published Nature, Science, Cell, Nature Reviews, Nature Catalysis,
+Nature Energy, Nature Methods, Nature Cell Biology, and Molecular Cell figures.
 
 Constraints honored:
 - 100% pure Python stdlib; zero external icon assets, zero <image>, zero <marker>.

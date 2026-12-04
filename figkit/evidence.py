@@ -507,10 +507,63 @@ def _has_ok(edge: EdgeSpec, tag: str) -> bool:
     return tag.lower() in {t.strip() for t in re.split(r"[,;\s/|]+", raw) if t.strip()}
 
 
+_RNAI_CTRL_STEMS = {
+    "scr", "scramble", "scrambled", "ctrl", "control", "nt", "nc", "neg",
+    "gfp", "egfp", "rfp", "luc", "lacz", "con", "veh", "mock", "ns", "empty", "vec", "vector", "rna", "rnas",
+}
+_RNAI_ENGLISH_SKIP = {
+    "signal", "signals", "signaling", "signalling", "similar", "similarly", "single", "simple", "simply",
+    "sites", "site", "shift", "shifts", "shifted", "short", "shorter", "shortest", "shown", "shows", "show",
+    "showing", "showed", "shuttle", "share", "shared", "sharp", "shape", "shaped", "sheet", "sheets",
+    "shell", "shells", "shock", "should", "shallow", "shield", "shed", "shunt", "shear", "shake", "shine",
+    "shoot", "shot", "shut", "sham", "silencing", "silence", "silenced", "size", "sizes", "side", "sides",
+    "since", "sixth", "six", "sink", "sieve", "significant", "significantly", "sigma", "simultaneous",
+    "simultaneously", "silico", "silicate", "silicon", "silicone", "silica", "silver", "silac", "sialic",
+    "silane", "silk", "silt", "sibling", "sick", "siderophore", "signature", "signatures", "simulate",
+    "simulated", "simulation", "situation", "situ", "sine", "sin", "sirt", "sirt1", "sirt2", "sirt3",
+    "sirt6", "shp1", "shp2", "shh", "sh2", "sh3", "sio2",
+}
+_RNAI_ENGLISH_SUFFIX_RE = re.compile(r"(?:ly|ing|ed|tion|sion|ment|ness|ity|ous|ive|able|ible|est|ate|ize|ise)$")
+_CASE_RNAI_RE = re.compile(r"(?<![A-Za-z0-9])(?:sh|si)([A-Z0-9][A-Za-z0-9αβγδ\-_/]{1,15})(?![A-Za-z0-9])")
+_LOWER_RNAI_RE = re.compile(r"(?<![a-z0-9])(?:sh|si)([a-z0-9αβγδ\-_/]{2,16})(?![a-z0-9])")
+
+
+def _find_rnai_matches(text_norm: str, text_raw: Optional[str] = None) -> list[tuple[int, str, str]]:
+    """Find genuine sh<Gene>/si<Gene> RNAi shorthands without false-firing on SILAC/SIRT1/SHP2/significantly/showed.
+
+    When raw mixed-case prose is available, requires lowercase 'sh'/'si' followed by an uppercase letter or digit
+    (matching standard scientific notation sh4EBP1/2, siGPX4, shACACA while rejecting SILAC, SIRT1, SHP2, Showed, Since).
+    Falls back to digit-or-stopword-guarded lowercase matching only when caller provides already-lowercased text.
+    """
+    out: list[tuple[int, str, str]] = []
+    use_case_sensitive = bool(text_raw and any("A" <= ch <= "Z" for ch in text_raw))
+    if use_case_sensitive and text_raw is not None:
+        for m in _CASE_RNAI_RE.finditer(text_raw):
+            full_l = m.group(0).lower()
+            stem_l = m.group(1).lower()
+            if stem_l in _RNAI_CTRL_STEMS or full_l in _RNAI_ENGLISH_SKIP:
+                continue
+            out.append((m.start(), full_l, stem_l))
+        return out
+    src = text_norm or ""
+    for m in _LOWER_RNAI_RE.finditer(src):
+        full_l = m.group(0)
+        stem_l = m.group(1)
+        if full_l in _RNAI_ENGLISH_SKIP or stem_l in _RNAI_CTRL_STEMS:
+            continue
+        if full_l.startswith(("sh", "si")) and stem_l.startswith(("scr", "ctrl", "control", "nt", "nc", "neg", "gfp", "luc", "con", "veh", "mock")):
+            continue
+        has_digit = any(ch.isdigit() for ch in stem_l)
+        if not has_digit and (_RNAI_ENGLISH_SUFFIX_RE.search(full_l) or len(full_l) >= 7):
+            continue
+        out.append((m.start(), full_l, stem_l))
+    return out
+
+
 _LOSS_PERT_NODE_RE = re.compile(
     r"(?:\b(?:deplet\w*|knockout|knock-?out|knockdown|knock-?down|dko|ko|deletion|deleted|"
-    r"inhibit(?:or|ion)|antagonist|deficien\w*|silenc\w*|ablat\w*|blockade|loss\s+of|"
-    r"sh[a-z][a-z0-9]+|si[a-z][a-z0-9]+)\b|敲除|敲低|缺失|抑制剂|阻断剂|失活)",
+    r"inhibit(?:or|ion)|antagonist|deficien\w*|silenc\w*|ablat\w*|blockade|loss\s+of)\b"
+    r"|敲除|敲低|缺失|抑制剂|阻断剂|失活)",
     re.IGNORECASE,
 )
 
@@ -530,10 +583,16 @@ _DIRECT_MECH_VERB_RE = re.compile(
 
 _STRONG_GENETIC_LOF_RE = re.compile(
     r"(?:\b(?:knockout|knock-?out|knockdown|knock-?down|deplet\w*|delet\w*|deficien\w*|genetic\s+silenc\w*|gene\s+silenc\w*|ablat\w*|"
-    r"loss\s+of|absence\s+of|lack\s+of|shrna|sirna|crispri|crispr[- /]?cas9|dko|tko|ko|kd|null|dominant-negative|"
-    r"sh[a-z][a-z0-9]{1,12}|si[a-z][a-z0-9]{1,12})\b|敲除|敲低|缺失|耗竭|基因沉默)",
+    r"loss\s+of|absence\s+of|lack\s+of|shrna|sirna|crispri|crispr[- /]?cas9|dko|tko|ko|kd|null|dominant-negative)\b"
+    r"|敲除|敲低|缺失|耗竭|基因沉默)",
     re.IGNORECASE,
 )
+
+
+def _has_strong_genetic_lof(text_norm: str, text_raw: Optional[str] = None) -> bool:
+    if _STRONG_GENETIC_LOF_RE.search(text_norm or ""):
+        return True
+    return bool(_find_rnai_matches(text_norm, text_raw))
 
 
 def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec], cited_norm: str = "") -> bool:
@@ -543,7 +602,7 @@ def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec], cited_norm: str
     if (src_node.ntype or "").strip().lower() in ("drug", "inhibitor"):
         return True
     blob = f"{src_node.label} {src_node.aka}"
-    if _LOSS_PERT_NODE_RE.search(blob):
+    if _LOSS_PERT_NODE_RE.search(blob) or _find_rnai_matches(normalize_text(blob), blob):
         return True
     if cited_norm:
         primary_label = re.sub(r"\([^)]*\)", " ", src_node.label).strip() or src_node.label
@@ -584,6 +643,7 @@ def _detect_perturbation_kind(
     sentence_norm: str,
     lexicon: dict[str, Any],
     src_node: Optional[NodeSpec] = None,
+    sentence_raw: Optional[str] = None,
 ) -> Optional[str]:
     """Return 'loss', 'gain', or None using nearest cue distance to `src_node` (handles GOF rescue in KO background)."""
     src_tokens: list[str] = []
@@ -628,11 +688,8 @@ def _detect_perturbation_kind(
         d = _nearest_cue_dist(normalize_text(cue))
         if d is not None:
             loss_dists.append(d)
-    # Recognize sh<Gene>/si<Gene> RNAi shorthand (e.g. sh4ebp1/2, sigpx4) as loss cues
-    for m_rnai in re.finditer(r"(?<![a-z0-9])(?:sh|si)[a-z0-9]{2,12}(?![a-z0-9])", sentence_norm):
-        if m_rnai.group(0) in ("signal", "signals", "signaling", "similar", "single", "simple", "sites", "site", "shift", "short", "shown", "shows", "show", "shuttle", "share", "sharp", "shape", "sheet", "shell", "shock", "silencing", "silence", "silenced", "size", "side"):
-            continue
-        pos_r = m_rnai.start()
+    # Recognize genuine sh<Gene>/si<Gene> RNAi shorthand (case-sensitive when raw text is present; never fires on SILAC/showed/significantly!)
+    for pos_r, _full_r, _stem_r in _find_rnai_matches(sentence_norm, sentence_raw):
         if not src_positions:
             loss_dists.append(pos_r)
         else:
@@ -935,8 +992,8 @@ def _check_claim_cooccurrence(
 
 _BIO_ONLY_NODE_TYPES = {"protein", "kinase", "enzyme", "phosphatase", "receptor", "gene", "tf", "cell", "organelle"}
 _INORGANIC_SITE_RE = re.compile(
-    r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|nanoparticle|monolayer|crystal\s+facet|tio2|sno2|zno|al2o3|sio2|fe2o3|mxene|graphene|zeolite|mof)\b"
-    r"|\b(?:ag|cu|pt|au|pd|ni|fe|co|zn|ti|ir|ru|rh|sn|bi|al|si|zn)\b[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
+    r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|crystal\s+facet|tio2|sno2|zno|al2o3|sio2|fe2o3|mxene|graphene|zeolite|mof)\b"
+    r"|\b(?:ag|cu|pt|au|pd|ni|fe|co(?!-?factor\b)|zn|ti|ir|ru|rh|sn|bi|al|si)\b(?!\s+presentation\b)[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
     flags=re.I,
 )
 _NON_BIO_CELL_RE = re.compile(
@@ -944,7 +1001,7 @@ _NON_BIO_CELL_RE = re.compile(
     flags=re.I,
 )
 _BIO_DOMAIN_GUARD_RE = re.compile(
-    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|metalloprotein|metalloenzyme|heme|cytochrome|fe-s|iron-sulfur|zinc\s+finger|cofactor|ferredoxin|aconitase|sod1|flavin|nadph|atp|mitochondri\w*|chloroplast|ribosom\w*|dehydrogenase|oxidase|reductase|synthase|polymerase|catalase|peroxidase|laccase|fdh|gox)\b",
+    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|antigen|metalloprotein|metalloenzyme|heme|cytochrome|fe-s|iron-sulfur|zinc\s+(?:finger|binding|active)|zn\s+active\s+site|co-?factor|binding\s+site|catalytic\s+pocket|ferredoxin|aconitase|sod1|flavin|nadph|atp|mitochondri\w*|chloroplast|ribosom\w*|dehydrogenase|oxidase|reductase|synthase|polymerase|catalase|peroxidase|laccase|fdh|gox|caco-?2|epithelial|endothelial|lipid\s+nanoparticle|liposome)\b",
     flags=re.I,
 )
 _PERT_STOP_WORDS = {
@@ -976,7 +1033,7 @@ def _check_node_type_domain(node: NodeSpec) -> Optional[str]:
     return None
 
 
-def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
+def _extract_perturbed_targets(sentence_norm: str, sentence_raw: Optional[str] = None) -> list[str]:
     """Extract normalized entity tokens directly attached to perturbation cues in a cited sentence."""
     targets: list[str] = []
 
@@ -993,40 +1050,25 @@ def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
         if len(toks) >= 2 and joined not in targets:
             targets.append(joined)
 
-    # 1. Post-nominal English: "loss/deletion/.../overexpression/crispra activation/rescue of <ENTITY>"
+    # 1. Post-nominal English: "loss/deletion/.../overexpression/crispra activation/rescue of <ENTITY> [, <E2>, and <E3>]"
     for m in re.finditer(
         r"\b(?:loss|deletion|deficiency|knockout|knockdown|depletion|ablation|silencing|inhibition|inactivation|"
         r"overexpression|re-?expression|rescue|mutation|crispra(?:\s+activation)?|crispri(?:\s+repression)?|"
-        r"ectopic\s+expression|forced\s+expression|knock-?in|upregulation)\s+of\s+([a-z0-9αβγδ\-_/]+(?:\s+[a-z0-9αβγδ\-_/]+){0,2})",
+        r"ectopic\s+expression|forced\s+expression|knock-?in|upregulation)\s+of\s+([a-z0-9αβγδ\-_/]+(?:(?:\s*,\s*|\s+(?:and|or)\s+|\s+)[a-z0-9αβγδ\-_/]+){0,4})",
         sentence_norm,
     ):
-        _add_span(m.group(1))
+        for piece in re.split(r"\s*,\s*|\s+(?:and|or)\s+", m.group(1)):
+            _add_span(piece)
 
-    # 2. Pre-nominal English: "<ENTITY> loss/deficiency/deletion/knockout/knockdown/KO/DKO/TKO/KD/depletion/overexpression/re-expression/rescue/mutation/inhibition/treatment"
+    # 2. Pre-nominal & hyphenated English: "<ENTITY>[- ]loss/deficiency/deficient/deletion/knockout/knockdown/KO/..."
     for m in re.finditer(
-        r"\b([a-z0-9αβγδ\-_/]{2,24})\s+(?:loss|deficiency|deletion|knockout|knockdown|depletion|ablation|ko|dko|tko|kd|overexpression|re-?expression|rescue|mutant|mutation|silencing|inactivation|inhibition|treatment|blockade)\b",
+        r"\b([a-z0-9αβγδ\-_/]{2,24})(?:\s+|-)((?:loss|deficiency|deficient|deletion|deleted|knockout|knockdown|depletion|depleted|ablation|ko|dko|tko|kd|null|overexpression|re-?expression|rescue|mutant|mutation|silencing|inactivation|inhibition|treatment|blockade))\b",
         sentence_norm,
     ):
         _add_span(m.group(1))
 
-    # 2b. RNAi prefix shorthand: sh<Gene> / si<Gene> (e.g. sh4ebp1/2, shacaca, sigpx4)
-    # Exclude non-targeting control RNAi labels (shScr, shCtrl, shNT, shNC, shGFP, shLuc, siCtrl...)
-    # and common English words starting with sh-/si-.
-    _RNAI_SKIP = {
-        "signal", "signals", "signaling", "similar", "single", "simple", "sites", "site", "shift",
-        "short", "shorter", "shortest", "shown", "shows", "show", "showing", "showed", "shuttle",
-        "share", "sharp", "shape", "sheet", "shell", "shock", "should", "shallow", "shield", "shed", "shunt",
-        "silencing", "silence", "silenced", "size", "side", "since", "sixth", "sink", "sieve",
-        "significant", "significantly", "sigma", "simultaneous", "silico", "silicate", "silicon", "silver",
-        "shscr", "shctrl", "shcontrol", "shnt", "shnc", "shgfp", "shluc", "shneg", "shcon", "shveh", "shmock", "shscramble",
-        "siscr", "sictrl", "sicontrol", "sint", "sinc", "sigfp", "siluc", "sineg", "sicon", "siveh", "simock", "siscramble",
-    }
-    _RNAI_CTRL_STEMS = {"scr", "scramble", "scrambled", "ctrl", "control", "nt", "nc", "neg", "gfp", "luc", "con", "veh", "mock"}
-    for m in re.finditer(r"(?<![a-z0-9])(?:sh|si)([a-z0-9αβγδ\-_/]{2,16})(?![a-z0-9])", sentence_norm):
-        full_tok = m.group(0)
-        stem_tok = m.group(1)
-        if full_tok in _RNAI_SKIP or stem_tok in _RNAI_CTRL_STEMS:
-            continue
+    # 2b. RNAi prefix shorthand: sh<Gene> / si<Gene> (case-sensitive when raw text available; never fires on SILAC/showed/significantly!)
+    for _pos_r, full_tok, stem_tok in _find_rnai_matches(sentence_norm, sentence_raw):
         _add_span(full_tok)
         _add_span(stem_tok)
 
@@ -1037,10 +1079,10 @@ def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
     ):
         _add_span(m.group(1))
 
-    # 4. Chinese perturbation targets: "敲除/敲低/缺失/过表达/回补 <ENTITY>" or "<ENTITY> 敲除/敲低/缺失"
+    # 4. Chinese perturbation targets: "敲除/敲低/缺失/过表达/回补 <ENTITY>" or "<ENTITY> 敲除/敲低/缺失" (ASCII or CJK)
     for m in re.finditer(r"(?:敲除|敲低|缺失|删除|过表达|回补|抑制)\s*([a-z0-9αβγδ\-_/]{2,20}|[\u4e00-\u9fff]{2,8})", sentence_norm):
         _add_span(m.group(1))
-    for m in re.finditer(r"([a-z0-9αβγδ\-_/]{2,20})\s*(?:敲除|敲低|缺失|删除|过表达|回补)", sentence_norm):
+    for m in re.finditer(r"([a-z0-9αβγδ\-_/]{2,20}|[\u4e00-\u9fff]{2,8})\s*(?:敲除|敲低|缺失|删除|过表达|回补)", sentence_norm):
         _add_span(m.group(1))
 
     # 5. Pharmacological / chemical perturbation agents ("inhibition of ... with/by <DRUG> [or/and <DRUG2>]", "treatment ... with <DRUG>", "<DRUG>, an inhibitor of ...")
@@ -1402,7 +1444,7 @@ def audit_ledger_evidence(
 
         # Restrict basis=figure exemption to actual figure/caption/workorder units (never arbitrary body prose)
         has_fig_caption_unit = any(
-            u.is_caption or bool(u.fig_ref) or u.kind in ("caption", "workorder", "svg") or re.search(r"\bfig(?:ure|\.)?\s*\d", u.text, re.I)
+            u.is_caption or bool(u.fig_ref) or u.kind in ("caption", "workorder", "svg") or re.search(r"\bfigs?(?:ure|\.)?\s*\d|图\s*\d", u.text, re.I)
             for u in cited_units
         )
         allow_fig_relax = (e.basis == "workorder") or (e.basis == "figure" and has_fig_caption_unit)
@@ -1429,11 +1471,11 @@ def audit_ledger_evidence(
         src_node_obj = nmap.get(e.src)
         dst_node_obj = nmap.get(e.dst)
         src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj, cited_norm)
-        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj)
+        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj, sentence_raw=cited_raw)
         if e.basis == "perturbation" and pert_kind is None:
-            pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=None)
+            pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=None, sentence_raw=cited_raw)
         if e.basis == "perturbation" and pert_kind is None and e.why.strip():
-            pert_kind = _detect_perturbation_kind(normalize_text(e.why), lex, src_node=None)
+            pert_kind = _detect_perturbation_kind(normalize_text(e.why), lex, src_node=None, sentence_raw=e.why)
         verb_is_intrinsic_wt = bool(_INTRINSIC_WT_ACTION_RE.search(e.verb or ""))
         invert_loss = (
             e.basis == "perturbation"
@@ -1698,7 +1740,7 @@ def audit_ledger_evidence(
             else:
                 # Perturbation-target correspondence check: verify the actually perturbed entity in the cited
                 # sentence matches edge.src (e.g., citing upstream AMPK/PHF2 loss does not directly prove CDH1 loss!).
-                pert_targets = _extract_perturbed_targets(cited_norm)
+                pert_targets = _extract_perturbed_targets(cited_norm, sentence_raw=cited_raw)
                 if pert_targets and e.src in nmap and not _entity_matches_perturbed(e.src, src_ents_p, pert_targets):
                     if _has_ok(e, "perturbation") and e.why.strip():
                         audit.attention.append(AttentionItem(
@@ -1734,7 +1776,7 @@ def audit_ledger_evidence(
                 elif (
                     pert_kind is None
                     and not pert_targets
-                    and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None
+                    and _detect_perturbation_kind(expanded_norm, lex, src_node=None, sentence_raw=" ".join(u.text for u in expanded_units)) is None
                     and not _has_ok(e, "perturbation")
                 ):
                     msg = (
@@ -1753,6 +1795,7 @@ def audit_ledger_evidence(
             # (b) physical/process/condition source nodes (e.g. "Excessive Cu Coverage" causing surface-site depletion),
             # or (c) sentences where the loss/depletion target explicitly names a DIFFERENT entity than e.src.
             src_ntype_l = (src_node_obj.ntype or "").strip().lower() if src_node_obj is not None else ""
+            raw_clauses = [cl for cl in re.split(r"(?:;|\.\s|\band\b|\bwhereas\b|\bwhile\b|[；。])", cited_raw) if cl.strip()]
             direct_biochem_mod = bool(
                 re.search(
                     r"(?:\b(?:phosphorylat\w*|dephosphorylat\w*|palmitoylat\w*|depalmitoylat\w*|ubiquitinat\w*|acetylat\w*|methylat\w*|demethylat\w*|bind\w*|bound|scaveng\w*|detoxif\w*|catalyz\w*|cleav\w*)\b"
@@ -1761,19 +1804,18 @@ def audit_ledger_evidence(
                     re.I,
                 )
                 and any(
-                    not _STRONG_GENETIC_LOF_RE.search(cl) and verb_matches_sentence(e.verb, cl, lex)[0]
-                    for cl in re.split(r"(?:;|\.\s|\band\b|\bwhereas\b|\bwhile\b|[；。])", cited_norm)
-                    if cl.strip()
+                    not _has_strong_genetic_lof(normalize_text(cl), cl) and verb_matches_sentence(e.verb, cl, lex)[0]
+                    for cl in raw_clauses
                 )
             )
             direct_mech_only_inhib = bool(
                 direct_biochem_mod
-                or (_DIRECT_MECH_VERB_RE.search(e.verb or "") and not _STRONG_GENETIC_LOF_RE.search(cited_norm))
+                or (_DIRECT_MECH_VERB_RE.search(e.verb or "") and not _has_strong_genetic_lof(cited_norm, cited_raw))
             )
             non_genetic_condition_src = src_ntype_l in (
                 "condition", "process", "material", "surface", "layer", "step", "module", "product", "output",
             ) and not re.search(r"\b(?:knockout|knock-?out|knockdown|knock-?down|shrna|sirna|crispri|crispr[- /]?cas9|deletion)\b", cited_norm)
-            pert_targets_dir = _extract_perturbed_targets(cited_norm)
+            pert_targets_dir = _extract_perturbed_targets(cited_norm, sentence_raw=cited_raw)
             src_ents_dir = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
             loss_applies_to_other_entity = bool(
                 pert_targets_dir

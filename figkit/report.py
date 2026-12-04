@@ -759,9 +759,10 @@ def _render_section4_lines(
             f"{sum(1 for c in other if c.get('verdict') == 'fail')} | "
             f"{sum(1 for c in other if c.get('verdict') == 'not_run')} |"
         )
-    if isinstance(wo_audit, dict) and wo_audit.get("original_sha256"):
+    wo_sha_val = (wo_audit.get("workorder_sha256") or wo_audit.get("original_sha256") or "") if isinstance(wo_audit, dict) else ""
+    if wo_sha_val:
         lines.append(
-            f"- Workorder SHA-256 (`WO1`): `{str(wo_audit['original_sha256'])[:16]}...` "
+            f"- Workorder SHA-256 (`WO1`): `{str(wo_sha_val)[:16]}...` "
             f"(consistent={wo_audit.get('consistent', True)})"
         )
     if isinstance(selfcheck, dict) and selfcheck.get("executed"):
@@ -802,7 +803,7 @@ def sync_report_md_after_check(
     if "## 4. Completeness & Compliance" in rep_txt and "## 5. Exceptions & Human Confirmation" in rep_txt:
         rep_txt = re.sub(
             r"## 4\. Completeness & Compliance.*?(?=## 5\. Exceptions & Human Confirmation)",
-            sec4_block + "\n\n",
+            lambda _: sec4_block + "\n\n",
             rep_txt,
             count=1,
             flags=re.S,
@@ -888,8 +889,13 @@ def write_report_md(
         wo_done = f" | workorder={edit_record['workorder_completed']}" if edit_record.get("workorder_completed") else ""
         bp_str = f" | byte_preserving={edit_record['byte_preserving']}" if "byte_preserving" in edit_record else ""
         lines.append(f"- Edit mode: `{edit_record.get('mode')}`{wo_done}{bp_str} | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
-        for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:6]:
-            lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r} ({str(ed.get('reason', ''))[:60]})")
+        all_eds_r = list(edit_record.get("edits") or edit_record.get("applied") or [])
+        for ed in all_eds_r[:20]:
+            rsn_s = str(ed.get("reason", "")).strip()[:60]
+            rsn_tail = f" ({rsn_s})" if rsn_s else ""
+            lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r}{rsn_tail}")
+        if len(all_eds_r) > 20:
+            lines.append(f"  - *(+{len(all_eds_r) - 20} additional edits in `edit_record.json`)*")
         extra_eds_r = edit_record.get("extra_edits") or []
         if extra_eds_r:
             lines.append(f"- Extra edits beyond workorder ({len(extra_eds_r)}):")

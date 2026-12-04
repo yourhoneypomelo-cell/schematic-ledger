@@ -245,7 +245,7 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
     return html, vw, vh, scale, w_in, h_in
 
 
-_DOM_TEXT_BBOX_JS = """() => {
+_DOM_TEXT_BBOX_JS = r"""() => {
     const out = [];
     for (const el of document.querySelectorAll('svg text')) {
         const txt = (el.textContent || '').trim();
@@ -254,12 +254,22 @@ _DOM_TEXT_BBOX_JS = """() => {
         if (r.width < 1 || r.height < 1) continue;
         const fs = parseFloat(getComputedStyle(el).fontSize) || 12;
         const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
+        const cls = (el.getAttribute('class') || '').toLowerCase();
+        const tf = (el.getAttribute('transform') || '') + ' ' + (getComputedStyle(el).transform || '');
+        let angled = false;
+        const rm = (el.getAttribute('transform') || '').match(/rotate\(\s*([\-0-9.]+)/i);
+        if (rm) {
+            const deg = Math.abs(parseFloat(rm[1]) || 0) % 90;
+            if (deg > 8 && deg < 82) angled = true;
+        }
+        const isTick = cls.includes('tick') || cls.includes('axis-tick') || (el.getAttribute('id') || '').includes('xtick');
         out.push({
             id: el.getAttribute('id') || '',
             text: txt.slice(0, 40),
             x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
             w: r.width, h: r.height,
-            fs: fs, has_tl: hasTl, len: txt.length
+            fs: fs, has_tl: hasTl, len: txt.length,
+            angled: angled, is_tick: isTick
         });
     }
     return out;
@@ -299,6 +309,9 @@ def _summarize_dom_boxes(
         ai = bi["w"] * bi["h"]
         for j in range(i + 1, len(boxes)):
             bj = boxes[j]
+            # Angled rotated tick labels (e.g. -28 deg X-ticks) have overlapping axis-aligned bounding boxes even when separated cleanly
+            if bi.get("angled") and bj.get("angled") and (bi.get("is_tick") or bj.get("is_tick")):
+                continue
             ix = min(bi["x2"], bj["x2"]) - max(bi["x1"], bj["x1"])
             iy = min(bi["y2"], bj["y2"]) - max(bi["y1"], bj["y1"])
             if ix > 1.0 and iy > 1.0:
@@ -384,7 +397,23 @@ def _export_chromium(
             if attempt == 0 and "timeout" in str(exc).lower():
                 continue
             break
-    if any(k in last_err.lower() for k in ("executable doesn't exist", "no module named", "failed to launch", "sandbox", "timeout", "target closed")):
+    if any(
+        k in last_err.lower()
+        for k in (
+            "executable doesn't exist",
+            "no module named",
+            "failed to launch",
+            "sandbox",
+            "timeout",
+            "target closed",
+            "error while loading shared libraries",
+            "cannot open shared object",
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "sigsegv",
+            "sigtrap",
+        )
+    ):
         _PLAYWRIGHT_FAILED_REASON = last_err
     return False, False, "", last_err, None
 
@@ -560,20 +589,38 @@ def _export_chromium_cli(
 # ---------------------------------------------------------------------------
 
 def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
-    """Replace SVG url(#grad-...) fills with flat stop colors in memory so MuPDF never renders them jet-black."""
+    """Replace SVG url(#grad-...) fills/strokes (XML attr AND inline CSS style, incl. xlink:href chains) with flat stop colors in memory so MuPDF never renders them jet-black."""
     grad_map: dict[str, str] = {}
+    grad_refs: dict[str, str] = {}
     for gm in re.finditer(
-        r"<(?:linearGradient|radialGradient)\b[^>]*\bid=[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:linearGradient|radialGradient)>",
+        r"<(?:linearGradient|radialGradient)\b([^>]*?)(?:/>|>(.*?)</(?:linearGradient|radialGradient)>)",
         svg_text,
         flags=re.S | re.I,
     ):
-        gid = gm.group(1)
-        body = gm.group(2)
+        attrs = gm.group(1) or ""
+        body = gm.group(2) or ""
+        m_id = re.search(r'\bid=["\']([^"\']+)["\']', attrs)
+        if not m_id:
+            continue
+        gid = m_id.group(1).strip()
+        m_href = re.search(r'\b(?:xlink:)?href=["\']#([^"\']+)["\']', attrs, flags=re.I)
+        if m_href:
+            grad_refs[gid] = m_href.group(1).strip()
         stops = re.findall(r'stop-color\s*(?:=\s*["\']([^"\']+)["\']|:\s*([^;"\']+))', body, flags=re.I)
         colors = [(a or b).strip() for a, b in stops if (a or b).strip()]
         if colors:
             # Pick middle/light stop so cards stay crisp light tints rather than solid black
             grad_map[gid] = colors[len(colors) // 2]
+
+    # Resolve Inkscape xlink:href / href gradient inheritance chains
+    for _ in range(6):
+        progressed = False
+        for gid, parent in grad_refs.items():
+            if gid not in grad_map and parent in grad_map:
+                grad_map[gid] = grad_map[parent]
+                progressed = True
+        if not progressed:
+            break
 
     if not grad_map:
         return svg_text
@@ -581,15 +628,28 @@ def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
     def _repl_tag(m: re.Match[str]) -> str:
         tag = m.group(0)
         df = re.search(r'\bdata-fill="([^"]+)"', tag)
-        def _sub_url(um: re.Match[str]) -> str:
-            gid = um.group(1).strip()
-            if df and df.group(1).strip().startswith("#"):
-                return f'fill="{df.group(1).strip()}"'
-            col = grad_map.get(gid)
-            return f'fill="{col}"' if col else um.group(0)
-        return re.sub(r'\bfill="url\(#([^)]+)\)"', _sub_url, tag)
 
-    return re.sub(r"<[^>]+fill=\"url\(#[^)]+\)\"[^>]*>", _repl_tag, svg_text)
+        def _sub_attr_url(um: re.Match[str]) -> str:
+            prop = um.group(1)
+            gid = um.group(2).strip()
+            if prop.lower() == "fill" and df and df.group(1).strip().startswith("#"):
+                return f'{prop}="{df.group(1).strip()}"'
+            col = grad_map.get(gid)
+            return f'{prop}="{col}"' if col else um.group(0)
+
+        def _sub_css_url(um: re.Match[str]) -> str:
+            prop = um.group(1)
+            gid = um.group(2).strip()
+            if prop.lower() == "fill" and df and df.group(1).strip().startswith("#"):
+                return f"{prop}:{df.group(1).strip()}"
+            col = grad_map.get(gid)
+            return f"{prop}:{col}" if col else um.group(0)
+
+        out_t = re.sub(r'\b(fill|stroke)\s*=\s*["\']url\(#([^)]+)\)["\']', _sub_attr_url, tag, flags=re.I)
+        out_t = re.sub(r'\b(fill|stroke)\s*:\s*url\(#([^)]+)\)', _sub_css_url, out_t, flags=re.I)
+        return out_t
+
+    return re.sub(r"<[^>]+url\(#[^)]+\)[^>]*>", _repl_tag, svg_text)
 
 
 def _export_pymupdf(
@@ -607,6 +667,12 @@ def _export_pymupdf(
         ver_str = str(ver).splitlines()[0][:32]
         raw_svg = svg_path.read_text(encoding="utf-8-sig", errors="replace")
         flat_svg = _normalize_legacy_svg_css_for_render(_flatten_svg_gradients_for_pymupdf(raw_svg))
+        # MuPDF re-anchors inline sibling <tspan>s (sub/superscripts lacking x=/y=) on text-anchor=middle; merge into preceding <tspan> in memory only
+        for _ in range(8):
+            merged = re.sub(r"</tspan><tspan\b(?![^>]*\b[xy]=)[^>]*>(.*?)</tspan>", r"\1</tspan>", flat_svg, flags=re.S | re.I)
+            if merged == flat_svg:
+                break
+            flat_svg = merged
         doc = fitz.open(stream=flat_svg.encode("utf-8"), filetype="svg")
         page = doc[0]
         target_w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
@@ -669,7 +735,13 @@ def _export_svg_vector_tools(
                 png_ok = True
         if pdf_path is not None:
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
-            cairosvg.svg2pdf(url=str(svg_path), write_to=str(pdf_path), output_width=w_mm * (72.0 / MM_PER_INCH), output_height=h_mm * (72.0 / MM_PER_INCH))
+            cairosvg.svg2pdf(
+                url=str(svg_path),
+                write_to=str(pdf_path),
+                dpi=72.0,
+                output_width=w_mm * (72.0 / MM_PER_INCH),
+                output_height=h_mm * (72.0 / MM_PER_INCH),
+            )
             pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
         if png_ok or pdf_ok:
             return png_ok, pdf_ok, f"cairosvg-{ver}", ""
@@ -690,8 +762,10 @@ def _export_svg_vector_tools(
                     png_ok = True
             if pdf_path is not None:
                 pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                w_pt = w_mm * (72.0 / MM_PER_INCH)
+                h_pt = h_mm * (72.0 / MM_PER_INCH)
                 subprocess.run(
-                    [rsvg, "-f", "pdf", "-o", str(pdf_path), str(svg_path)],
+                    [rsvg, "-f", "pdf", "-w", f"{w_pt:.2f}", "-h", f"{h_pt:.2f}", "-a", "-o", str(pdf_path), str(svg_path)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
                 )
                 pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
@@ -830,18 +904,18 @@ def _export_matplotlib(
                 cpal = catalyst_palette_for_group(g.spec.label, g_idx)
                 ax.add_patch(FancyBboxPatch(
                     (r.x, r.y), r.w, r.h, boxstyle="round,pad=0,rounding_size=6.5",
-                    facecolor=cpal["bg"], alpha=0.78, edgecolor=cpal["line"],
+                    facecolor=cpal.get("bg", cpal.get("base", "#F4F8FC")), alpha=0.78, edgecolor=cpal.get("line", g.stroke),
                     linewidth=0.68 * fs, linestyle="--", zorder=1,
                 ))
                 y_surf = r.y2 - 11.2
-                ax.plot([r.x + 2.5, r.x2 - 2.5], [y_surf, y_surf], color=cpal["line"], linewidth=0.72 * fs, zorder=2)
+                ax.plot([r.x + 2.5, r.x2 - 2.5], [y_surf, y_surf], color=cpal.get("line", g.stroke), linewidth=0.72 * fs, zorder=2)
                 cx_a = r.x + 5.0
                 while cx_a <= r.x2 - 5.0:
-                    ax.add_patch(Circle((cx_a, y_surf + 3.2), radius=2.1, facecolor=cpal["mid"], edgecolor=cpal["stroke"], linewidth=0.50 * fs, zorder=2))
+                    ax.add_patch(Circle((cx_a, y_surf + 3.2), radius=2.1, facecolor=cpal.get("mid", g.fill), edgecolor=cpal.get("stroke", g.stroke), linewidth=0.50 * fs, zorder=2))
                     if cx_a + 2.8 <= r.x2 - 6.5:
-                        ax.add_patch(Circle((cx_a + 2.8, y_surf + 7.6), radius=2.1, facecolor=cpal["mid"], edgecolor=cpal["stroke"], linewidth=0.50 * fs, alpha=0.88, zorder=2))
+                        ax.add_patch(Circle((cx_a + 2.8, y_surf + 7.6), radius=2.1, facecolor=cpal.get("mid", g.fill), edgecolor=cpal.get("stroke", g.stroke), linewidth=0.50 * fs, alpha=0.88, zorder=2))
                     cx_a += 5.6
-                hdr_col = cpal["hdr"]
+                hdr_col = cpal.get("hdr", g.header_text)
             else:
                 ax.add_patch(FancyBboxPatch(
                     (r.x, r.y), r.w, r.h,
@@ -1472,6 +1546,10 @@ def export_figure(
             return False
         if require_embedded and (not m.get("fonts") or m.get("unembedded_fonts")):
             return False
+        pdf_w = m.get("width_mm")
+        if w_mm > 20.0 and isinstance(pdf_w, (int, float)) and pdf_w > 0:
+            if abs(float(pdf_w) - w_mm) > max(8.0, 0.14 * w_mm):
+                return False
         return True
 
     # Route 1: Chromium (Playwright) - handles PNG, vector PDF, AND VE5 DOM audit in ONE browser launch
@@ -1705,9 +1783,17 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
     try:
         from PIL import Image, ImageDraw  # type: ignore
 
+        def _to_white_rgb(im_obj: Any) -> Any:
+            if im_obj.mode in ("RGBA", "LA") or (im_obj.mode == "P" and "transparency" in im_obj.info):
+                rgba = im_obj.convert("RGBA")
+                bg_w = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                bg_w.paste(rgba, mask=rgba.split()[-1])
+                return bg_w.convert("RGB")
+            return im_obj.convert("RGB")
+
         with Image.open(before_png) as b_im, Image.open(after_png) as a_im:
-            b_rgb = b_im.convert("RGB")
-            a_rgb = a_im.convert("RGB")
+            b_rgb = _to_white_rgb(b_im)
+            a_rgb = _to_white_rgb(a_im)
             # Normalize BOTH before and after images to the exact same visual width (even if v1 preview is 150 DPI vs v2 300 DPI)
             target_w = min(1000, max(b_rgb.width, a_rgb.width))
             if b_rgb.width != target_w and b_rgb.width > 0:
@@ -1863,21 +1949,21 @@ def export_verified_before_after(
     b_p, b_rt, a_p, a_rt = _render_pair(attempt_dis_match, use_existing_after=True)
     reexported = False
 
-    def _audit_pair(bp: Optional[Path], brt: str, ap: Optional[Path], art: str) -> dict[str, Any]:
+    def _audit_pair(bp: Optional[Path], brt: str, ap: Optional[Path], art: str, dest_png: Path) -> dict[str, Any]:
         if bp is None or ap is None or not bp.is_file() or not ap.is_file():
             return {
                 "ok": False, "before_route": brt, "after_route": art,
                 "same_renderer": False, "changed_pixel_frac": 1.0, "lum_shift": 255.0,
                 "reexported": reexported, "reason": "missing BEFORE or AFTER preview PNG",
             }
-        made = make_before_after_png(bp, ap, out_png, dpi=dpi)
+        made = make_before_after_png(bp, ap, dest_png, dpi=dpi)
         if not made:
             return {
                 "ok": False, "before_route": brt, "after_route": art,
                 "same_renderer": (brt == art and brt != "none"), "changed_pixel_frac": 1.0, "lum_shift": 255.0,
                 "reexported": reexported, "reason": "make_before_after_png failed",
             }
-        ba_m = measure_before_after_png(out_png)
+        ba_m = measure_before_after_png(dest_png)
         cmp_m = compare_before_after_halves(bp, ap)
         same_r = bool(brt == art and brt != "none")
         reasons: list[str] = []
@@ -1900,21 +1986,33 @@ def export_verified_before_after(
             "reason": "; ".join(reasons),
         }
 
-    audit = _audit_pair(b_p, b_rt, a_p, a_rt)
+    audit = _audit_pair(b_p, b_rt, a_p, a_rt, out_png)
 
-    # Attempt 2 (auto preview re-export on distortion / renderer mismatch — NEVER modifies verified SVGs!)
+    # Attempt 2 (auto preview re-export to temp file — NEVER overwrites a valid Attempt 1 PNG with a failed degraded retry!)
     if not audit["ok"]:
         reexported = True
         retry_plans = [dis_base | {"pymupdf"}, dis_base | {"chromium"}] if "chromium" not in dis_base else [dis_base]
-        for retry_dis in retry_plans:
-            b2, br2, a2, ar2 = _render_pair(retry_dis, use_existing_after=False)
-            cand = _audit_pair(b2, br2, a2, ar2)
-            if cand["ok"]:
-                if collect_before_dom and captured_before_dom[0] is not None:
-                    cand["_before_dom_audit"] = captured_before_dom[0]
-                return cand
-            if cand["same_renderer"] and not audit["same_renderer"]:
-                audit = cand
+        cand_png = out_png.with_suffix(".retry.png")
+        try:
+            for retry_dis in retry_plans:
+                b2, br2, a2, ar2 = _render_pair(retry_dis, use_existing_after=False)
+                cand = _audit_pair(b2, br2, a2, ar2, cand_png)
+                if cand["ok"]:
+                    if cand_png.is_file():
+                        os.replace(cand_png, out_png)
+                    if collect_before_dom and captured_before_dom[0] is not None:
+                        cand["_before_dom_audit"] = captured_before_dom[0]
+                    return cand
+                if cand["same_renderer"] and not audit["same_renderer"] and max(float(cand.get("left_black", 0.0)), float(cand.get("right_black", 0.0))) < 0.45:
+                    if cand_png.is_file():
+                        os.replace(cand_png, out_png)
+                    audit = cand
+        finally:
+            if cand_png.is_file():
+                try:
+                    cand_png.unlink()
+                except Exception:
+                    pass
         audit["reexported"] = True
     if collect_before_dom and captured_before_dom[0] is not None:
         audit["_before_dom_audit"] = captured_before_dom[0]

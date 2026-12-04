@@ -178,8 +178,14 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
         c_d9, _ = build_compliance_checks(svg_info=measure_svg(svg_d9), png_info=None, pdf_info=None, requested_formats=["svg"], format_paths={"svg": svg_d9})
         rec("raster_only_output", ["ED4"], {c["id"]: c["verdict"] for c in c_d9})
 
-        # 10. Font not embedded -> EX4
-        fb_pdf = export_figure(clean_svg, td / "d10", layout=layout, formats=["pdf"], disabled_routes={"chromium", "pymupdf", "matplotlib"})
+        # 10. Font not embedded -> EX4 (disable all external renderers incl. chromium_cli & svg_tools so stdlib fallback runs on Linux!)
+        fb_pdf = export_figure(
+            clean_svg,
+            td / "d10",
+            layout=layout,
+            formats=["pdf"],
+            disabled_routes={"chromium", "chromium_cli", "pymupdf", "svg_tools", "matplotlib"},
+        )
         c_d10, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=None, pdf_info=measure_pdf(fb_pdf.items["pdf"].path), layout=layout, requested_formats=["svg", "pdf"], format_paths={"svg": clean_svg, "pdf": fb_pdf.items["pdf"].path})
         rec("font_not_embedded", ["EX4"], {c["id"]: c["verdict"] for c in c_d10})
 

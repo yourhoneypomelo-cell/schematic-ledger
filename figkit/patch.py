@@ -210,9 +210,34 @@ def find_element_span(svg_text: str, elem_id: str) -> Optional[tuple[int, int, i
     return None
 
 
+def _is_linebreak_tspan_open(open_tag: str) -> bool:
+    """Return True only when a `<tspan ...>` open tag signals a genuine line break (not an inline sub/superscript!)."""
+    if re.search(r'(?<=\s)(?:x|y)\s*=\s*["\']', open_tag, flags=re.I):
+        return True
+    if re.search(r'baseline-shift\s*[:=]', open_tag, flags=re.I):
+        return False
+    m_dy = re.search(r'(?<=\s)dy\s*=\s*["\']([^"\']+)["\']', open_tag, flags=re.I)
+    if m_dy:
+        raw_dy = m_dy.group(1).strip().lower()
+        m_num = re.match(r"^[+-]?([0-9.]+)\s*(em|ex|%|px|pt)?", raw_dy)
+        if m_num:
+            val = float(m_num.group(1))
+            unit = m_num.group(2) or "px"
+            if unit in ("em", "ex"):
+                return val >= 0.80
+            if unit == "%":
+                return val >= 80.0
+            return val >= 4.0
+    return False
+
+
 def _visible_text_of_fragment(fragment: str) -> str:
-    # Insert a space between adjacent closing/opening tspan tags on distinct lines so minified SVGs stay readable
-    spaced = re.sub(r"</tspan>\s*<tspan\b", "</tspan> <tspan", fragment, flags=re.I)
+    # Insert a space ONLY between adjacent </tspan><tspan> when the next <tspan> starts a new line (keep inline CO<sub>2</sub> contiguous!)
+    def _maybe_space(m: re.Match[str]) -> str:
+        open_ts = m.group(1)
+        return ("</tspan> " + open_ts) if _is_linebreak_tspan_open(open_ts) else ("</tspan>" + open_ts)
+
+    spaced = re.sub(r"</tspan>\s*(<tspan\b[^>]*>)", _maybe_space, fragment, flags=re.I | re.S)
     inner = re.sub(r"<[^>]+>", "", spaced)
     return " ".join(_html.unescape(inner).split())
 
@@ -242,9 +267,13 @@ def _find_top_level_tspans(frag: str) -> list[tuple[int, int, int, int]]:
     return out
 
 
-def _strip_stale_text_length(tag_str: str) -> str:
-    """Remove fixed textLength/lengthAdjust from edited <text>/<tspan> open tags so lengthened labels never squish."""
-    return re.sub(r"""\s+(?:textLength|lengthAdjust)\s*=\s*(?:"[^"]*"|'[^']*')""", "", tag_str)
+def _strip_stale_text_length(tag_str: str, new_text: Optional[str] = None) -> str:
+    """Remove fixed textLength/lengthAdjust from edited <text>/<tspan> open tags and refresh Inkpad `inkpad:text`."""
+    out = re.sub(r"""\s+(?:textLength|lengthAdjust)\s*=\s*(?:"[^"]*"|'[^']*')""", "", tag_str)
+    if new_text is not None and "inkpad:text" in out:
+        esc_t = escape(new_text, {'"': "&quot;", "'": "&apos;"})
+        out = re.sub(r"""(\binkpad:text\s*=\s*)(?:"[^"]*"|'[^']*')""", lambda m: f'{m.group(1)}"{esc_t}"', out)
+    return out
 
 
 def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
@@ -253,13 +282,10 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     if top_tspans:
         n_ts = len(top_tspans)
         open_tags = [frag[st:oe] for st, oe, _, _ in top_tspans]
-        y_vals = [
-            (re.search(r'(?<=\s)y=["\']([^"\']+)["\']', ot), re.search(r'(?<=\s)dy=["\']([^"\']+)["\']', ot))
-            for ot in open_tags
-        ]
-        distinct_y = len({ym.group(1) for ym, _ in y_vals if ym}) >= 2
-        has_nonzero_dy = any(dm and re.search(r"[1-9]", dm.group(1)) for _, dm in y_vals[1:])
-        is_multiline_tspan = n_ts >= 2 and (distinct_y or has_nonzero_dy)
+        y_vals = [re.search(r'(?<=\s)y=["\']([^"\']+)["\']', ot) for ot in open_tags]
+        distinct_y = len({ym.group(1) for ym in y_vals if ym}) >= 2
+        has_linebreak_dy = any(_is_linebreak_tspan_open(ot) for ot in open_tags[1:])
+        is_multiline_tspan = n_ts >= 2 and (distinct_y or has_linebreak_dy)
 
         if "\n" in new_text or "\\n" in new_text:
             raw_lines = [ln.strip() for ln in new_text.replace("\\n", "\n").splitlines() if ln.strip()]
@@ -309,14 +335,14 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
             has_outside_txt = bool("".join(outside_parts).strip())
             if has_outside_txt:
                 first_ot = _strip_stale_text_length(open_tags[0])
-                return _strip_stale_text_length(m_outer.group(1)) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
+                return _strip_stale_text_length(m_outer.group(1), new_text=new_text) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
 
         pieces: list[str] = []
         cursor = 0
         for idx_m, (st, oe, cs, en) in enumerate(top_tspans):
             prefix_chunk = frag[cursor:st]
             if idx_m == 0:
-                prefix_chunk = _strip_stale_text_length(prefix_chunk)
+                prefix_chunk = _strip_stale_text_length(prefix_chunk, new_text=new_text)
             pieces.append(prefix_chunk)
             slot_txt = escape(line_slots[idx_m]) if idx_m < len(line_slots) else ""
             pieces.append(_strip_stale_text_length(frag[st:oe]) + slot_txt + frag[cs:en])
@@ -328,7 +354,7 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     esc_new = escape(new_text)
     m_open = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
     if m_open:
-        return _strip_stale_text_length(m_open.group(1)) + esc_new + m_open.group(3)
+        return _strip_stale_text_length(m_open.group(1), new_text=new_text) + esc_new + m_open.group(3)
     return frag
 
 
@@ -344,9 +370,9 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
     m_st = re.search(r'(?<=\s)style=(["\'])([^"\']*)\1', open_tag, flags=re.S)
     if m_st:
         style_body = m_st.group(2)
-        prop_re = re.compile(rf"(^|;\s*)({re.escape(prop_l)}\s*:\s*)([^;]*)", flags=re.I)
+        prop_re = re.compile(rf"(^\s*|;\s*)({re.escape(prop_l)}\s*:\s*)([^;]*)", flags=re.I)
         if prop_re.search(style_body):
-            new_body = prop_re.sub(lambda m: f"{m.group(1)}{m.group(2)}{value}", style_body, count=1)
+            new_body = prop_re.sub(lambda m: f"{m.group(1)}{m.group(2)}{value}", style_body)
         else:
             sep = "" if (not style_body or style_body.rstrip().endswith(";")) else ";"
             new_body = f"{style_body}{sep}{prop_l}:{value}"
@@ -586,7 +612,8 @@ def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
         elif any(item.get(k) is not None for k in ("new", "value", "to", "after", "new_text", "new_value")):
             sample_v = str(item.get("to") or item.get("new") or item.get("value") or "").strip()
             from_v = str(item.get("from") or item.get("old") or "").strip()
-            if re.fullmatch(r"#[0-9a-fA-F]{3,8}|rgb\([^)]+\)", sample_v) and (not from_v or re.fullmatch(r"#[0-9a-fA-F]{3,8}|rgb\([^)]+\)", from_v)):
+            _paint_re = r"#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|url\(#[^)]+\)|none"
+            if re.fullmatch(_paint_re, sample_v, flags=re.I) and (not from_v or re.fullmatch(_paint_re, from_v, flags=re.I)):
                 op_raw = "set_style"
                 prop = "fill"
             else:
@@ -662,9 +689,17 @@ def classify_applied_edits(
                 pk_l = _norm_css_prop_name(pk)
                 pv_s = pv.strip()
                 hit_idx = next(
-                    (idx for idx, rid, rop, rprop in req_slots if rid == eid and rop == "style" and (rprop == pk_l or rprop == "*")),
+                    (
+                        idx for idx, rid, rop, rprop in req_slots
+                        if idx not in matched_req_indices and rid == eid and rop == "style" and (rprop == pk_l or rprop == "*")
+                    ),
                     None,
                 )
+                if hit_idx is None:
+                    hit_idx = next(
+                        (idx for idx, rid, rop, rprop in req_slots if rid == eid and rop == "style" and (rprop == pk_l or rprop == "*")),
+                        None,
+                    )
                 if hit_idx is not None:
                     matched_req_indices.add(hit_idx)
                 else:
@@ -863,7 +898,9 @@ def apply_svg_patch(
                 refused.append({"line_no": op.line_no, "op": "set", "id": op.target_id, "reason": "set requires old= and new="})
                 continue
             cur_txt = _visible_text_of_fragment(frag)
-            if cur_txt != old_req.strip():
+            cur_raw_contig = " ".join(_html.unescape(re.sub(r"<[^>]+>", "", frag)).split())
+            old_norm = " ".join(old_req.split())
+            if cur_txt != old_norm and cur_raw_contig != old_norm:
                 refused.append({
                     "line_no": op.line_no, "op": "set", "id": op.target_id,
                     "reason": f"old_mismatch: expected {old_req!r}, found {cur_txt!r}",
@@ -920,7 +957,7 @@ def apply_svg_patch(
                 if _tname.lower() == "text" and "<tspan" in new_rest:
                     def _upd_tspan_open(tm: re.Match[str], _pk: str = pk_n, _pv: str = p_v) -> str:
                         ts_tag = tm.group(0)
-                        if re.search(rf"(?:^|;)\s*{re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=", ts_tag, flags=re.I):
+                        if re.search(rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=', ts_tag, flags=re.I):
                             return _update_style_in_open_tag(ts_tag, _pk, _pv)
                         return ts_tag
                     new_rest = re.sub(r"<tspan\b[^>]*>", _upd_tspan_open, new_rest, flags=re.S | re.I)
@@ -1093,7 +1130,7 @@ def build_patched_content_map(
 def rebuild_from_raster_notice(raster_path: Path, ocr_labels: list[str]) -> dict[str, Any]:
     """Explicit declaration when an edit target is raster-only and must be rebuilt as editable SVG (D9)."""
     return {
-        "mode": "rebuilt_from_raster",
+        "mode": "raster_rebuild",
         "original_path": str(raster_path),
         "original_preserved": False,
         "rebuilt_from_raster": True,
@@ -1164,13 +1201,14 @@ def _read_effective_svg_prop(el: Any, prop: str, css_classes: Optional[dict[str,
 
     def _inline_style(node: Any) -> str:
         st_raw = node.attrib.get("style", "")
+        found_v = ""
         if st_raw:
             for part in st_raw.split(";"):
                 if ":" in part:
                     k, v = part.split(":", 1)
                     if k.strip().lower() == p_low:
-                        return v.strip()
-        return ""
+                        found_v = v.strip()
+        return found_v
 
     def _class_style(node: Any) -> str:
         if not css_classes:

@@ -167,6 +167,7 @@ def _record_workorder_audit(work_dir: Path, stage: str, contract: Any) -> dict[s
         mismatch_note = "workorder SHA-256 changed across stages: " + ", ".join(
             f"{st}={v.get('sha256','')[:12]}" for st, v in sorted(stages.items()) if isinstance(v, dict) and v.get("sha256")
         )
+    first_sha = next((str(v.get("sha256")) for v in stages.values() if isinstance(v, dict) and v.get("sha256")), cur_sha)
     out = {
         "stages": stages,
         "consistent": consistent,
@@ -174,6 +175,7 @@ def _record_workorder_audit(work_dir: Path, stage: str, contract: Any) -> dict[s
         "current_stage": stage,
         "workorder_path": cur_path,
         "workorder_sha256": cur_sha,
+        "original_sha256": first_sha,
     }
     _write_json(audit_path, out)
     return out
@@ -699,7 +701,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if dt6_checks:
         dt_checks.extend(dt6_checks)
 
-    # Detect raster-rebuild mode BEFORE export so before_after.png & CP5 work end-to-end
+    # Detect raster-rebuild mode BEFORE export so before_after.png & CP5 work end-to-end (scoped to provided/ or explicit workorder)
     prev_res_path_pre = out_dir / "result.json"
     prev_case_mode_pre = ""
     if prev_res_path_pre.is_file():
@@ -709,16 +711,30 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 prev_case_mode_pre = str(prev_rr_pre.get("case_mode") or "")
         except Exception:
             pass
-    raster_originals = [
-        p for p in sorted(data_in_dir.rglob("*"))
+    prov_dir_pre = data_in_dir / "provided"
+    prov_rasters_pre = [
+        p for p in sorted(prov_dir_pre.iterdir())
         if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff")
-    ] if data_in_dir.is_dir() else []
-    svg_originals = [
-        p for p in sorted(data_in_dir.rglob("*.svg"))
-        if p.is_file()
-    ] if data_in_dir.is_dir() else []
-    orig_raster_file = raster_originals[0] if (raster_originals and not svg_originals) else None
-    if edit_record is None and (prev_case_mode_pre == "raster_rebuild" or (orig_raster_file is not None and bool(contract.workorder.get("required_edits") or contract.workorder.get("edit_request")))):
+    ] if prov_dir_pre.is_dir() else []
+    prov_svgs_pre = [
+        p for p in sorted(prov_dir_pre.iterdir())
+        if p.is_file() and p.suffix.lower() == ".svg"
+    ] if prov_dir_pre.is_dir() else []
+    orig_raster_file: Optional[Path] = None
+    if prov_rasters_pre and not prov_svgs_pre:
+        orig_raster_file = prov_rasters_pre[0]
+    elif prev_case_mode_pre == "raster_rebuild" and data_in_dir.is_dir():
+        all_rasters_pre = [
+            p for p in sorted(data_in_dir.rglob("*"))
+            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+        ]
+        if all_rasters_pre:
+            orig_raster_file = all_rasters_pre[0]
+    is_raster_rebuild_case = bool(
+        prev_case_mode_pre == "raster_rebuild"
+        or (orig_raster_file is not None and not prov_svgs_pre)
+    )
+    if edit_record is None and is_raster_rebuild_case:
         edit_record = {
             "mode": "raster_rebuild",
             "rebuilt_from_raster": True,
@@ -877,20 +893,28 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             else audit_rendered_svg_dom(svg_path, w_mm=target_width_mm, dpi=min(150, target_dpi))
         )
         if gen_dom.get("ran"):
-            g_ov = len(gen_dom.get("overlaps") or [])
+            g_ov_list = gen_dom.get("overlaps") or []
+            g_ov = len(g_ov_list)
             g_cl_list = gen_dom.get("clipped") or []
             g_cl = len(g_cl_list)
             g_severe_cl = sum(1 for c in g_cl_list if float(c.get("overflow_px") or 0.0) > 12.0)
             # Hard-fail on real text-on-text collisions (>=2) or severe (>12px) viewport clips;
             # minor 4-12px edge grazes (common under wider Linux fallback fonts) warn without forcing partial.
             ve5_gen_v = "fail" if (g_ov >= 2 or g_severe_cl >= 1) else ("warn" if (g_ov == 1 or g_cl >= 1) else "pass")
+            ov_sample = ", ".join(f"{p.get('a')}~{p.get('b')}({p.get('frac')})" for p in g_ov_list[:3])
+            cl_sample = ", ".join(f"{c.get('id') or c.get('text')}({c.get('overflow_px')}px)" for c in g_cl_list[:3])
+            ve5_obs = f"texts={gen_dom.get('text_count', 0)} overlaps={g_ov} clipped={g_cl}"
+            if ov_sample:
+                ve5_obs += f" ov=[{ov_sample}]"
+            if cl_sample:
+                ve5_obs += f" clip=[{cl_sample}]"
             ve_checks.append({
                 "id": "VE5",
                 "target": "rendered generated SVG has zero DOM text overlap or canvas/legend clip",
                 "target_source": "visual_audit",
                 "method": "chromium_dom_bbox_audit",
                 "expected": "0 overlaps, 0 canvas clips",
-                "observed": f"texts={gen_dom.get('text_count', 0)} overlaps={g_ov} clipped={g_cl}",
+                "observed": ve5_obs,
                 "verdict": ve5_gen_v,
             })
 
@@ -925,6 +949,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         }
         _write_json(out_dir / "edit_record.json", edit_record)
 
+    wo_sha_b = str(wo_audit.get("workorder_sha256") or wo_audit.get("original_sha256") or "none")
     wo1_build_chk = {
         "id": "WO1",
         "target": "workorder read across scan/build/check matches untouched original SHA-256",
@@ -932,7 +957,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         "method": "workorder_sha256_audit",
         "expected": "identical workorder SHA-256 across all stages",
         "observed": (
-            f"sha256={str(wo_audit.get('original_sha256') or 'none')[:16]} consistent={wo_audit.get('consistent', True)}"
+            f"sha256={wo_sha_b[:16]} consistent={wo_audit.get('consistent', True)}"
             if wo_audit.get("consistent", True)
             else str(wo_audit.get("mismatch_note") or "workorder hash mismatch")
         ),
@@ -1038,6 +1063,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         "rework_record": rework_rec,
         "run_record": {
             "stage": "build",
+            "case_mode": "raster_rebuild" if is_raster_rebuild_case else (prev_case_mode or "generate"),
             "elapsed_s": round(elapsed, 2),
             "report": str(report_path),
             "expected_panels": len(active_ledger.panels),
@@ -1312,23 +1338,31 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         )
         if dom_aud.get("ran"):
             orig_ov_pairs = {(p.get("a"), p.get("b")) for p in (orig_dom_aud.get("overlaps") or [])} if orig_dom_aud.get("ran") else set()
+            orig_ov_undir = orig_ov_pairs | {(b, a) for a, b in orig_ov_pairs}
             orig_cl_ids = {c.get("id") for c in (orig_dom_aud.get("clipped") or [])} if orig_dom_aud.get("ran") else set()
             ed_iss = dom_aud.get("edited_issues") or []
             ov_list = dom_aud.get("overlaps") or []
-            new_ov_n = sum(1 for p in ov_list if (p.get("a"), p.get("b")) not in orig_ov_pairs)
+            new_ov_list = [p for p in ov_list if (p.get("a"), p.get("b")) not in orig_ov_undir]
+            new_ov_n = len(new_ov_list)
             ov_n = len(ov_list)
             cl_list = dom_aud.get("clipped") or []
             cl_n = len(cl_list)
-            ed_overlaps = [x for x in ed_iss if "overlap" in x.lower()]
+            # Differential edited-overlap check: subtract pre-existing author overlaps so untouched overlaps never hard-fail VE5!
+            ed_overlaps = [
+                f"edited text overlap: {p.get('a')} vs {p.get('b')} ({float(p.get('frac') or 0):.0%})"
+                for p in new_ov_list
+                if p.get("a") in edited_ids or p.get("b") in edited_ids
+            ]
             ed_squished = [x for x in ed_iss if "squished" in x.lower()]
             ed_clips = [c for c in cl_list if c.get("id") in edited_ids and c.get("id") not in orig_cl_ids]
             severe_ed_clips = [c for c in ed_clips if float(c.get("overflow_px") or 0.0) > 40.0]
+            active_ed_iss = ed_overlaps + ed_squished + [f"edited text '{c.get('id')}' clips canvas by {c.get('overflow_px')}px" for c in ed_clips]
             # Differential BEFORE-vs-AFTER DOM audit: ignore pre-existing author overlaps/clips;
             # under strict allow_extra_edits=false, newly introduced text overlaps, stale-textLength glyph squishing,
             # and severe (>40px) clips remain hard FAIL while font-metric canvas-edge clips downgrade to WARN + human_confirmation.
             if ed_overlaps or ed_squished or new_ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
                 verdict_ve5 = "fail"
-            elif ov_n > 0 or cl_n > 0 or ed_iss:
+            elif ov_n > 0 or cl_n > 0 or active_ed_iss:
                 verdict_ve5 = "warn"
                 if strict_no_extra and ed_clips:
                     for c in ed_clips:
@@ -1343,7 +1377,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 verdict_ve5 = "pass"
             obs_ve5 = (
                 f"texts={dom_aud.get('text_count', 0)} overlaps={ov_n}(new={new_ov_n}) clipped={cl_n}"
-                + (f" edited_issues={ed_iss[:3]}" if ed_iss else "")
+                + (f" edited_issues={active_ed_iss[:3]}" if active_ed_iss else "")
                 + (" [minor clip downgraded to warn under allow_extra_edits=false]" if ve5_clip_warnings else "")
             )
             ve5_checks.append({
@@ -1356,6 +1390,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "verdict": verdict_ve5,
             })
     fn_check_p, fn_note_p = check_font_availability(str((wo.get("export") or {}).get("font") or "Arial"), work_dir / "tools.json")
+    wo_sha_p = str(wo_audit_p.get("workorder_sha256") or wo_audit_p.get("original_sha256") or "none")
     wo1_patch_chk = {
         "id": "WO1",
         "target": "workorder read across scan/patch/check matches untouched original SHA-256",
@@ -1363,7 +1398,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         "method": "workorder_sha256_audit",
         "expected": "identical workorder SHA-256 across all stages",
         "observed": (
-            f"sha256={str(wo_audit_p.get('original_sha256') or 'none')[:16]} consistent={wo_audit_p.get('consistent', True)}"
+            f"sha256={wo_sha_p[:16]} consistent={wo_audit_p.get('consistent', True)}"
             if wo_audit_p.get("consistent", True)
             else str(wo_audit_p.get("mismatch_note") or "workorder hash mismatch")
         ),
@@ -1688,7 +1723,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                             chk_tables[ds_c.id] = load_table(dp_c, sheet=ds_c.sheet, block=ds_c.block, cols=ds_c.cols)
                         except Exception:
                             pass
-                _, verified_calc_nums_c = verify_derived_values(saved_ledger, chk_tables, chk_units)
+                chk_unit_map = {u.id: u for u in chk_units}
+                _, verified_calc_nums_c = verify_derived_values(saved_ledger, chk_unit_map, chk_tables)
             ev_live = audit_ledger_evidence(saved_ledger, chk_units, verified_calc_numbers=verified_calc_nums_c)
             for ec in ev_live.compliance_checks:
                 if ec.get("verdict") == "fail":
@@ -1835,6 +1871,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
 
     # Workorder immutability check across scan/build/patch/check (WO1: always emitted so pass/fail is auditable!)
     wo1_ok_c = bool(wo_audit_c.get("consistent", True))
+    wo_sha_c = str(wo_audit_c.get("workorder_sha256") or wo_audit_c.get("original_sha256") or "none")
     live_overrides["WO1"] = {
         "id": "WO1",
         "target": "workorder read by scan, build/patch, and check matches untouched original",
@@ -1842,7 +1879,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         "method": "workorder_sha256_audit",
         "expected": "identical workorder SHA-256 across all stages",
         "observed": (
-            f"sha256={str(wo_audit_c.get('original_sha256') or 'none')[:16]} consistent=True"
+            f"sha256={wo_sha_c[:16]} consistent=True"
             if wo1_ok_c
             else str(wo_audit_c.get("mismatch_note") or "workorder hash mismatch across stages")
         ),
@@ -1975,9 +2012,10 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         lines.append("Deliverables: " + ", ".join(deliv_bits))
         er_d = res_obj.get("change_records")
         if isinstance(er_d, dict) and er_d.get("mode"):
+            er_new_v = er_d.get("after_value") if er_d.get("after_value") is not None else (er_d.get("new_value") if er_d.get("new_value") is not None else "")
             lines.append(
                 f"EditSummary: mode={er_d.get('mode')} workorder={er_d.get('workorder_completed') or er_d.get('verdict') or 'ok'} "
-                f"target={er_d.get('row_key') or er_d.get('target') or ''} new={er_d.get('new_value') or ''}".strip()
+                f"target={er_d.get('row_key') or er_d.get('target') or ''} new={er_new_v}".strip()
             )
         lines.append("READY_TO_FINISH: live disk audit, contract checks & selfcheck passed; compliance_report.json, REPORT.md & result.json are synced.")
     else:
@@ -1989,7 +2027,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
     step_c = max(0.0, time.time() - t0)
-    tail_c = f"Elapsed: {elapsed:.1f}s (step {step_c:.1f}s) | Next: {'deliver final summary immediately (optionally 1 read_image check of figure.png if supported; if image reading fails, stop and finish with zero extra scripts)' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}"
+    tail_c = f"Elapsed: {elapsed:.1f}s (step {step_c:.1f}s) | Next: {'inspect figure.png (and before_after.png) once if an image-reading tool is available and fix any remaining visual/scientific defect, otherwise deliver final summary now (no extra scripts)' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}"
     print("\n".join(lines[:39] + [tail_c]))
     return 0 if ready else 2
 

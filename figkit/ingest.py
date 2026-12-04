@@ -1044,17 +1044,20 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             txt_idx += 1
             units.extend(extract_text_units(p, pref, rel, kind="text"))
 
-    # OCR standalone raster images when tesseract is available (gives citable R:p1.sN units for raster rebuilds)
+    # OCR standalone raster images ONLY for raster-only / raster_rebuild cases (avoids +80s latency on PDF cases!)
     tess_info_r = (tools.get("cli_tools") or {}).get("tesseract") or {}
-    if inventory["rasters"] and tess_info_r.get("available"):
+    provided_rasters = [r for r in inventory["rasters"] if r.lower().startswith("provided/") or "/provided/" in r.lower()]
+    is_raster_case = (not inventory["svgs"]) and (bool(provided_rasters) or (not inventory["pdfs"] and not inventory["texts"]))
+    if is_raster_case and inventory["rasters"] and tess_info_r.get("available"):
         tess_bin_r = str(tess_info_r.get("path") or "tesseract")
-        for r_idx, rel in enumerate(inventory["rasters"][:4]):
+        ocr_targets = provided_rasters[:2] if provided_rasters else inventory["rasters"][:2]
+        for r_idx, rel in enumerate(ocr_targets):
             r_pref = "R" if r_idx == 0 else f"R{r_idx + 1}"
             try:
                 proc_r = subprocess.run(
                     [tess_bin_r, str(input_dir / rel), "stdout"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=20.0, check=False,
+                    timeout=10.0, check=False,
                 )
                 if proc_r.returncode == 0 and proc_r.stdout.strip():
                     for s_i, sent in enumerate(split_sentences(proc_r.stdout), 1):

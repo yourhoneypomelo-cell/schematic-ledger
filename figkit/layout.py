@@ -373,6 +373,17 @@ def wrap_node_label(
     max_w: float,
 ) -> list[str]:
     """Wrap a node label cleanly, matching svgout (line 0 title_font bold, lines 1+ detail_font regular)."""
+    if "\n" in label:
+        raw_parts = [" ".join(p.split()) for p in label.splitlines()]
+        raw_parts = [p for p in raw_parts if p]
+        if len(raw_parts) >= 2:
+            out_lines: list[str] = []
+            for p_idx, part in enumerate(raw_parts):
+                fs = title_font if p_idx == 0 else detail_font
+                is_b = (p_idx == 0)
+                seg_l = _wrap_segment(part, fs, max_w, bold=is_b, cont_font_size=detail_font, cont_bold=False)
+                out_lines.extend(seg_l or [part])
+            return out_lines or [""]
     clean = " ".join(label.split())
     if not clean:
         return [""]
@@ -402,6 +413,14 @@ def wrap_node_label(
 
 
 def wrap_plain_text(text: str, font_size: float, max_w: float, bold: bool = False) -> list[str]:
+    if "\n" in text:
+        raw_parts = [" ".join(p.split()) for p in text.splitlines()]
+        raw_parts = [p for p in raw_parts if p]
+        if len(raw_parts) >= 2:
+            out: list[str] = []
+            for part in raw_parts:
+                out.extend(_wrap_segment(part, font_size, max_w, bold=bold))
+            return out
     clean = " ".join(text.split())
     if not clean:
         return []
@@ -818,12 +837,18 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
         val = ed.value
         reason = ed.params.get("reason") or f"workorder edit {act} on {tgt}"
 
+        def _merge_ed_sources(obj: Any) -> None:
+            for sid in ed.sources:
+                if sid and sid not in obj.sources:
+                    obj.sources.append(sid)
+
         if act in ("rename", "set", "set_label"):
             found = False
             for n in v2.nodes:
                 if n.id == tgt:
                     before = n.label
                     n.label = val
+                    _merge_ed_sources(n)
                     allowed_ids.update({
                         f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}",
                         f"box-node-{tgt}", f"shape-node-{tgt}", f"icon-node-{tgt}",
@@ -839,6 +864,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     if g.id == tgt:
                         before = g.label
                         g.label = val
+                        _merge_ed_sources(g)
                         allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
                         edit_log.append({
                             "line_no": ed.line_no, "action": act, "target": tgt,
@@ -851,6 +877,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.color or "default"
                     n.color = val
+                    _merge_ed_sources(n)
                     allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"accent-node-{tgt}", f"grad-node-{tgt}", f"icon-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
@@ -862,6 +889,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.ntype
                     n.ntype = val
+                    _merge_ed_sources(n)
                     allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"grad-node-{tgt}", f"icon-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
@@ -873,6 +901,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if e.id == tgt:
                     before = e.label or e.verb
                     e.label = val
+                    _merge_ed_sources(e)
                     allowed_ids.update({f"rel-{tgt}", f"lbl-rel-{tgt}", f"text-rel-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
@@ -908,6 +937,7 @@ def layout_figure(
     target_max_height_mm: Optional[float] = None,
     target_min_font_pt: float = 6.0,
     _compact_level: int = 0,
+    _h_compact_level: int = 0,
 ) -> FigureLayout:
     """Compute a complete, deterministic FigureLayout from a parsed Ledger."""
     fig = ledger.figure
@@ -916,6 +946,7 @@ def layout_figure(
     base_width_mm = fig.width_mm if fig.width_mm else SIZE_WIDTH_MM.get(fig.size, 180.0)
     is_narrow = base_width_mm <= 105.0
     v_scale = 1.0 if _compact_level == 0 else (0.76 if _compact_level == 1 else 0.56)
+    h_scale = 1.0 if _h_compact_level == 0 else (0.72 if _h_compact_level == 1 else 0.52)
 
     # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
     # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
@@ -966,7 +997,7 @@ def layout_figure(
         cursor_y += 14.0
 
     # Reserve horizontal gutter space on left & right of grid for bypass corridors
-    corridor_pad_x = 12.0 if is_narrow else 14.0
+    corridor_pad_x = (12.0 if is_narrow else 14.0) * (1.0 if _h_compact_level == 0 else (0.70 if _h_compact_level == 1 else 0.48))
     grid_usable_w = max(120.0, usable_w - 2.0 * corridor_pad_x)
 
     # 2. Compute column widths, node wrapping, and row heights
@@ -1039,15 +1070,15 @@ def layout_figure(
     elif n_rows > 0 and n_cols > 0:
         # Compute generous per-column gap (extra clearance for inter-group borders, horizontal edge labels,
         # parallel horizontal edges, and structure-stack side carrier arrows — P2/P4/P14)
-        base_col_gap = 22.0 if (is_narrow or n_cols >= 4) else (28.0 if kind == "workflow" else 34.0)
+        base_col_gap = (22.0 if (is_narrow or n_cols >= 4) else (28.0 if kind == "workflow" else 34.0)) * h_scale
         col_gaps: list[float] = []
         for c in range(n_cols - 1):
             g_left = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c and n.group}
             g_right = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c + 1 and n.group}
             if g_left != g_right and g_left and g_right:
-                extra = 30.0  # Both sides are in distinct groups (each pads 11 pt outward + clear gutter)
+                extra = 30.0 * h_scale  # Both sides are in distinct groups (each pads 11 pt outward + clear gutter)
             elif g_left != g_right and (g_left or g_right):
-                extra = 22.0  # One side is grouped (11 pt pad + clear gutter)
+                extra = 22.0 * h_scale  # One side is grouped (11 pt pad + clear gutter)
             else:
                 extra = 0.0
             # Structure stacks route vertical carrier arrows along the right side of col c
@@ -1058,13 +1089,13 @@ def layout_figure(
                     for e in ledger.edges
                 )
                 if has_same_col_edges:
-                    extra = max(extra, 48.0)
+                    extra = max(extra, 48.0 * h_scale)
             # Ensure horizontal edges between col c and c+1 have room for their true wrapped pill width (P14/P15)
             lbl_need = 0.0
             horiz_pair_counts: dict[int, int] = {}
             if n_cols <= 5:
-                max_lbl_gap = 92.0 if n_cols >= 4 else 104.0
-                grp_pad_bonus = 20.0 if (g_left != g_right and g_left and g_right) else (13.0 if (g_left != g_right and (g_left or g_right)) else 0.0)
+                max_lbl_gap = (92.0 if n_cols >= 4 else 104.0) * h_scale
+                grp_pad_bonus = (20.0 if (g_left != g_right and g_left and g_right) else (13.0 if (g_left != g_right and (g_left or g_right)) else 0.0)) * h_scale
                 for e in ledger.edges:
                     if e.src in grid_pos and e.dst in grid_pos:
                         sr, sc = grid_pos[e.src]
@@ -1075,15 +1106,16 @@ def layout_figure(
                             if et:
                                 words_e = et.split()
                                 w_floor = max((measure_text_pt(w, edge_font) for w in words_e), default=20.0) + 1.5
-                                w_lines = wrap_plain_text(et, edge_font, max(56.0, w_floor), bold=False)
+                                w_lines = wrap_plain_text(et, edge_font, max(56.0 * h_scale, w_floor), bold=False)
                                 pill_w = max((measure_text_pt(ln, edge_font) for ln in w_lines), default=20.0) + 6.5
-                                lw_est = min(max_lbl_gap, pill_w + 13.5 + grp_pad_bonus)
+                                lw_est = min(max_lbl_gap, pill_w + 13.5 * h_scale + grp_pad_bonus)
                                 lbl_need = max(lbl_need, lw_est)
                 if any(cnt >= 2 for cnt in horiz_pair_counts.values()):
-                    lbl_need = max(lbl_need, 74.0)
+                    lbl_need = max(lbl_need, 74.0 * h_scale)
             col_gaps.append(max(base_col_gap + extra, lbl_need))
         total_col_gaps = sum(col_gaps)
-        avail_for_cols = max(68.0 * n_cols, grid_usable_w - total_col_gaps)
+        min_col_slot = 54.0 if _h_compact_level >= 2 else (60.0 if _h_compact_level == 1 else 68.0)
+        avail_for_cols = max(min_col_slot * n_cols, grid_usable_w - total_col_gaps)
 
         # Estimate label width demand per column (including vector icon clearance so NO single
         # scientific word is ever split mid-word, and single-col group headers avoid 3-line wrapping!)
@@ -1150,9 +1182,9 @@ def layout_figure(
             slack_sum = sum(slack) or 1.0
             col_widths = [col_widths[c] - excess * (slack[c] / slack_sum) for c in range(n_cols)]
         # Clamp widths cleanly so cards aren't over-stretched and side bypass corridors + labels stay inside width_mm
-        max_card_w = 152.0 if (not is_narrow and n_cols >= 3) else (174.0 if not is_narrow else 138.0)
+        max_card_w = (152.0 if (not is_narrow and n_cols >= 3) else (174.0 if not is_narrow else 138.0)) * (1.0 if _h_compact_level == 0 else (0.86 if _h_compact_level == 1 else 0.76))
         if kind == "structure":
-            max_card_w = 156.0 if not is_narrow else 130.0
+            max_card_w = (156.0 if not is_narrow else 130.0) * (1.0 if _h_compact_level == 0 else 0.88)
         col_widths = [max(col_min_word[c], min(col_widths[c], max_card_w)) for c in range(n_cols)]
 
         # Center the grid horizontally inside usable_w
@@ -1673,6 +1705,47 @@ def layout_figure(
         legend_font_size=legend_font,
     )
 
+    # Width-aware horizontal compaction when spacing bloat widens SVG past target width_mm and shrinks printed font < LY6 floor (D25-10)
+    if (
+        _compact_level == 0
+        and _h_compact_level == 0
+        and not locked_positions
+        and result.width_mm > base_width_mm * 1.04
+    ):
+        eff_scale_w = base_width_mm / max(1.0, result.width_mm)
+        cur_printed_f = result.metrics.min_font_pt * eff_scale_w
+        f_target = float(target_min_font_pt or 6.0)
+        if cur_printed_f < f_target + 0.05:
+            best_w = result
+            best_pf = cur_printed_f
+            for hlvl in (1, 2):
+                cand = layout_figure(
+                    ledger,
+                    locked_positions=None,
+                    locked_canvas_w=locked_canvas_w,
+                    locked_schematic_y2=locked_schematic_y2,
+                    target_max_height_mm=target_max_height_mm,
+                    target_min_font_pt=target_min_font_pt,
+                    _compact_level=0,
+                    _h_compact_level=hlvl,
+                )
+                c_scale_w = base_width_mm / max(1.0, cand.width_mm)
+                c_pf = cand.metrics.min_font_pt * c_scale_w
+                c_clean = (
+                    cand.metrics.node_overlaps <= best_w.metrics.node_overlaps
+                    and cand.metrics.group_overlaps <= best_w.metrics.group_overlaps
+                    and cand.metrics.label_overlaps <= best_w.metrics.label_overlaps
+                    and cand.metrics.label_node_overlaps <= best_w.metrics.label_node_overlaps
+                    and cand.metrics.edges_through_nodes <= best_w.metrics.edges_through_nodes
+                    and cand.metrics.bounds_violations <= best_w.metrics.bounds_violations
+                )
+                if c_clean and c_pf > best_pf + 0.05:
+                    best_w = cand
+                    best_pf = c_pf
+                    if best_pf >= f_target + 0.05 and best_w.width_mm <= base_width_mm * 1.06:
+                        break
+            result = best_w
+
     # Height-aware vertical compaction when explicit journal/workorder target_max_height_mm is exceeded
     if (
         _compact_level == 0
@@ -1695,6 +1768,7 @@ def layout_figure(
                     target_max_height_mm=None,
                     target_min_font_pt=target_min_font_pt,
                     _compact_level=lvl,
+                    _h_compact_level=_h_compact_level,
                 )
                 c_scale = base_width_mm / max(1.0, cand.width_mm)
                 c_h = cand.height_mm * c_scale
@@ -2824,7 +2898,8 @@ def _place_edge_labels(
                     continue
                 is_horiz = abs(b[1] - a[1]) <= abs(b[0] - a[0])
                 can_straddle = seg_len >= ((lw if is_horiz else lh) + 14.0)
-                allow_vertical_pill = (not is_horiz) and (len(lines) == 1) and (seg_len >= max(70.0, lw + 22.0))
+                # Never rotate CJK/Chinese labels sideways (+90 deg is for long ASCII vertical corridors only, P15/P16/D25-20)
+                allow_vertical_pill = (not is_horiz) and (not _has_cjk(pe.label_text)) and (len(lines) == 1) and (seg_len >= max(70.0, lw + 22.0))
 
                 # Build orientation passes: on long vertical segments try sleek rotated +90 deg (top-to-bottom) pills FIRST (P15/P16)
                 orient_passes: list[tuple[bool, float, float, list[tuple[float, float]]]] = []
@@ -2866,6 +2941,10 @@ def _place_edge_labels(
                         (-10.0, -lh * 0.5 - 2.6),
                         (10.0, lh * 0.5 + 2.6),
                         (-10.0, lh * 0.5 + 2.6),
+                        (0.0, -lh * 0.5 - 21.0),
+                        (0.0, lh * 0.5 + 21.0),
+                        (0.0, -lh * 0.5 - 27.5),
+                        (0.0, lh * 0.5 + 27.5),
                     ]
                 else:
                     h_shifts = [
@@ -2878,6 +2957,10 @@ def _place_edge_labels(
                         (-lw * 0.5 - 9.5, 0.0),
                         (lw * 0.5 + 13.5, 0.0),
                         (-lw * 0.5 - 13.5, 0.0),
+                        (lw * 0.5 + 19.0, 0.0),
+                        (-lw * 0.5 - 19.0, 0.0),
+                        (lw * 0.5 + 25.0, 0.0),
+                        (-lw * 0.5 - 25.0, 0.0),
                         (lw * 0.5 + 3.0, -lh * 0.5 - 4.0),
                         (lw * 0.5 + 3.0, lh * 0.5 + 4.0),
                         (-lw * 0.5 - 3.0, -lh * 0.5 - 4.0),
@@ -2967,9 +3050,9 @@ def _place_edge_labels(
                                     on_wire_pen = 0.4
 
                             score = (
-                                hits_raw_node * 10000.0
-                                + hits_lbl * 8000.0
-                                + hits_other_edge * 6500.0
+                                hits_raw_node * 18000.0
+                                + hits_lbl * 12000.0
+                                + hits_other_edge * 4800.0
                                 + hits_pad_node * 2200.0
                                 + hits_hdr * 2000.0
                                 + hits_head * 1500.0
@@ -3065,8 +3148,7 @@ def _layout_legend(
         key = (e.op, is_hedged_dashed)
         if key not in used_keys:
             used_keys.append(key)
-    has_pert = any(e.basis == "perturbation" for e in ledger.edges)
-    if not used_keys and not has_pert:
+    if not used_keys:
         return None, []
 
     entries: list[tuple[str, str, str, str, str]] = []
@@ -3077,8 +3159,6 @@ def _layout_legend(
             entries.append(("edge", op, lbl, str(st["stroke"]), "4,3"))
         else:
             entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
-    if has_pert:
-        entries.append(("note", "pert", "Perturbation-inferred relation (recorded in content_map)", "#64748B", ""))
 
     pad_x = 8.0
     pad_y = 6.0

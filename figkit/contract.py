@@ -315,11 +315,19 @@ def mirror_contract_deliverables(
 
 
 def _prioritize_checks(checks: list[Any], limit: int) -> list[Any]:
-    """Keep all fail/warn/not_run checks first before slicing pass checks under size cap."""
+    """Keep all fail/warn/not_run checks AND CT1-CT3 contract checks first before slicing pass checks under size cap."""
     if len(checks) <= limit:
         return checks
-    priority = [c for c in checks if isinstance(c, dict) and c.get("verdict") != "pass"]
-    passing = [c for c in checks if not (isinstance(c, dict) and c.get("verdict") != "pass")]
+    non_pass = [c for c in checks if isinstance(c, dict) and c.get("verdict") != "pass"]
+    ct_pass = [
+        c for c in checks
+        if isinstance(c, dict) and c.get("verdict") == "pass" and str(c.get("id", "")) in ("CT1", "CT2", "CT3")
+    ]
+    priority = non_pass + ct_pass
+    passing = [
+        c for c in checks
+        if not (isinstance(c, dict) and (c.get("verdict") != "pass" or str(c.get("id", "")) in ("CT1", "CT2", "CT3")))
+    ]
     if len(priority) >= limit:
         return priority[:limit]
     return priority + passing[: limit - len(priority)]

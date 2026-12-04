@@ -811,12 +811,14 @@ def build_compliance_checks(
     requested_color_mode: str = "RGB",
     target_dpi: int = 300,
     target_width_mm: Optional[float] = None,
+    target_max_height_mm: Optional[float] = None,
     target_min_font_pt: float = 5.0,
     target_min_stroke_pt: float = 0.5,
     target_source: str = "default",
     format_paths: Optional[dict[str, Path]] = None,
     png_degraded: bool = False,
     pdf_degraded: bool = False,
+    orig_duplicate_ids: Optional[set[str]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Optional[bool]]]]:
     """Produce structured LY1-LY7, ED1-ED4, EX1-EX7 compliance checks and per-element export_check."""
     checks: list[dict[str, Any]] = []
@@ -831,6 +833,7 @@ def build_compliance_checks(
             and m.group_overlaps == 0
             and m.label_overlaps == 0
             and m.label_node_overlaps == 0
+            and m.label_group_border_overlaps == 0
             and m.label_other_edge_crossings <= 1
         )
         ly1_verdict = (
@@ -862,11 +865,13 @@ def build_compliance_checks(
             "observed": f"edges_through_nodes={m.edges_through_nodes}",
             "verdict": "pass" if m.edges_through_nodes == 0 else "fail",
         })
+        ly4_hard_cap = max(14, len(layout.edges) + 2)
+        ly4_verdict = "pass" if m.edge_crossings <= 2 else ("fail" if m.edge_crossings > ly4_hard_cap else "warn")
         checks.append({
-            "id": "LY4", "target": "minimal edge crossings", "target_source": target_source,
-            "method": "segment_crossing_count", "expected": "<=2 crossings",
+            "id": "LY4", "target": "minimal edge crossings (no pathological wire spaghetti)", "target_source": target_source,
+            "method": "segment_crossing_count", "expected": f"<=2 ideal, <={ly4_hard_cap} hard cap",
             "observed": f"edge_crossings={m.edge_crossings}",
-            "verdict": "pass" if m.edge_crossings <= 2 else "warn",
+            "verdict": ly4_verdict,
         })
         checks.append({
             "id": "LY5", "target": "all elements inside canvas bounds", "target_source": target_source,
@@ -960,11 +965,23 @@ def build_compliance_checks(
             "observed": f"{svg_info['live_text_count']} live <text> elements",
             "verdict": "pass" if svg_info["live_text_count"] >= 1 else "fail",
         })
+        dup_list = list(svg_info.get("duplicate_ids") or [])
+        orig_dups = set(orig_duplicate_ids or ())
+        new_dups = [d for d in dup_list if d not in orig_dups]
+        if svg_info["unique_ids"]:
+            ed2_verdict = "pass"
+            ed2_obs = "unique"
+        elif orig_dups and not new_dups:
+            ed2_verdict = "warn"
+            ed2_obs = f"0 new duplicates (pre-existing untouched author duplicates={dup_list[:5]})"
+        else:
+            ed2_verdict = "fail"
+            ed2_obs = f"duplicates={new_dups[:5] if new_dups else dup_list[:5]}"
         checks.append({
             "id": "ED2", "target": "unique element IDs", "target_source": target_source,
             "method": "svg_xml_parse", "expected": "0 duplicate IDs",
-            "observed": "unique" if svg_info["unique_ids"] else f"duplicates={svg_info['duplicate_ids'][:5]}",
-            "verdict": "pass" if svg_info["unique_ids"] else "fail",
+            "observed": ed2_obs,
+            "verdict": ed2_verdict,
         })
         checks.append({
             "id": "ED3", "target": "semantic SVG layers", "target_source": target_source,
@@ -1040,12 +1057,23 @@ def build_compliance_checks(
                 size_ok = size_ok and abs(ph - h_mm_ref) <= max(5.0, h_mm_ref * 0.08)
         elif w_mm_ref and h_mm_ref:
             size_ok = size_ok and abs(pw - w_mm_ref) <= max(4.0, w_mm_ref * 0.06) and abs(ph - h_mm_ref) <= max(4.0, h_mm_ref * 0.06)
+        ex3_verdict = "pass" if size_ok else "fail"
+        ex3_obs = f"{pw:.1f}x{ph:.1f} mm"
+        max_h_lim = float(target_max_height_mm) if (target_max_height_mm and target_max_height_mm > 20.0) else (247.0 if (target_width_mm and target_width_mm >= 140.0) else None)
+        if max_h_lim is not None and ph > max_h_lim:
+            ex3_obs += f" (exceeds max_height {max_h_lim:.0f} mm)"
+            # Strict fail whenever explicit workorder/journal max_height_mm is exceeded by > 2 mm,
+            # or default double-column 247 mm is exceeded by > 15%
+            if (target_max_height_mm and ph > max_h_lim + 2.0) or ph > max_h_lim * 1.15:
+                ex3_verdict = "fail"
+            elif ex3_verdict == "pass":
+                ex3_verdict = "warn"
         checks.append({
-            "id": "EX3", "target": "PDF page dimensions match workorder/figure width", "target_source": target_source,
+            "id": "EX3", "target": "PDF page dimensions match workorder/journal width & max height", "target_source": target_source,
             "method": f"pdf_mediabox({pdf_info.get('inspector')})",
             "expected": f"{w_mm_ref:.1f}x{h_mm_ref:.1f} mm" if (w_mm_ref and h_mm_ref) else ">10x10 mm",
-            "observed": f"{pw:.1f}x{ph:.1f} mm",
-            "verdict": "pass" if size_ok else "fail",
+            "observed": ex3_obs,
+            "verdict": ex3_verdict,
         })
         unemb = pdf_info.get("unembedded_fonts") or []
         fonts_present = len(pdf_info.get("fonts") or []) > 0

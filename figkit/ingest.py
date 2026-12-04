@@ -125,9 +125,17 @@ def split_sentences(text: str) -> list[str]:
     masked = cleaned
     for ab in _ABBREVS:
         masked = masked.replace(ab, ab.replace(".", "<D>"))
-    # Handle Nature/Springer superscript citation digits directly after sentence periods
-    parts = re.split(r"(?<=[.!?。！？])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])", masked)
-    out = [p.replace("<D>", ".").strip() for p in parts if len(p.strip()) >= 12]
+    # Handle Nature/Springer superscript citation digits AND Chinese full-width sentence punctuation (no space after 。！？)
+    parts = re.split(
+        r"(?:(?<=[.!?])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])|(?<=[。！？])\s*)",
+        masked,
+    )
+    out: list[str] = []
+    for p in parts:
+        ps = p.replace("<D>", ".").strip()
+        min_len = 5 if re.search(r"[\u4e00-\u9fff]", ps) else 12
+        if len(ps) >= min_len:
+            out.append(ps)
     if not out and len(cleaned) >= 4:
         out = [cleaned]
     return out
@@ -504,6 +512,7 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
                         "sheet": sname,
                         "cols": blk.block_id,
                         "title": blk.title,
+                        "shared_y_label": blk.shared_y_label,
                         "rows": len(blk.rows),
                         "headers": hdr_desc,
                         "sample_keys": sample_keys,

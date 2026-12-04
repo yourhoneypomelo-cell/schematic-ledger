@@ -504,6 +504,24 @@ def _export_pymupdf(
 # Route 3: matplotlib direct vector rendering from FigureLayout (PDF/PNG/TIFF/EPS)
 # ---------------------------------------------------------------------------
 
+def mpl_font_stack(requested: str = "Arial") -> list[str]:
+    """Return universal Arial-first sans-serif stack with CJK fallback appended strictly after DejaVu Sans (P17)."""
+    req_f = (requested or "Arial").strip()
+    fam_list = [
+        "Arial",
+        "Liberation Sans",
+        "Helvetica",
+        "DejaVu Sans",
+        "Noto Sans CJK SC",
+        "WenQuanYi Zen Hei",
+        "Microsoft YaHei",
+        "SimHei",
+    ]
+    if req_f.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
+        fam_list = [req_f] + fam_list
+    return fam_list
+
+
 def _export_matplotlib(
     layout: FigureLayout,
     targets: dict[str, Path],
@@ -518,17 +536,13 @@ def _export_matplotlib(
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore
-        from matplotlib.patches import Circle, FancyBboxPatch, Polygon  # type: ignore
+        from matplotlib.patches import Circle, Ellipse, FancyBboxPatch, Polygon  # type: ignore
 
         ver = getattr(matplotlib, "__version__", "unknown")
         plt.rcParams["pdf.fonttype"] = 42  # TrueType embedded fonts!
         plt.rcParams["ps.fonttype"] = 42
         plt.rcParams["font.family"] = "sans-serif"
-        req_f = (layout.font_family or "Arial").strip()
-        fam_list = ["Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"]
-        if req_f.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
-            fam_list = [req_f] + fam_list
-        plt.rcParams["font.sans-serif"] = fam_list
+        plt.rcParams["font.sans-serif"] = mpl_font_stack(layout.font_family or "Arial")
 
         eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
         eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
@@ -543,17 +557,27 @@ def _export_matplotlib(
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
-        # 1. Groups
+        # 1. Groups (including double-border bilayer membranes)
         for g in layout.groups:
             r = g.rect
+            is_mem = getattr(g.spec, "style", "") in ("membrane", "bilayer")
             ax.add_patch(FancyBboxPatch(
                 (r.x, r.y), r.w, r.h,
                 boxstyle="round,pad=0,rounding_size=8",
-                facecolor=g.fill, edgecolor=g.stroke, linewidth=1.2 * fs, linestyle="--", zorder=1,
+                facecolor=g.fill, edgecolor=g.stroke,
+                linewidth=(1.35 if is_mem else 1.2) * fs,
+                linestyle="-" if is_mem else "--", zorder=1,
             ))
+            if is_mem and r.w > 8.0 and r.h > 8.0:
+                ax.add_patch(FancyBboxPatch(
+                    (r.x + 2.6, r.y + 2.6), r.w - 5.2, r.h - 5.2,
+                    boxstyle="round,pad=0,rounding_size=5",
+                    facecolor="none", edgecolor=g.stroke, linewidth=0.85 * fs, linestyle="-", zorder=2,
+                ))
             hr = g.header_rect
             ax.add_patch(FancyBboxPatch(
-                (hr.x + 1, hr.y + 1), max(1.0, hr.w - 2), max(1.0, hr.h - 1),
+                (hr.x + (2.6 if is_mem else 1), hr.y + (2.6 if is_mem else 1)),
+                max(1.0, hr.w - (5.2 if is_mem else 2)), max(1.0, hr.h - (2.6 if is_mem else 1)),
                 boxstyle="round,pad=0,rounding_size=4",
                 facecolor=g.header_bg, edgecolor="none", zorder=2,
             ))
@@ -565,20 +589,52 @@ def _export_matplotlib(
                 ha=ha, va="center", zorder=3,
             )
 
-        # 2. Nodes
+        # 2. Nodes (semantic shapes + PTM badges)
+        from .svgout import _PTM_BADGE_STYLES, _resolve_node_shape
         for n in layout.nodes:
             r = n.rect
-            ax.add_patch(FancyBboxPatch(
-                (r.x, r.y), r.w, r.h,
-                boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
-                facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
-            ))
+            sh = _resolve_node_shape(n)
+            if sh in ("pill", "capsule"):
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h,
+                    boxstyle=f"round,pad=0,rounding_size={min(r.h * 0.48, r.w * 0.45):.1f}",
+                    facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
+                ))
+            elif sh == "ellipse":
+                ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+            elif sh == "hexagon":
+                ch = min(9.5, r.w * 0.16, r.h * 0.46)
+                poly = [(r.x + ch, r.y), (r.x2 - ch, r.y), (r.x2, r.cy), (r.x2 - ch, r.y2), (r.x + ch, r.y2), (r.x, r.cy)]
+                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+            elif sh == "diamond":
+                poly = [(r.cx, r.y), (r.x2, r.cy), (r.cx, r.y2), (r.x, r.cy)]
+                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+            else:
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h,
+                    boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
+                    facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
+                ))
             label_str = "\n".join(n.lines)
             ax.text(
                 r.cx, r.cy, label_str,
                 fontsize=max(5.0, n.font_size * 0.92 * fs), fontweight="bold",
                 color=n.text_color, ha="center", va="center", zorder=5,
             )
+            ptm_raw = getattr(n.spec, "ptm", "")
+            if ptm_raw:
+                bx_r = r.x2 - 2.0
+                for b_txt in [b.strip() for b in ptm_raw.split(",") if b.strip()]:
+                    bf, bs, bc = _PTM_BADGE_STYLES.get(b_txt.lower(), ("#F1F5F9", "#475569", "#1E293B"))
+                    bw = max(11.0, len(b_txt) * 3.8 + 6.0)
+                    bx = bx_r - bw
+                    ax.add_patch(FancyBboxPatch(
+                        (bx, r.y - 5.5), bw, 10.6, boxstyle="round,pad=0,rounding_size=5.0",
+                        facecolor=bf, edgecolor=bs, linewidth=0.8 * fs, zorder=7,
+                    ))
+                    ax.text(bx + bw * 0.5, r.y - 0.2, b_txt, fontsize=max(4.8, 5.5 * fs),
+                            fontweight="bold", color=bc, ha="center", va="center", zorder=8)
+                    bx_r = bx - 2.5
 
         # 3. Edges + explicit heads + label pills
         for e in layout.edges:
@@ -621,8 +677,9 @@ def _export_matplotlib(
                     ha="center", va="center", rotation=-90 if e.label_vertical else 0, zorder=9,
                 )
 
-        # 4. Data panels (bar single/multi-series positive+negative, and line charts directly from bound_panels)
+        # 4. Data panels (bar, line, hbar, scatter+OLS, heatmap, box + log scale parity)
         if bound_panels:
+            from .data import _heatmap_color, _linear_ols, _quantile
             for bp in bound_panels:
                 pr = bp.panel.rect
                 ax.add_patch(FancyBboxPatch(
@@ -635,29 +692,100 @@ def _export_matplotlib(
                 pl = bp.plot_rect
                 x0, x1 = pl.x, pl.x2
                 y0, y1 = pl.y, pl.y2
-                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=1.0 * fs, zorder=5)
                 x_col = bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else "")
                 y_spec = bp.panel.spec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
                 y_cols = [c.strip() for c in y_spec.split(",") if c.strip()]
                 err_col = bp.panel.spec.err or bp.data_spec.err or ""
+                err_cols_mp = [c.strip() for c in str(err_col or "").split(",") if c.strip()]
                 rows = bp.table.rows
                 ymin_v, ymax_v = bp.y_min, bp.y_max
-                yspan = (ymax_v - ymin_v) or 1.0
+                is_log_y = (getattr(bp, "y_scale", "linear") == "log")
+                is_log_x = (getattr(bp, "x_scale", "linear") == "log")
 
                 def _ypt(val: float) -> float:
-                    return y1 - ((val - ymin_v) / yspan) * (y1 - y0)
+                    if is_log_y and ymin_v > 0 and ymax_v > ymin_v:
+                        l0, l1 = math.log10(ymin_v), math.log10(ymax_v)
+                        return y1 - ((math.log10(max(val, ymin_v)) - l0) / ((l1 - l0) or 1.0)) * (y1 - y0)
+                    return y1 - ((val - ymin_v) / ((ymax_v - ymin_v) or 1.0)) * (y1 - y0)
 
-                if ymin_v < 0 < ymax_v:
+                chart_kind = bp.panel.spec.chart.lower()
+                if chart_kind == "heatmap":
+                    n_r = max(1, len(rows))
+                    n_c = max(1, len(y_cols))
+                    cw = (x1 - x0) / n_c
+                    ch = (y1 - y0) / n_r
+                    for r_i, rw in enumerate(rows):
+                        ax.text(x0 - 4, y0 + (r_i + 0.5) * ch, str(rw.get(x_col, "")),
+                                fontsize=max(5.0, 6.0 * fs), color="#1E293B", ha="right", va="center", zorder=6)
+                        for c_i, yc in enumerate(y_cols):
+                            try:
+                                fv = float(str(rw.get(yc, "")).replace(",", ""))
+                            except ValueError:
+                                continue
+                            fc, tc = _heatmap_color(fv, ymin_v, ymax_v)
+                            ax.add_patch(FancyBboxPatch(
+                                (x0 + c_i * cw, y0 + r_i * ch), cw, ch,
+                                boxstyle="square,pad=0", facecolor=fc, edgecolor="#FFFFFF", linewidth=0.7 * fs, zorder=5,
+                            ))
+                            ax.text(x0 + (c_i + 0.5) * cw, y0 + (r_i + 0.5) * ch, f"{fv:g}",
+                                    fontsize=max(4.8, 5.8 * fs), fontweight="bold", color=tc, ha="center", va="center", zorder=6)
+                    for c_i, yc in enumerate(y_cols):
+                        ax.text(x0 + (c_i + 0.5) * cw, y1 + 8, yc, fontsize=max(5.0, 6.0 * fs),
+                                color="#1E293B", ha="center", va="top", zorder=6)
+                    continue
+
+                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=1.0 * fs, zorder=5)
+                if chart_kind == "hbar":
+                    xmin_v, xmax_v = bp.x_min, bp.x_max
+                    def _xpt(val: float) -> float:
+                        if is_log_x and xmin_v > 0 and xmax_v > xmin_v:
+                            l0, l1 = math.log10(xmin_v), math.log10(xmax_v)
+                            return x0 + ((math.log10(max(val, xmin_v)) - l0) / ((l1 - l0) or 1.0)) * (x1 - x0)
+                        return x0 + ((val - xmin_v) / ((xmax_v - xmin_v) or 1.0)) * (x1 - x0)
+                    zero_x = _xpt(xmin_v if is_log_x else max(xmin_v, 0.0))
+                    n_s = max(1, len(y_cols))
+                    slot_h = (y1 - y0) / max(1, len(rows))
+                    bh = min(22.0, (slot_h * 0.66) / n_s)
+                    for r_i, rw in enumerate(rows):
+                        klbl = str(rw.get(x_col, ""))
+                        cy = y0 + (r_i + 0.5) * slot_h
+                        ax.text(x0 - 4, cy, klbl, fontsize=max(5.0, 6.1 * fs), color="#1E293B", ha="right", va="center", zorder=6)
+                        for s_i, yc in enumerate(y_cols):
+                            try:
+                                fv = float(str(rw.get(yc, "")).replace(",", ""))
+                            except ValueError:
+                                continue
+                            vx = _xpt(fv)
+                            bx, bw = min(vx, zero_x), max(0.8, abs(vx - zero_x))
+                            by = cy - (bh * n_s) * 0.5 + s_i * bh
+                            col = bp.color_map.get(klbl if n_s == 1 else yc, "#0072B2")
+                            ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=1.2",
+                                                        facecolor=col, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5))
+                            use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
+                            if use_ec:
+                                try:
+                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
+                                except ValueError:
+                                    ev = 0.0
+                                if ev > 0:
+                                    ex1, ex2 = _xpt(max(xmin_v, fv - ev)), _xpt(min(xmax_v, fv + ev))
+                                    eyc = by + bh * 0.5
+                                    ax.plot([ex1, ex2], [eyc, eyc], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex1, ex1], [eyc - 3.0, eyc + 3.0], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex2, ex2], [eyc - 3.0, eyc + 3.0], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                    continue
+
+                if not is_log_y and ymin_v < 0 < ymax_v:
                     zy = _ypt(0.0)
                     ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.9 * fs, zorder=5)
 
-                chart_kind = bp.panel.spec.chart.lower()
                 n_m = max(1, len(rows))
                 slot = (x1 - x0) / n_m
                 if chart_kind == "line":
                     for s_i, yc in enumerate(y_cols):
                         col = bp.color_map.get(yc, "#0072B2")
                         lxs, lys = [], []
+                        use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                         for idx_m, rw in enumerate(rows):
                             try:
                                 yv = float(str(rw.get(yc, "")).replace(",", ""))
@@ -667,14 +795,90 @@ def _export_matplotlib(
                             cy = _ypt(yv)
                             lxs.append(cx)
                             lys.append(cy)
+                            if use_ec:
+                                try:
+                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
+                                except ValueError:
+                                    ev = 0.0
+                                if ev > 0:
+                                    ey1, ey2 = _ypt(min(ymax_v, yv + ev)), _ypt(max(ymin_v, yv - ev))
+                                    ax.plot([cx, cx], [ey1, ey2], color=col, linewidth=0.8 * fs, zorder=5)
+                                    ax.plot([cx - 2.8, cx + 2.8], [ey1, ey1], color=col, linewidth=0.8 * fs, zorder=5)
+                                    ax.plot([cx - 2.8, cx + 2.8], [ey2, ey2], color=col, linewidth=0.8 * fs, zorder=5)
                             if s_i == 0:
                                 ax.text(cx, y1 + 8, str(rw.get(x_col, "")), fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
                         if lxs:
                             ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker="o", markersize=3.5 * fs, zorder=6)
+                elif chart_kind == "scatter":
+                    raw_xs = []
+                    for rw in rows:
+                        try:
+                            raw_xs.append(float(str(rw.get(x_col, "")).replace(",", "")))
+                        except ValueError:
+                            raw_xs.append(None)
+                    vxs = [v for v in raw_xs if v is not None]
+                    if vxs:
+                        xlo, xhi = min(vxs), max(vxs)
+                        xsp = (xhi - xlo) or 1.0
+                        for s_i, yc in enumerate(y_cols):
+                            col = bp.color_map.get(yc, "#0072B2")
+                            sxs, sys_v = [], []
+                            for r_i, rw in enumerate(rows):
+                                xv = raw_xs[r_i]
+                                if xv is None:
+                                    continue
+                                try:
+                                    yv = float(str(rw.get(yc, "")).replace(",", ""))
+                                except ValueError:
+                                    continue
+                                px = x0 + ((xv - xlo) / xsp) * (x1 - x0)
+                                py = _ypt(yv)
+                                sxs.append(xv)
+                                sys_v.append(yv)
+                                ax.add_patch(Circle((px, py), radius=2.8, facecolor=col, edgecolor="#FFFFFF", linewidth=0.6 * fs, zorder=6))
+                            if bp.panel.spec.fit == "linear" and not is_log_y and len(sxs) >= 2:
+                                ols = _linear_ols(sxs, sys_v)
+                                if ols:
+                                    sl, ic, _ = ols
+                                    ax.plot([x0, x1], [_ypt(sl * xlo + ic), _ypt(sl * xhi + ic)],
+                                            color=col, linewidth=1.1 * fs, linestyle="--", zorder=5)
+                elif chart_kind == "box":
+                    keys_u = []
+                    for rw in rows:
+                        k = str(rw.get(x_col, "")).strip()
+                        if k and k not in keys_u:
+                            keys_u.append(k)
+                    is_rep = len(keys_u) < len(rows)
+                    slot_b = (x1 - x0) / max(1, len(keys_u))
+                    n_s = max(1, len(y_cols))
+                    bw = min(24.0, (slot_b * 0.56) / n_s)
+                    for g_i, gk in enumerate(keys_u):
+                        cx0 = x0 + (g_i + 0.5) * slot_b
+                        ax.text(cx0, y1 + 8, gk, fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
+                        for s_i, yc in enumerate(y_cols):
+                            col = bp.color_map.get(gk if n_s == 1 else yc, "#0072B2")
+                            bx = cx0 - (bw * n_s) * 0.5 + s_i * bw
+                            cx = bx + bw * 0.5
+                            if is_rep:
+                                vals = sorted(float(str(rw.get(yc, "")).replace(",", "")) for rw in rows if str(rw.get(x_col, "")).strip() == gk and str(rw.get(yc, "")).strip())
+                                if not vals:
+                                    continue
+                                yq1, yq3, ymed = _ypt(_quantile(vals, 0.25)), _ypt(_quantile(vals, 0.75)), _ypt(_quantile(vals, 0.5))
+                                ax.plot([cx, cx], [_ypt(vals[-1]), _ypt(vals[0])], color="#334155", linewidth=0.9 * fs, zorder=5)
+                                ax.add_patch(FancyBboxPatch((bx, min(yq1, yq3)), bw, max(1.5, abs(yq1 - yq3)),
+                                                            boxstyle="round,pad=0,rounding_size=1.2", facecolor=col, alpha=0.35, edgecolor=col, linewidth=1.0 * fs, zorder=6))
+                                ax.plot([bx, bx + bw], [ymed, ymed], color="#0F172A", linewidth=1.5 * fs, zorder=7)
+                            else:
+                                rw = rows[g_i]
+                                try:
+                                    yv = float(str(rw.get(yc, "")).replace(",", ""))
+                                except ValueError:
+                                    continue
+                                ax.add_patch(Circle((cx, _ypt(yv)), radius=2.7, facecolor=col, edgecolor="#FFFFFF", linewidth=0.7 * fs, zorder=7))
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(32.0, (slot * 0.62) / n_s)
-                    zero_y = _ypt(max(ymin_v, 0.0))
+                    zero_y = _ypt(ymin_v if is_log_y else max(ymin_v, 0.0))
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
@@ -695,9 +899,10 @@ def _export_matplotlib(
                                 boxstyle="round,pad=0,rounding_size=1.2",
                                 facecolor=col, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5,
                             ))
-                            if err_col and s_i == 0:
+                            use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else (err_cols_mp[0] if len(err_cols_mp) == 1 and n_s == 1 else "")
+                            if use_ec:
                                 try:
-                                    ev = float(str(rw.get(err_col, "")).replace(",", ""))
+                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
                                 except ValueError:
                                     ev = 0.0
                                 if ev > 0:

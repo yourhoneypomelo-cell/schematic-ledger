@@ -13,11 +13,11 @@
   ],
   "edges": {
     "activation": {"op": "->", "stroke": "#0F766E", "dash": ""},
-    "inhibition": {"op": "-|", "stroke": "#B91C1C", "dash": ""},
+    "inhibition": {"op": "-|", "stroke": "#C0392B", "dash": ""},
     "binding": {"op": "--", "stroke": "#475569", "dash": ""},
     "conversion": {"op": "=>", "stroke": "#1D4ED8", "dash": ""},
-    "hedged": {"op": "..>", "stroke": "#64748B", "dash": "4,3"},
-    "mutual": {"op": "<->", "stroke": "#6D28D9", "dash": ""}
+    "hedged": {"op": "..>", "stroke": "#6B7280", "dash": "4,3"},
+    "mutual": {"op": "<->", "stroke": "#0369A1", "dash": ""}
   },
   "groups": [
     {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},

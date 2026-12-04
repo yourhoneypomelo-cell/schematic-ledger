@@ -116,6 +116,29 @@ def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _load_journal_preset(preset_name: str) -> dict[str, Any]:
+    """Load target journal figure constraints from `presets/journals.json`."""
+    name = (preset_name or "").strip().lower()
+    if not name:
+        return {}
+    p_file = Path(__file__).resolve().parent / "presets" / "journals.json"
+    if not p_file.is_file():
+        return {}
+    try:
+        raw = json.loads(p_file.read_text(encoding="utf-8"))
+        presets = raw.get("presets") if isinstance(raw, dict) else None
+        if not isinstance(presets, dict):
+            return {}
+        if name in presets and isinstance(presets[name], dict):
+            return dict(presets[name])
+        for k, v in presets.items():
+            if k.lower() == name and isinstance(v, dict):
+                return dict(v)
+    except Exception:
+        pass
+    return {}
+
+
 def _record_workorder_audit(work_dir: Path, stage: str, contract: Any) -> dict[str, Any]:
     """Record exact workorder file path and SHA-256 read at each stage (scan/build/patch/check)."""
     audit_path = work_dir / "workorder_audit.json"
@@ -355,20 +378,35 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     contract = load_case_contract(in_dir)
     wo_audit = _record_workorder_audit(work_dir, "build", contract)
     wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
-    target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
+    j_preset_name = str(
+        wo_exp.get("journal_preset")
+        or wo_exp.get("journal")
+        or contract.workorder.get("journal_preset")
+        or ""
+    ).strip()
+    j_preset = _load_journal_preset(j_preset_name) if j_preset_name else {}
+    target_dpi = int(wo_exp.get("dpi") or j_preset.get("dpi_raster") or args.dpi or 300)
     target_width_mm: Optional[float] = None
-    if wo_exp.get("width_mm") is not None:
+    raw_w = wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset.get("width_mm")
+    if raw_w is not None:
         try:
-            target_width_mm = float(wo_exp["width_mm"])
+            target_width_mm = float(raw_w)
         except (TypeError, ValueError):
             target_width_mm = None
-    target_min_font_pt = float(wo_exp.get("min_font_pt") or 5.0)
-    target_min_stroke_pt = float(wo_exp.get("min_stroke_pt") or 0.5)
+    target_max_height_mm: Optional[float] = None
+    raw_mh = wo_exp.get("max_height_mm") if wo_exp.get("max_height_mm") is not None else j_preset.get("max_height_mm")
+    if raw_mh is not None:
+        try:
+            target_max_height_mm = float(raw_mh)
+        except (TypeError, ValueError):
+            target_max_height_mm = None
+    target_min_font_pt = float(wo_exp.get("min_font_pt") or j_preset.get("min_font_pt") or 5.0)
+    target_min_stroke_pt = float(wo_exp.get("min_stroke_pt") or j_preset.get("min_stroke_pt") or 0.5)
     req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
-    req_color = str(wo_exp.get("color_mode") or "RGB")
-    target_source = "workorder" if wo_exp else "default"
+    req_color = str(wo_exp.get("color_mode") or j_preset.get("color_mode") or "RGB")
+    target_source = "workorder" if wo_exp else (f"preset:{j_preset_name}" if j_preset else "default")
 
     data_in_dir = in_dir
     if not data_in_dir.is_dir() and ledger_paths:
@@ -427,17 +465,22 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         audit = audit_ledger_evidence(ledger, units, verified_calc_numbers=verified_calc_nums)
         draw_ledger = filter_drawable_ledger(ledger, audit)
         n_dropped = len(audit.dropped_group_ids) + len(audit.dropped_node_ids) + len(audit.dropped_edge_ids)
+        used_gids = {n.group for n in draw_ledger.nodes if n.group} | {
+            e.src for e in draw_ledger.edges
+        } | {e.dst for e in draw_ledger.edges}
+        empty_groups = [g.id for g in draw_ledger.groups if g.id not in used_gids]
+        rl6_obs = (
+            f"dropped groups={sorted(audit.dropped_group_ids)} nodes={sorted(audit.dropped_node_ids)} edges={sorted(audit.dropped_edge_ids)}"
+            if n_dropped > 0
+            else (f"0 dropped; empty unused groups={empty_groups} (remove or assign nodes with in=<gid>)" if empty_groups else "0 dropped")
+        )
         structural_checks.append({
             "id": "RL6",
-            "target": "zero authored groups, nodes, or edges silently dropped before rendering",
+            "target": "zero authored groups, nodes, or edges silently dropped before rendering (and zero empty unused groups)",
             "method": "authored_vs_rendered_diff",
-            "expected": "0 dropped elements",
-            "observed": (
-                "0 dropped"
-                if n_dropped == 0
-                else f"dropped groups={sorted(audit.dropped_group_ids)} nodes={sorted(audit.dropped_node_ids)} edges={sorted(audit.dropped_edge_ids)}"
-            ),
-            "verdict": "pass" if n_dropped == 0 else "fail",
+            "expected": "0 dropped elements, 0 empty groups",
+            "observed": rl6_obs,
+            "verdict": "fail" if n_dropped > 0 else ("warn" if empty_groups else "pass"),
         })
         evidence_checks = list(audit.compliance_checks)
         human_conf = list(audit.human_confirmation)
@@ -453,14 +496,11 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         dt6_c, _ = verify_derived_values(ledger, unit_map, loaded_tables)
         dt6_checks.append(dt6_c)
 
-    # Honor workorder target width_mm automatically when ledger omits width_mm=
-    if draw_ledger.figure.width_mm is None and wo_exp.get("width_mm"):
-        try:
-            draw_ledger.figure.width_mm = float(wo_exp["width_mm"])
-        except (TypeError, ValueError):
-            pass
+    # Honor workorder or journal preset target width_mm automatically when ledger omits width_mm=
+    if draw_ledger.figure.width_mm is None and target_width_mm is not None:
+        draw_ledger.figure.width_mm = float(target_width_mm)
 
-    layout_v1 = layout_figure(draw_ledger)
+    layout_v1 = layout_figure(draw_ledger, target_max_height_mm=target_max_height_mm)
     extra_panel_svgs_v1, bound_panels, data_errs = build_data_panels(
         layout_v1, input_dir=data_in_dir, work_dir=work_dir, table_overrides=loaded_tables
     )
@@ -490,6 +530,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 locked_positions=layout_v1.node_positions(),
                 locked_canvas_w=layout_v1.width_pt,
                 locked_schematic_y2=layout_v1.schematic_rect.y2,
+                target_max_height_mm=target_max_height_mm,
             )
             extra_panel_svgs_v2, bound_panels, _ = build_data_panels(
                 layout_v2, input_dir=data_in_dir, work_dir=work_dir
@@ -566,9 +607,12 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     dt5_svg_after: str = ""
     dt5_record: Optional[dict[str, Any]] = None
     if bound_panels or active_ledger.panels or data_errs:
+        raw_dl = contract.workorder.get("data_legend") or contract.workorder.get("chart_legend")
+        exp_legend = [str(x).strip() for x in raw_dl if str(x).strip()] if isinstance(raw_dl, list) and raw_dl else None
         dt_checks = verify_data_svg(
             svg_path.read_text(encoding="utf-8"),
             bound_panels,
+            expected_legend_override=exp_legend,
             declared_panel_count=len(active_ledger.panels),
             data_errors=data_errs,
         )
@@ -705,6 +749,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         requested_color_mode=req_color,
         target_dpi=target_dpi,
         target_width_mm=target_width_mm,
+        target_max_height_mm=target_max_height_mm,
         target_min_font_pt=target_min_font_pt,
         target_min_stroke_pt=target_min_stroke_pt,
         target_source=target_source,
@@ -745,10 +790,26 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if req_color.upper() == "CMYK":
         human_conf.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
 
-    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + cp_checks + [fn_check] + meas_checks
+    # Run Chromium DOM VE5 check on generated SVG too (catches live rendered overlaps/clips/legend overflow)
+    if not args.no_export and svg_path.is_file():
+        gen_dom = audit_rendered_svg_dom(svg_path, w_mm=target_width_mm, dpi=min(150, target_dpi))
+        if gen_dom.get("ran"):
+            g_ov = len(gen_dom.get("overlaps") or [])
+            g_cl = len(gen_dom.get("clipped") or [])
+            ve5_gen_v = "fail" if (g_ov >= 2 or g_cl >= 1) else ("warn" if g_ov == 1 else "pass")
+            ve_checks.append({
+                "id": "VE5",
+                "target": "rendered generated SVG has zero DOM text overlap or canvas/legend clip",
+                "target_source": "visual_audit",
+                "method": "chromium_dom_bbox_audit",
+                "expected": "0 overlaps, 0 canvas clips",
+                "observed": f"texts={gen_dom.get('text_count', 0)} overlaps={g_ov} clipped={g_cl}",
+                "verdict": ve5_gen_v,
+            })
 
-    # Preserve any missing_material recorded during `scan`
+    # Preserve any missing_material and case_mode recorded during `scan`
     scan_missing: list[dict[str, Any]] = []
+    prev_case_mode = ""
     prev_res_path = out_dir / "result.json"
     if prev_res_path.is_file():
         try:
@@ -756,8 +817,28 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+            prev_rr = prev_res.get("run_record")
+            if isinstance(prev_rr, dict):
+                prev_case_mode = str(prev_rr.get("case_mode") or "")
         except Exception:
             pass
+
+    # Honest raster-rebuild declaration when rebuilding from a raster original (D9 / DF5)
+    has_provided_raster = bool(
+        (data_in_dir / "provided").is_dir()
+        and any(p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff") for p in (data_in_dir / "provided").iterdir())
+        and not any(p.is_file() and p.suffix.lower() == ".svg" for p in (data_in_dir / "provided").iterdir())
+    )
+    if edit_record is None and (prev_case_mode == "raster_rebuild" or has_provided_raster):
+        edit_record = {
+            "mode": "raster_rebuild",
+            "rebuilt_from_raster": True,
+            "original_preserved": False,
+            "notice": "Original figure was a raster image; rebuilt as a layered editable vector SVG grounded in primary sources.",
+        }
+        _write_json(out_dir / "edit_record.json", edit_record)
+
+    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + cp_checks + [fn_check] + meas_checks
 
     exceptions = build_exceptions(
         ledger=active_ledger,
@@ -861,6 +942,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             "export_targets": {
                 "dpi": target_dpi,
                 "width_mm": target_width_mm,
+                "max_height_mm": target_max_height_mm,
                 "formats": (["svg"] if args.no_export else req_formats),
                 "require_standard_layers": True,
             },
@@ -1037,6 +1119,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
     svg_info = measure_svg(patched_svg, require_standard_layers=False)
+    orig_svg_info = measure_svg(orig_copy, require_standard_layers=False) if orig_copy.is_file() else {}
+    orig_dup_ids = set(orig_svg_info.get("duplicate_ids") or ())
     inv_after = inspect_svg(patched_svg)
     expected_labels = {t["id"]: t["text"] for t in inv_after["texts"] if t["id"] and t["text"]}
     png_info = (
@@ -1052,6 +1136,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         target_dpi=target_dpi, target_width_mm=target_width_mm,
         target_source=("workorder" if wo_exp else "default"),
         format_paths=format_paths,
+        orig_duplicate_ids=orig_dup_ids,
     )
     edit_rec_pre = edit_rec_disk
     svg_edit_audit = verify_workorder_edits_on_svg(
@@ -1086,21 +1171,28 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     if not args.no_export:
         edited_ids = {str(e.get("id") or "") for e in pres.applied if e.get("id")}
         strict_no_extra = (contract.workorder.get("allow_extra_edits") is False)
+        orig_dom_aud = audit_rendered_svg_dom(
+            orig_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
+        ) if orig_svg.is_file() else {"ran": False}
         dom_aud = audit_rendered_svg_dom(
             patched_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
         )
         if dom_aud.get("ran"):
+            orig_ov_pairs = {(p.get("a"), p.get("b")) for p in (orig_dom_aud.get("overlaps") or [])} if orig_dom_aud.get("ran") else set()
+            orig_cl_ids = {c.get("id") for c in (orig_dom_aud.get("clipped") or [])} if orig_dom_aud.get("ran") else set()
             ed_iss = dom_aud.get("edited_issues") or []
-            ov_n = len(dom_aud.get("overlaps") or [])
+            ov_list = dom_aud.get("overlaps") or []
+            new_ov_n = sum(1 for p in ov_list if (p.get("a"), p.get("b")) not in orig_ov_pairs)
+            ov_n = len(ov_list)
             cl_list = dom_aud.get("clipped") or []
             cl_n = len(cl_list)
             ed_overlaps = [x for x in ed_iss if "overlap" in x.lower()]
-            ed_clips = [c for c in cl_list if c.get("id") in edited_ids]
+            ed_clips = [c for c in cl_list if c.get("id") in edited_ids and c.get("id") not in orig_cl_ids]
             severe_ed_clips = [c for c in ed_clips if float(c.get("overflow_px") or 0.0) > 15.0]
-            # Under strict allow_extra_edits=false, text overlaps and severe (>15px) clips remain hard FAIL,
-            # while minor (<=15px) canvas-edge clips on a required text edit downgrade to WARN + human_confirmation
-            # instead of deadlocking VE5 against CP5's no-extra-edits lock.
-            if ed_overlaps or ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
+            # Differential BEFORE-vs-AFTER DOM audit: ignore pre-existing author overlaps/clips;
+            # under strict allow_extra_edits=false, newly introduced text overlaps and severe (>15px) clips
+            # remain hard FAIL while minor (<=15px) canvas-edge clips downgrade to WARN + human_confirmation.
+            if ed_overlaps or new_ov_n >= 4 or severe_ed_clips or (ed_clips and not strict_no_extra):
                 verdict_ve5 = "fail"
             elif ov_n > 0 or cl_n > 0 or ed_iss:
                 verdict_ve5 = "warn"
@@ -1116,7 +1208,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             else:
                 verdict_ve5 = "pass"
             obs_ve5 = (
-                f"texts={dom_aud.get('text_count', 0)} overlaps={ov_n} clipped={cl_n}"
+                f"texts={dom_aud.get('text_count', 0)} overlaps={ov_n}(new={new_ov_n}) clipped={cl_n}"
                 + (f" edited_issues={ed_iss[:3]}" if ed_iss else "")
                 + (" [minor clip downgraded to warn under allow_extra_edits=false]" if ve5_clip_warnings else "")
             )
@@ -1267,17 +1359,35 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     exp_targets = run_rec.get("export_targets") if isinstance(run_rec.get("export_targets"), dict) else {}
 
     wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
+    j_preset_name_c = str(
+        wo_exp.get("journal_preset")
+        or wo_exp.get("journal")
+        or contract.workorder.get("journal_preset")
+        or ""
+    ).strip()
+    j_preset_c = _load_journal_preset(j_preset_name_c) if j_preset_name_c else {}
     req_formats = [str(f).lower() for f in (exp_targets.get("formats") or wo_exp.get("formats") or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
-    target_dpi = int(exp_targets.get("dpi") or wo_exp.get("dpi") or 300)
+    target_dpi = int(exp_targets.get("dpi") or wo_exp.get("dpi") or j_preset_c.get("dpi_raster") or 300)
     target_width_mm: Optional[float] = None
-    raw_tw = exp_targets.get("width_mm") if exp_targets.get("width_mm") is not None else wo_exp.get("width_mm")
+    raw_tw = exp_targets.get("width_mm") if exp_targets.get("width_mm") is not None else (wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset_c.get("width_mm"))
     if raw_tw is not None:
         try:
             target_width_mm = float(raw_tw)
         except (TypeError, ValueError):
             target_width_mm = None
+    target_max_height_mm: Optional[float] = None
+    raw_mh_c = (
+        exp_targets.get("max_height_mm")
+        if exp_targets.get("max_height_mm") is not None
+        else (wo_exp.get("max_height_mm") if wo_exp.get("max_height_mm") is not None else j_preset_c.get("max_height_mm"))
+    )
+    if raw_mh_c is not None:
+        try:
+            target_max_height_mm = float(raw_mh_c)
+        except (TypeError, ValueError):
+            target_max_height_mm = None
     req_std_layers = bool(exp_targets.get("require_standard_layers", run_rec.get("stage") != "patch"))
     expected_panels = int(run_rec.get("expected_panels", 0) or 0)
     if expected_panels == 0:
@@ -1308,8 +1418,12 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
 
     # Always inspect figure.svg on disk (fast <20ms) + re-measure PNG/PDF whenever changed/missing/0-byte/width-target
     svg_live = measure_svg(svg_p, require_standard_layers=req_std_layers)
+    orig_svg_copy_chk = out_dir / "versions" / "original.svg"
+    orig_dup_ids_c: Optional[set[str]] = None
+    if run_rec.get("stage") == "patch" and orig_svg_copy_chk.is_file():
+        orig_dup_ids_c = set(measure_svg(orig_svg_copy_chk, require_standard_layers=False).get("duplicate_ids") or ())
     png_dirty = ("png" in req_formats) and _changed_or_uncached(png_p)
-    pdf_dirty = ("pdf" in req_formats) and (_changed_or_uncached(pdf_p) or target_width_mm is not None)
+    pdf_dirty = ("pdf" in req_formats) and (_changed_or_uncached(pdf_p) or target_width_mm is not None or target_max_height_mm is not None)
     png_live = measure_png(png_p, expected_width_mm=target_width_mm, target_dpi=target_dpi) if png_dirty else None
     pdf_live = measure_pdf(pdf_p) if pdf_dirty else None
 
@@ -1323,8 +1437,10 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         requested_formats=req_formats,
         target_dpi=target_dpi,
         target_width_mm=target_width_mm,
-        target_source=("workorder" if wo_exp else "default"),
+        target_max_height_mm=target_max_height_mm,
+        target_source=("workorder" if wo_exp else (f"preset:{j_preset_name_c}" if j_preset_c else "default")),
         format_paths=live_paths,
+        orig_duplicate_ids=orig_dup_ids_c,
     )
     for mc in meas_live:
         cid = mc["id"]
@@ -1342,12 +1458,19 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             try:
                 saved_ledger = parse_ledger_files([cand_lp])
                 if saved_ledger.edits:
-                    saved_ledger, _ = apply_ledger_edits(saved_ledger)
+                    saved_ledger, _, _ = apply_ledger_edits(saved_ledger)
                 break
             except Exception:
                 saved_ledger = None
 
-    # Live disk relation, visible-arrow & legend audit directly on saved figure.svg (RL3-RL5 + RL7)
+    # Live disk node/group/relation read-back, visible-arrow & legend audit directly on saved figure.svg (RL3-RL5 + RL7)
+    if saved_ledger is not None and svg_p.is_file() and run_rec.get("stage") != "patch":
+        try:
+            rb_live = readback_generated_svg(svg_p, saved_ledger)
+            for rbc in rb_live.get("checks") or []:
+                live_overrides[rbc["id"]] = rbc
+        except Exception:
+            pass
     for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
         live_overrides[rlc["id"]] = rlc
 
@@ -1459,6 +1582,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         svg_ed = verify_workorder_edits_on_svg(
             svg_p,
             contract.workorder,
+            original_svg_path=(orig_svg_copy if orig_svg_copy.is_file() else None),
             versions_dir=out_dir / "versions",
             edit_record=er_obj,
             ledger=saved_ledger,
@@ -1623,7 +1747,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:200]}{hint_s}")
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
-    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")
+    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'deliver final summary immediately (optionally 1 read_image check of figure.png if supported; if image reading fails, stop and finish with zero extra scripts)' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")
     print("\n".join(lines[:40]))
     return 0 if ready else 2
 

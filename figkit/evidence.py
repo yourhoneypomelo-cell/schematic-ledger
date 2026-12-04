@@ -411,6 +411,47 @@ def classify_verb_polarity(verb: str, lexicon: dict[str, Any]) -> set[str]:
     return classes
 
 
+def _has_ok(edge: EdgeSpec, tag: str) -> bool:
+    """Return True if `tag` is listed in comma/space-separated `edge.ok` (e.g. `ok=sign,perturbation`)."""
+    raw = (edge.ok or "").strip().lower()
+    if not raw:
+        return False
+    return tag.lower() in {t.strip() for t in re.split(r"[,;\s/|]+", raw) if t.strip()}
+
+
+_LOSS_PERT_NODE_RE = re.compile(
+    r"(?:\b(?:deplet\w*|knockout|knock-?out|knockdown|knock-?down|dko|ko|deletion|deleted|"
+    r"inhibit(?:or|ion)|antagonist|deficien\w*|silenc\w*|ablat\w*|blockade|loss\s+of|"
+    r"sh[a-z][a-z0-9]+|si[a-z][a-z0-9]+)\b|敲除|敲低|缺失|抑制剂|阻断剂|失活)",
+    re.IGNORECASE,
+)
+
+
+def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec]) -> bool:
+    """Return True when the edge source node ITSELF represents a loss-of-function or chemical/genetic inhibition."""
+    if src_node is None:
+        return False
+    blob = f"{src_node.label} {src_node.aka}"
+    return bool(_LOSS_PERT_NODE_RE.search(blob))
+
+
+def _why_contradicts_op(why_text: str, op: str) -> str:
+    """Return explanation if `why=` explicitly states the opposite net polarity from `op`."""
+    wn = normalize_text(why_text)
+    if not wn or op not in ("->", "-|"):
+        return ""
+    # Skip perturbation-logic explanations that legitimately mention both loss and opposite change
+    if any(k in wn for k in ("loss of", "knockout", "knockdown", "deplet", "lof", "revers", "rescue")):
+        return ""
+    neg_net = re.search(r"\b(?:is\s+inhibitory|inhibitory\s+phosphorylation|net\s+inhib|inactivates|represses|inhibits\s+activity)\b", wn)
+    pos_net = re.search(r"\b(?:is\s+activating|activating\s+phosphorylation|net\s+activ|activates\s+activity)\b", wn)
+    if op == "->" and neg_net and not pos_net:
+        return f"why={why_text[:80]!r} states inhibitory net effect but edge draws '->'"
+    if op == "-|" and pos_net and not neg_net:
+        return f"why={why_text[:80]!r} states activating net effect but edge draws '-|'"
+    return ""
+
+
 def _detect_perturbation_kind(
     sentence_norm: str,
     lexicon: dict[str, Any],
@@ -740,10 +781,12 @@ def audit_ledger_evidence(
 
     audit = EvidenceAudit()
     pr_fails: dict[str, list[str]] = {"PR1": [], "PR2": [], "PR3": [], "PR4": [], "PR5": []}
-    jd_fails: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
-    jd_warns: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 7)}
+    jd_fails: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 8)}
+    jd_warns: dict[str, list[str]] = {f"JD{i}": [] for i in range(1, 8)}
     rl_fails: dict[str, list[str]] = {"RL1": [], "RL2": []}
     nt_fails: list[str] = []
+    has_primary_pdf = any(u.id.startswith("A:") for u in units)
+    ok_override_edges = 0
 
     def check_entity_provenance(
         elem_id: str,
@@ -1007,10 +1050,32 @@ def audit_ledger_evidence(
                 jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
-        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with perturbation loss reversal!)
-        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=nmap.get(e.src))
+        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF-node double-negation guard!)
+        src_node_obj = nmap.get(e.src)
+        src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj)
+        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj)
+        invert_loss = (e.basis == "perturbation" and pert_kind == "loss" and not src_is_loss_node)
+        if e.ok.strip():
+            ok_override_edges += 1
+
+        # JD7: self-contradictory why= polarity or workorder shortcut when primary PDF exists
+        why_contra = _why_contradicts_op(e.why, e.op)
+        if why_contra:
+            audit.attention.append(AttentionItem(
+                "JD7", e.line_no, e.id, "fail", why_contra, sentence=cited_raw,
+                resolution="Match the arrow operator ('->' vs '-|') to the true net biological/chemical effect",
+            ))
+            jd_fails["JD7"].append(f"L{e.line_no} {e.id}: {why_contra}")
+            audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD7: {why_contra}"})
+        if has_primary_pdf and e.basis == "workorder":
+            jd_warns["JD7"].append(f"L{e.line_no} {e.id}: basis=workorder used despite primary PDF units (cite @A:...)")
+
         if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
-            if not pols:
+            if "neutral_modification" in pols and "positive" not in pols and "negative" not in pols:
+                # Neutral modifications (e.g. phosphorylation, regulation) can be activating OR inhibitory;
+                # never force '->' — only verify no explicit opposite net-effect statement in why= (checked in JD7).
+                pass
+            elif not pols:
                 if e.op in ("->", "-|"):
                     msg = f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} not in relation lexicon; sign unverified"
                     audit.attention.append(AttentionItem(
@@ -1023,9 +1088,9 @@ def audit_ledger_evidence(
                 expected_op: Optional[str] = None
                 if e.op in ("->", "-|"):
                     if "positive" in pols and "negative" not in pols:
-                        expected_op = "-|" if (e.basis == "perturbation" and pert_kind == "loss") else "->"
+                        expected_op = "-|" if invert_loss else "->"
                     elif "negative" in pols and "positive" not in pols:
-                        expected_op = "->" if (e.basis == "perturbation" and pert_kind == "loss") else "-|"
+                        expected_op = "->" if invert_loss else "-|"
                     elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
                         expected_op = "--"
                 elif e.op == "=>":
@@ -1046,7 +1111,7 @@ def audit_ledger_evidence(
                     jd_warns["JD2"].append(f"L{e.line_no} {e.id}: ambiguous verb {e.verb!r}")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
                 elif expected_op is not None and e.op != expected_op:
-                    if e.ok == "sign" and e.why.strip():
+                    if _has_ok(e, "sign") and e.why.strip() and not why_contra:
                         audit.attention.append(AttentionItem(
                             "JD2", e.line_no, e.id, "resolved",
                             f"Sign override accepted for {e.src} {e.op} {e.dst} (verb={e.verb!r})",
@@ -1062,8 +1127,8 @@ def audit_ledger_evidence(
                         })
                     else:
                         hint = (
-                            " (for basis=perturbation, set verb= to the OBSERVED change word in the sentence e.g. 'promotes'/'enhanced'/'raised', NOT the inferred verb; or use basis=direct)"
-                            if (e.basis == "perturbation" and pert_kind == "loss")
+                            " (for basis=perturbation on wild-type source, set verb= to the OBSERVED change word e.g. 'promotes'/'raised'; if source node itself is a KO/inhibitor, do NOT double-invert)"
+                            if invert_loss
                             else ""
                         )
                         msg = (
@@ -1084,7 +1149,7 @@ def audit_ledger_evidence(
             if dir_conflict:
                 break
         if dir_conflict:
-            if e.ok == "direction" and e.why.strip():
+            if _has_ok(e, "direction") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD3", e.line_no, e.id, "resolved",
                     f"Direction override accepted for {e.src} {e.op} {e.dst}",
@@ -1106,36 +1171,53 @@ def audit_ledger_evidence(
                 jd_fails["JD3"].append(f"L{e.line_no} {e.id}: {dir_conflict}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD3: {dir_conflict}"})
 
-        # JD4: Negation near trigger word
-        neg_cue = _detect_negation_near_verb(cited_norm, e.verb, lex)
-        if neg_cue:
-            if e.ok == "negation" and e.why.strip():
-                audit.attention.append(AttentionItem(
-                    "JD4", e.line_no, e.id, "resolved",
-                    f"Negation override accepted for {e.id} (cue={neg_cue!r})",
-                    sentence=cited_raw, decision=e.why,
-                ))
-                audit.resolved_decisions.append({
-                    "check_id": "JD4", "element_id": e.id, "line_no": e.line_no,
-                    "override": "ok=negation", "why": e.why, "sentence": cited_raw[:200],
-                })
-                audit.human_confirmation.append({
-                    "element_id": e.id, "line_no": e.line_no,
-                    "reason": f"JD4 overridden with ok=negation: {e.why}",
-                })
-            else:
-                msg = f"Edge {e.src} {e.op} {e.dst}: negation cue {neg_cue!r} stands near verb {e.verb!r}"
-                audit.attention.append(AttentionItem(
-                    "JD4", e.line_no, e.id, "fail", msg, sentence=cited_raw,
-                    resolution="Remove negated relation or add ok=negation with why=\"...\"",
-                ))
-                jd_fails["JD4"].append(f"L{e.line_no} {e.id}: {neg_cue!r}")
-                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD4: {msg}"})
+        # JD4: Negation near trigger word (and HARD BAN on negated verbs drawn on positive -> / => arrows!)
+        _neg_verb_m = re.search(
+            r"(?:\b(?:do\s+not|does\s+not|did\s+not|cannot|can\s+not|could\s+not|fails?\s+to|failed\s+to|unable\s+to|never|no\s+longer)\b|不直接|并不|不能|无法|不会|未诱导|不诱导|不引起|不损伤)",
+            f"{e.verb} {e.label}",
+            re.IGNORECASE,
+        )
+        if _neg_verb_m and e.op in ("->", "=>"):
+            msg = (
+                f"Edge {e.src} {e.op} {e.dst}: negated verb phrase {_neg_verb_m.group(0)!r} in {e.verb!r} "
+                f"cannot be drawn on a positive '{e.op}' arrow (ok=negation does not excuse inverted visual polarity)"
+            )
+            audit.attention.append(AttentionItem(
+                "JD4", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                resolution="Replace with '-|' blocking/barrier edge (or remove positive arrow and document exclusion in caption/gap)",
+            ))
+            jd_fails["JD4"].append(f"L{e.line_no} {e.id}: negated verb on {e.op}")
+            audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD4: {msg}"})
+        else:
+            neg_cue = _detect_negation_near_verb(cited_norm, e.verb, lex)
+            if neg_cue:
+                if _has_ok(e, "negation") and e.why.strip():
+                    audit.attention.append(AttentionItem(
+                        "JD4", e.line_no, e.id, "resolved",
+                        f"Negation override accepted for {e.id} (cue={neg_cue!r})",
+                        sentence=cited_raw, decision=e.why,
+                    ))
+                    audit.resolved_decisions.append({
+                        "check_id": "JD4", "element_id": e.id, "line_no": e.line_no,
+                        "override": "ok=negation", "why": e.why, "sentence": cited_raw[:200],
+                    })
+                    audit.human_confirmation.append({
+                        "element_id": e.id, "line_no": e.line_no,
+                        "reason": f"JD4 overridden with ok=negation: {e.why}",
+                    })
+                else:
+                    msg = f"Edge {e.src} {e.op} {e.dst}: negation cue {neg_cue!r} stands near verb {e.verb!r}"
+                    audit.attention.append(AttentionItem(
+                        "JD4", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                        resolution="Remove negated relation or add ok=negation with why=\"...\"",
+                    ))
+                    jd_fails["JD4"].append(f"L{e.line_no} {e.id}: {neg_cue!r}")
+                    audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD4: {msg}"})
 
         # JD5: Hedge word present near trigger verb when basis != hedged
         hedge_cue = _detect_hedge(cited_norm, lex, verb_norm=e.verb)
         if hedge_cue and e.basis != "hedged" and e.op != "..>":
-            if e.ok == "hedge" and e.why.strip():
+            if _has_ok(e, "hedge") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD5", e.line_no, e.id, "resolved",
                     f"Hedge override accepted for {e.id} (cue={hedge_cue!r})",
@@ -1193,7 +1275,7 @@ def audit_ledger_evidence(
                 # sentence matches edge.src (e.g., citing upstream AMPK/PHF2 loss does not directly prove CDH1 loss!).
                 pert_targets = _extract_perturbed_targets(cited_norm)
                 if pert_targets and e.src in nmap and not _entity_matches_perturbed(e.src, src_ents_p, pert_targets):
-                    if e.ok == "perturbation" and e.why.strip():
+                    if _has_ok(e, "perturbation") and e.why.strip():
                         audit.attention.append(AttentionItem(
                             "JD6", e.line_no, e.id, "resolved",
                             f"Indirect perturbation scope accepted for {e.id} (perturbed={pert_targets[:3]}, edge_src={e.src})",
@@ -1228,7 +1310,7 @@ def audit_ledger_evidence(
                     pert_kind is None
                     and not pert_targets
                     and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None
-                    and e.ok != "perturbation"
+                    and not _has_ok(e, "perturbation")
                 ):
                     msg = (
                         f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
@@ -1239,9 +1321,9 @@ def audit_ledger_evidence(
                     ))
                     jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
-        elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|"):
-            # Only flag when source node is near a loss-of-function cue (avoid flagging e.g. "agonist" direct activation)
-            if e.ok == "perturbation" and e.why.strip():
+        elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|") and not src_is_loss_node:
+            # Only flag when source node is near a loss-of-function cue (skip when source node is itself a perturbation node)
+            if _has_ok(e, "perturbation") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD6", e.line_no, e.id, "resolved",
                     f"Perturbation override accepted for {e.id}",
@@ -1305,6 +1387,9 @@ def audit_ledger_evidence(
             "verdict": "pass" if not fails else "fail",
         })
 
+    if ledger.edges and ok_override_edges > max(2, int(len(ledger.edges) * 0.25)):
+        jd_warns["JD7"].append(f"excess ok= overrides ({ok_override_edges}/{len(ledger.edges)} edges)")
+
     for cid, target in (
         ("JD1", "trigger word present in cited sentence"),
         ("JD2", "relation polarity agrees with operator"),
@@ -1312,6 +1397,7 @@ def audit_ledger_evidence(
         ("JD4", "no unresolved negation near trigger word"),
         ("JD5", "hedged statements marked basis=hedged"),
         ("JD6", "perturbation relations marked with why="),
+        ("JD7", "net polarity consistency, multi-override & primary-source discipline"),
     ):
         fails = jd_fails[cid]
         warns = jd_warns[cid]

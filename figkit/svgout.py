@@ -399,15 +399,17 @@ def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
     hr = g.header_rect
     src_attr = ",".join(g.spec.sources)
     parent_attr = g.spec.parent or ""
-    dash_attr = ' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else ""
+    is_membrane = g.spec.style in ("membrane", "bilayer")
+    dash_attr = "" if is_membrane else (' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else "")
     # Inset header fill by 0.5 pt inside outer box and draw dashed/solid border LAST so
     # top-left and top-right rounded corners are completely crisp and never covered (P3).
-    inset = 0.55
-    hdr_path = _top_rounded_rect_path(hr.x + inset, hr.y + inset, max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset), 6.5)
+    inset = 2.60 if is_membrane else 0.55
+    hdr_path = _top_rounded_rect_path(hr.x + inset, hr.y + inset, max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset), 5.0 if is_membrane else 6.5)
+    style_attr = f' data-style="{_esc(g.spec.style)}"' if g.spec.style else ""
     out = [
         f'    <g id="group-{_esc(gid)}" class="group" data-kind="group" '
         f'data-group-id="{_esc(gid)}" data-parent="{_esc(parent_attr)}" '
-        f'data-label="{_esc(g.spec.label)}" data-sources="{_esc(src_attr)}">',
+        f'data-label="{_esc(g.spec.label)}" data-sources="{_esc(src_attr)}"{style_attr}>',
         f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
         f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
         f'fill="{_esc(g.fill)}" fill-opacity="0.72" stroke="none"/>',
@@ -415,8 +417,15 @@ def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
         f'fill="{_esc(g.header_bg)}" stroke="none"/>',
         f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
         f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-        f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="1.00"{dash_attr}/>',
+        f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="{"1.15" if is_membrane else "1.00"}"{dash_attr}/>',
     ]
+    if is_membrane and r.w > 8.0 and r.h > 8.0:
+        out.append(
+            f'      <rect id="bilayer-group-{_esc(gid)}" class="membrane-inner" '
+            f'x="{_f(r.x + 2.6)}" y="{_f(r.y + 2.6)}" '
+            f'width="{_f(r.w - 5.2)}" height="{_f(r.h - 5.2)}" rx="4.80" ry="4.80" '
+            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.80" stroke-opacity="0.85"/>'
+        )
     lh = g.font_size * 1.25
     y0 = hr.y + (hr.h - len(g.label_lines) * lh) * 0.5 + g.font_size * 0.85
     if g.header_align == "end":
@@ -445,29 +454,98 @@ def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
     return out
 
 
+_PTM_BADGE_STYLES: dict[str, tuple[str, str, str]] = {
+    "p": ("#FEF3C7", "#D97706", "#92400E"),
+    "phos": ("#FEF3C7", "#D97706", "#92400E"),
+    "palm": ("#CCFBF1", "#0D9488", "#115E59"),
+    "s-palm": ("#CCFBF1", "#0D9488", "#115E59"),
+    "ub": ("#EDE9FE", "#7C3AED", "#5B21B6"),
+    "ac": ("#DBEAFE", "#2563EB", "#1E40AF"),
+    "me": ("#D1FAE5", "#059669", "#065F46"),
+    "sumo": ("#FCE7F3", "#DB2777", "#9D174D"),
+    "oh": ("#E0F2FE", "#0284C7", "#075985"),
+}
+
+
+def _resolve_node_shape(n: PlacedNode) -> str:
+    explicit = (n.spec.shape or "").strip().lower()
+    if explicit in ("rect", "pill", "capsule", "hexagon", "diamond", "ellipse"):
+        return explicit
+    nt = (n.spec.ntype or "").strip().lower()
+    if nt == "metabolite":
+        return "pill"
+    if nt in ("checkpoint", "decision"):
+        return "diamond"
+    if nt == "complex":
+        return "hexagon"
+    return "rect"
+
+
 def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
     nid = n.spec.id
     r = n.rect
     src_attr = ",".join(n.spec.sources)
     grp_attr = n.spec.group or ""
     qty_attr = f' data-qty="{_f(n.spec.qty)}"' if n.spec.qty is not None else ""
+    shape_kind = _resolve_node_shape(n)
+    shape_attr = f' data-shape="{_esc(shape_kind)}"' if shape_kind != "rect" else ""
+    ptm_attr = f' data-ptm="{_esc(n.spec.ptm)}"' if n.spec.ptm else ""
     out = [
         f'    <g id="node-{_esc(nid)}" class="node" data-kind="node" '
         f'data-node-id="{_esc(nid)}" data-type="{_esc(n.spec.ntype)}" '
         f'data-in="{_esc(grp_attr)}" data-label="{_esc(n.spec.label)}" '
-        f'data-sources="{_esc(src_attr)}"{qty_attr}>',
-        f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(n.rx)}" ry="{_f(n.rx)}" '
-        f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>',
+        f'data-sources="{_esc(src_attr)}"{qty_attr}{shape_attr}{ptm_attr}>',
     ]
-    if n.show_accent_bar:
+
+    if shape_kind in ("pill", "capsule"):
+        pill_r = min(r.h * 0.5, r.w * 0.45)
+        out.append(
+            f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(pill_r)}" ry="{_f(pill_r)}" '
+            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+        )
+    elif shape_kind == "ellipse":
+        out.append(
+            f'      <ellipse id="shape-node-{_esc(nid)}" cx="{_f(r.cx)}" cy="{_f(r.cy)}" '
+            f'rx="{_f(r.w * 0.5)}" ry="{_f(r.h * 0.5)}" '
+            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+        )
+    elif shape_kind == "hexagon":
+        ch = min(9.5, r.w * 0.16, r.h * 0.46)
+        pts_hex = (
+            f"{_f(r.x + ch)},{_f(r.y)} {_f(r.x2 - ch)},{_f(r.y)} "
+            f"{_f(r.x2)},{_f(r.cy)} {_f(r.x2 - ch)},{_f(r.y2)} "
+            f"{_f(r.x + ch)},{_f(r.y2)} {_f(r.x)},{_f(r.cy)}"
+        )
+        out.append(
+            f'      <polygon id="shape-node-{_esc(nid)}" points="{pts_hex}" '
+            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05" stroke-linejoin="round"/>'
+        )
+    elif shape_kind == "diamond":
+        pts_dia = (
+            f"{_f(r.cx)},{_f(r.y)} {_f(r.x2)},{_f(r.cy)} "
+            f"{_f(r.cx)},{_f(r.y2)} {_f(r.x)},{_f(r.cy)}"
+        )
+        out.append(
+            f'      <polygon id="shape-node-{_esc(nid)}" points="{pts_dia}" '
+            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05" stroke-linejoin="round"/>'
+        )
+    else:
+        out.append(
+            f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(n.rx)}" ry="{_f(n.rx)}" '
+            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+        )
+
+    show_bar = n.show_accent_bar and shape_kind == "rect"
+    if show_bar:
         out.append(
             f'      <rect id="accent-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="3.20" height="{_f(r.h)}" rx="1.50" ry="1.50" fill="{_esc(n.accent)}" stroke="none"/>'
         )
     total_text_h = len(n.lines) * n.line_height
     y0 = r.y + (r.h - total_text_h) * 0.5 + n.font_size * 0.85
-    cx = r.cx + (1.4 if n.show_accent_bar else 0.0)
+    cx = r.cx + (1.4 if show_bar else 0.0)
     out.append(
         "      "
         + _render_multiline_text(
@@ -485,6 +563,44 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
             css_class="node-label",
         )
     )
+
+    # Optional PTM badges anchored cleanly along the top-right corner of the node
+    if n.spec.ptm:
+        badges = [b.strip() for b in n.spec.ptm.split(",") if b.strip()]
+        bx_right = r.x2 - 2.0
+        by_top = r.y - 5.5
+        bh = 10.6
+        for b_i, b_txt in enumerate(badges):
+            key_l = b_txt.lower()
+            b_fill, b_stroke, b_col = _PTM_BADGE_STYLES.get(key_l, ("#F1F5F9", "#475569", "#1E293B"))
+            bw = max(11.0, len(b_txt) * 3.8 + 6.0)
+            bx = bx_right - bw
+            out.append(
+                f'      <g id="ptm-badge-{_esc(nid)}-{b_i}" class="ptm-badge" data-ptm="{_esc(b_txt)}">'
+            )
+            out.append(
+                f'        <rect x="{_f(bx)}" y="{_f(by_top)}" width="{_f(bw)}" height="{_f(bh)}" '
+                f'rx="5.30" ry="5.30" fill="{_esc(b_fill)}" stroke="{_esc(b_stroke)}" stroke-width="0.80"/>'
+            )
+            out.append(
+                "        "
+                + _render_multiline_text(
+                    f"ptm-lbl-{nid}-{b_i}",
+                    [b_txt],
+                    bx + bw * 0.5,
+                    by_top + bh * 0.5 + 1.9,
+                    7.0,
+                    font_stack,
+                    5.6,
+                    b_col,
+                    anchor="middle",
+                    all_bold=True,
+                    css_class="ptm-label",
+                )
+            )
+            out.append("      </g>")
+            bx_right = bx - 2.5
+
     out.append("    </g>")
     return out
 

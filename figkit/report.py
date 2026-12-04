@@ -368,7 +368,7 @@ def evaluate_completeness_checks(
     wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()
     asks_chart = bool(
         re.search(
-            r"\b(?:bar\s*chart|line\s*chart|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b",
+            r"(?:\b(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b|柱状图|折线图|散点图|热图|箱线图|数据面板|误差棒|数据图)",
             wo_blob,
         )
     )
@@ -618,6 +618,9 @@ def build_rework_record(
         elif edit_record.get("mode") == "generated_v2_locked_layout":
             changed_n = len(edit_record.get("changed_elements") or [])
             redrawn = bool(edit_record.get("redrawn", False))
+        elif edit_record.get("mode") == "data_cell_propagation_proof":
+            changed_n = 1
+            redrawn = False
         else:
             changed_n = total_elements
             redrawn = True

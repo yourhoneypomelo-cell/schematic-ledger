@@ -204,24 +204,71 @@ def _visible_text_of_fragment(fragment: str) -> str:
 
 
 def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
-    """Replace inner text inside `<text>` (preferring inner `<tspan>`) preserving all opening/closing tags & attrs."""
-    esc_new = escape(new_text)
-    # Case 1: element contains one or more <tspan ...>...</tspan>
+    """Replace inner text inside `<text>` (preferring inner `<tspan>`) preserving all opening/closing tags & attrs.
+
+    When a `<text>` has multiple vertically stacked `<tspan>` lines (distinct `y`/`dy` attrs), distributes
+    explicit `\\n` lines or balanced word lines across the existing `<tspan>` slots so multi-line labels stay
+    stacked instead of collapsing horizontally into adjacent boxes or arrows.
+    """
     tspan_re = re.compile(r"(<tspan\b[^>]*>)(.*?)(</tspan>)", flags=re.S)
     matches = list(tspan_re.finditer(frag))
     if matches:
-        first = matches[0]
-        # Replace first tspan's text with new_text, clear any trailing tspans' text cleanly
-        pieces: list[str] = [frag[: first.start()], first.group(1), esc_new, first.group(3)]
-        cursor = first.end()
-        for m in matches[1:]:
+        n_ts = len(matches)
+        # Check if multiple tspans are vertically stacked lines (have explicit y= or nonzero dy=)
+        y_vals = [
+            (re.search(r'\by="([^"]+)"', m.group(1)), re.search(r'\bdy="([^"]+)"', m.group(1)))
+            for m in matches
+        ]
+        distinct_y = len({ym.group(1) for ym, _ in y_vals if ym}) >= 2
+        has_nonzero_dy = any(
+            dm and re.search(r"[1-9]", dm.group(1))
+            for _, dm in y_vals[1:]
+        )
+        is_multiline_tspan = n_ts >= 2 and (distinct_y or has_nonzero_dy)
+
+        if "\n" in new_text or "\\n" in new_text:
+            raw_lines = [ln.strip() for ln in new_text.replace("\\n", "\n").splitlines() if ln.strip()]
+            line_slots = raw_lines[: n_ts - 1] + [" ".join(raw_lines[n_ts - 1 :])] if len(raw_lines) > n_ts else raw_lines
+        elif is_multiline_tspan:
+            words = new_text.split()
+            if len(words) >= n_ts:
+                # Balanced greedy split across n_ts lines preserving word order
+                total_ch = sum(len(w) for w in words) + max(0, len(words) - 1)
+                target = max(1, total_ch / n_ts)
+                line_slots = []
+                cur_w: list[str] = []
+                cur_len = 0
+                for idx_w, w in enumerate(words):
+                    rem_slots = n_ts - len(line_slots)
+                    rem_words = len(words) - idx_w
+                    if rem_slots == 1:
+                        cur_w.append(w)
+                    elif cur_w and (cur_len + 1 + len(w) > target * 1.15 or rem_words == rem_slots - 1):
+                        line_slots.append(" ".join(cur_w))
+                        cur_w = [w]
+                        cur_len = len(w)
+                    else:
+                        cur_w.append(w)
+                        cur_len = (cur_len + 1 + len(w)) if len(cur_w) > 1 else len(w)
+                if cur_w:
+                    line_slots.append(" ".join(cur_w))
+            else:
+                line_slots = [new_text]
+        else:
+            line_slots = [new_text]
+
+        pieces: list[str] = []
+        cursor = 0
+        for idx_m, m in enumerate(matches):
             pieces.append(frag[cursor : m.start()])
-            pieces.append(m.group(1) + m.group(3))
+            slot_txt = escape(line_slots[idx_m]) if idx_m < len(line_slots) else ""
+            pieces.append(m.group(1) + slot_txt + m.group(3))
             cursor = m.end()
         pieces.append(frag[cursor:])
         return "".join(pieces)
 
     # Case 2: direct text inside <text ...>OLD</text>
+    esc_new = escape(new_text)
     m_open = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
     if m_open:
         return m_open.group(1) + esc_new + m_open.group(3)
@@ -442,7 +489,7 @@ def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
             op_raw = "set_style"
         elif any(item.get(k) is not None for k in ("fill", "stroke", "font-weight", "font-size", "opacity")):
             op_raw = "set_style"
-        elif item.get("new") is not None or item.get("value") is not None:
+        elif any(item.get(k) is not None for k in ("new", "value", "to", "after", "new_text", "new_value")):
             op_raw = "set_text"
     return op_raw, prop
 
@@ -1009,7 +1056,11 @@ def verify_workorder_edits_on_svg(
                 continue
             op_raw, prop_l = _infer_workorder_edit_op(item)
             eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").strip()
-            new_v = item.get("new") if item.get("new") is not None else item.get("value")
+            new_v = None
+            for _vk in ("new", "to", "after", "value", "new_text", "new_value"):
+                if item.get(_vk) is not None:
+                    new_v = item.get(_vk)
+                    break
             prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or prop_l or "").strip()
 
             if op_raw in ("set_text", "set", "rename", "relabel", "replace_text"):

@@ -4,17 +4,24 @@
   "polarity_stems": {
     "positive": [
       "activat", "promot", "enhanc", "increas", "induc", "stimulat", "upregulat", "up-regulat",
-      "phosphorylat", "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
+      "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
       "potenti", "facilitat", "restor", "accelerat", "amplif", "stabiliz", "recruits", "recruit",
       "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to",
-      "激活", "促进", "增强", "上调", "诱导", "刺激", "磷酸化", "升高", "加重", "驱动", "提高", "增加", "放大"
+      "sensitiz", "confer",
+      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化", "赋予"
+    ],
+    "neutral_modification": [
+      "phosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
+      "palmitoylat", "depalmitoylat", "crotonylat",
+      "磷酸化", "泛素化", "乙酰化", "甲基化", "糖基化", "棕榈酰化", "去棕榈酰化"
     ],
     "negative": [
       "inhibit", "suppress", "repress", "block", "silenc", "reduc", "decreas", "attenuat",
       "abolish", "abrogat", "demethylat", "dephosphorylat", "downregulat", "down-regulat",
       "degrad", "cleav", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗"
+      "scaveng",
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
@@ -26,7 +33,8 @@
       "digest", "process", "subject", "concatenat", "fractionat", "enrich", "extract", "collect",
       "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "synthesiz", "cleav", "architecture",
       "used", "transport", "shuttl", "translocat", "deliver", "feed",
-      "转化", "转换", "转移", "生成", "产生", "催化", "提取", "富集", "偶联", "流经", "输送", "标记", "串联"
+      "hydrogenat", "deoxygenat", "protonat", "deprotonat",
+      "转化", "转换", "转移", "生成", "产生", "催化", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧"
     ],
     "containment": [
       "part of", "located in", "localized in", "localizes to", "inside", "within", "contains",
@@ -54,7 +62,8 @@
     "由.{1,16}(?:激活|抑制|介导|诱导|驱动|调控)"
   ],
   "agent_modifier_patterns": [
-    "-(?:induced|mediated|activated|inhibited|driven|stimulated|dependent)\\b"
+    "-(?:induced|mediated|activated|inhibited|driven|stimulated|dependent)\\b",
+    "(?:诱导|介导|激活|抑制|驱动)的"
   ],
   "negation_cues": [
     "did not", "does not", "do not", "cannot", "can not", "could not", "failed to", "fails to",

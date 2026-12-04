@@ -370,6 +370,17 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
     rl5_fails: list[str] = []
     parsed_edges: list[dict[str, Any]] = []
 
+    # Check RL3 node presence & live label fidelity (catches tampered/unapplied v2 node renames on disk)
+    for n in ledger.nodes:
+        if n.id not in node_rects:
+            rl3_fails.append(f"{n.id}: missing <g id='node-{n.id}'> in SVG")
+            continue
+        obs_txt = re.sub(r"\s+", " ", node_texts.get(n.id, "")).strip().lower()
+        exp_clean = re.sub(r"[_^]\{([^}]*)\}", r"\1", n.label or "").replace("\\n", " ")
+        exp_toks = re.findall(r"[a-z0-9\u4e00-\u9fff]+", exp_clean.lower())
+        if exp_toks and not all(tok in obs_txt for tok in exp_toks):
+            rl3_fails.append(f"{n.id}: SVG text {node_texts.get(n.id, '')!r} mismatches ledger label {n.label!r}")
+
     # Check RL3 (endpoints on src & dst perimeter) & RL4 (drawn head matches ledger operator)
     for edge in ledger.edges:
         rg = rel_groups.get(edge.id)

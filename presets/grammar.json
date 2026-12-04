@@ -14,7 +14,7 @@
       "legend": "Inhibition / repression",
       "line": "solid",
       "head": "perpendicular_tbar",
-      "stroke": "#B91C1C"
+      "stroke": "#C0392B"
     },
     "--": {
       "name": "binding",
@@ -32,17 +32,17 @@
     },
     "..>": {
       "name": "hedged",
-      "legend": "Proposed / indirect (hedged)",
+      "legend": "Proposed / hedged",
       "line": "dashed",
       "head": "hollow_triangle",
-      "stroke": "#64748B"
+      "stroke": "#6B7280"
     },
     "<->": {
       "name": "mutual",
-      "legend": "Mutual / reversible",
+      "legend": "Mutual interaction",
       "line": "solid",
       "head": "dual_filled_triangles",
-      "stroke": "#6D28D9"
+      "stroke": "#0369A1"
     }
   },
   "containment_rule": {

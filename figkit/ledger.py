@@ -78,6 +78,7 @@ class GroupSpec:
     parent: Optional[str] = None
     at: Optional[GridHint] = None
     gtype: str = "compartment"
+    style: str = ""
     color: Optional[str] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -98,6 +99,8 @@ class NodeSpec:
     aka: str = ""
     color: Optional[str] = None
     subtitle: str = ""
+    shape: str = ""
+    ptm: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -138,6 +141,8 @@ class DataSpec:
     unit: str = ""
     map_target: str = "fill"
     legend: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -170,6 +175,10 @@ class PanelSpec:
     err: str = ""
     unit: str = ""
     title: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
+    scale: str = "linear"
+    fit: str = ""
     at: Optional[GridHint] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -516,7 +525,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"at", "in", "type", "color"}
+            known = {"at", "in", "type", "style", "color"}
             seen_groups.add(gid)
             ledger.groups.append(
                 GroupSpec(
@@ -525,6 +534,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     parent=kv.get("in") or None,
                     at=at_hint,
                     gtype=kv.get("type", "compartment"),
+                    style=kv.get("style", "").lower(),
                     color=kv.get("color") or None,
                     sources=sources,
                     line_no=line_no,
@@ -597,7 +607,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle"}
+            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle", "shape", "ptm"}
             seen_nodes.add(nid)
             ledger.nodes.append(
                 NodeSpec(
@@ -611,6 +621,8 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     aka=kv.get("aka", ""),
                     color=kv.get("color") or None,
                     subtitle=kv.get("subtitle", ""),
+                    shape=kv.get("shape", "").lower(),
+                    ptm=kv.get("ptm", ""),
                     sources=sources,
                     line_no=line_no,
                     source_file=source_name,
@@ -706,7 +718,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             seen_data.add(did)
-            known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend"}
+            known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend", "xlabel", "ylabel"}
             ledger.data.append(
                 DataSpec(
                     id=did,
@@ -720,6 +732,8 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     unit=kv.get("unit", ""),
                     map_target=kv.get("map", "fill"),
                     legend=kv.get("legend", ""),
+                    xlabel=kv.get("xlabel", ""),
+                    ylabel=kv.get("ylabel", ""),
                     sources=sources,
                     line_no=line_no,
                     source_file=source_name,
@@ -812,7 +826,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
             seen_panels.add(pid)
-            known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
+            known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "at"}
             ledger.panels.append(
                 PanelSpec(
                     id=pid,
@@ -823,6 +837,10 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     err=kv.get("err", ""),
                     unit=kv.get("unit", ""),
                     title=kv.get("title", ""),
+                    xlabel=kv.get("xlabel", ""),
+                    ylabel=kv.get("ylabel", ""),
+                    scale=kv.get("scale", "linear").lower(),
+                    fit=kv.get("fit", "").lower(),
                     at=at_hint,
                     sources=sources,
                     line_no=line_no,
@@ -845,9 +863,11 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            # When incremental multi-file ledgers (e.g. ledger_01_core.txt -> ledger_02_details.txt) supply
-            # an updated caption in a later file, replace the earlier file's draft caption instead of duplicating.
-            if ledger.captions and ledger.captions[-1].source_file != source_name:
+            # Replace starter placeholder caption or an earlier file's draft caption instead of duplicating.
+            if ledger.captions and (
+                ledger.captions[-1].source_file != source_name
+                or "replace with source-verified" in ledger.captions[-1].text.lower()
+            ):
                 ledger.captions.clear()
             ledger.captions.append(
                 CaptionSpec(

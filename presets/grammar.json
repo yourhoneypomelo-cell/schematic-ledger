@@ -7,42 +7,42 @@
       "legend": "Activation / promotion",
       "line": "solid",
       "head": "filled_triangle",
-      "stroke": "#0F766E"
+      "stroke": "#1F7A68"
     },
     "-|": {
       "name": "inhibition",
       "legend": "Inhibition / repression",
       "line": "solid",
       "head": "perpendicular_tbar",
-      "stroke": "#C0392B"
+      "stroke": "#B83B35"
     },
     "--": {
       "name": "binding",
       "legend": "Binding / association",
       "line": "solid",
       "head": "dual_endpoints_circle",
-      "stroke": "#475569"
+      "stroke": "#4B5563"
     },
     "=>": {
       "name": "conversion",
       "legend": "Conversion / next step",
       "line": "solid",
       "head": "filled_flow_triangle",
-      "stroke": "#1D4ED8"
+      "stroke": "#2B5C8F"
     },
     "..>": {
       "name": "hedged",
       "legend": "Proposed / hedged",
       "line": "dashed",
       "head": "hollow_triangle",
-      "stroke": "#6B7280"
+      "stroke": "#64748B"
     },
     "<->": {
       "name": "mutual",
       "legend": "Mutual interaction",
       "line": "solid",
       "head": "dual_filled_triangles",
-      "stroke": "#0369A1"
+      "stroke": "#2E759E"
     }
   },
   "containment_rule": {

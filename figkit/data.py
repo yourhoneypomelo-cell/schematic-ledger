@@ -345,8 +345,11 @@ def _build_block_from_sparse(
                 col_super[c] = cur_sup
             else:
                 col_super[c] = cur_sup
-        # Detect a shared repeated leaf Y-quantity label across >= 2 super-header groups (e.g. "FE of NH3 (%)")
+        # Detect a shared repeated leaf Y-quantity label across >= 2 super-header groups (e.g. "FE of NH3 (%)").
+        # Only drop the leaf label from column names when every super-header group has at most 1 unique non-error
+        # leaf header (so multi-condition groups like Current (A) -> [In 100% N2, 30 °C, 40 °C] never lose a condition!).
         leaf_groups: dict[str, set[str]] = {}
+        group_leaves: dict[str, set[str]] = {}
         leaf_orig: dict[str, str] = {}
         for c in cols_in_block:
             sup = col_super.get(c, "")
@@ -354,9 +357,11 @@ def _build_block_from_sparse(
             if sup and raw_h and not _is_error_header_text(raw_h):
                 kl = raw_h.lower()
                 leaf_groups.setdefault(kl, set()).add(sup)
+                group_leaves.setdefault(sup, set()).add(kl)
                 leaf_orig.setdefault(kl, raw_h)
+        max_leaves_per_group = max((len(ls) for ls in group_leaves.values()), default=0)
         repeated = [(len(gs), kl) for kl, gs in leaf_groups.items() if len(gs) >= 2]
-        if repeated:
+        if repeated and max_leaves_per_group <= 1:
             repeated.sort(key=lambda t: (-t[0], t[1]))
             shared_y_label = leaf_orig[repeated[0][1]]
 
@@ -660,7 +665,7 @@ def build_color_map(categories: list[str], palette: tuple[str, ...] = DATA_PALET
 def _parse_float(val: str) -> Optional[float]:
     if not val:
         return None
-    s = val.strip().replace(",", "")
+    s = val.strip().replace(",", "").replace("−", "-")
     try:
         f = float(s)
         return None if math.isnan(f) or math.isinf(f) else f
@@ -668,7 +673,13 @@ def _parse_float(val: str) -> Optional[float]:
         return None
 
 
-def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -> tuple[float, float, list[float]]:
+def _nice_axis_bounds(
+    lo_val: float,
+    hi_val: float,
+    include_zero: bool = True,
+    *,
+    cap_100_pct: bool = False,
+) -> tuple[float, float, list[float]]:
     if include_zero:
         lo_val = min(0.0, lo_val)
         hi_val = max(0.0, hi_val)
@@ -676,9 +687,16 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     if span <= 1e-9:
         span = abs(hi_val) if abs(hi_val) > 1e-9 else 1.0
         hi_val = lo_val + span
-    # Add 16% headroom so data value labels above error bars never collide with top/legend
+    # Add headroom & footroom so marks/whiskers never jam flush against the top or X-axis line
     hi_padded = hi_val + span * 0.16 if hi_val >= 0 else hi_val
-    lo_padded = lo_val - span * 0.10 if lo_val < 0 else lo_val
+    if cap_100_pct and 50.0 <= hi_val <= 100.0:
+        hi_padded = min(hi_padded, 100.0)
+    if not include_zero:
+        lo_padded = lo_val - span * 0.14
+        if lo_val >= 0.0:
+            lo_padded = max(0.0, lo_padded)
+    else:
+        lo_padded = lo_val - span * 0.10 if lo_val < 0 else lo_val
     raw_step = (hi_padded - lo_padded) / 5.0
     mag = 10.0 ** math.floor(math.log10(raw_step))
     norm = raw_step / mag
@@ -697,6 +715,8 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     if include_zero and lo_val >= 0:
         y_min = 0.0
     y_max = math.ceil(hi_padded / step) * step
+    if cap_100_pct and 50.0 <= hi_val <= 100.0 and y_max > 100.0 and (100.0 - y_min) % step < 1e-6:
+        y_max = 100.0
     ticks: list[float] = []
     cur = y_min
     for _ in range(20):
@@ -707,12 +727,26 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     return y_min, y_max, ticks
 
 
+def _uniform_decimal_places(vals: list[float]) -> Optional[int]:
+    """Return consistent decimal places (1 or 2) when numeric X ticks have fractional steps like 0.05."""
+    if len(vals) < 2:
+        return None
+    max_dec = 0
+    for v in vals:
+        s = f"{v:.4f}".rstrip("0").rstrip(".")
+        if "." in s:
+            max_dec = max(max_dec, len(s.split(".", 1)[1]))
+    if 1 <= max_dec <= 2:
+        return max_dec
+    return None
+
+
 def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, list[float]]:
-    """Compute decade-aligned positive log10 axis bounds and major ticks (10^k)."""
+    """Compute decade-aligned positive log10 axis bounds and major ticks (10^k) with clean bottom/top breathing room."""
     lo_pos = max(lo_val, 1e-12)
     hi_pos = max(hi_val, lo_pos * 1.1)
-    e_lo = math.floor(math.log10(lo_pos))
-    e_hi = math.ceil(math.log10(hi_pos * 1.18))
+    e_lo = math.floor(math.log10(lo_pos * 0.72))
+    e_hi = math.ceil(math.log10(hi_pos * 1.25))
     if e_hi <= e_lo:
         e_hi = e_lo + 1
     ticks = [10.0 ** e for e in range(e_lo, e_hi + 1)]
@@ -727,14 +761,113 @@ def _format_num(v: float) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+def _minus_typographic(s: str) -> str:
+    """Replace leading ASCII hyphen on negative numeric strings with true Unicode minus (−)."""
+    if s.startswith("-") and len(s) > 1 and (s[1].isdigit() or s[1] == "."):
+        return "−" + s[1:]
+    return s
+
+
 def _format_tick_val(v: float, is_log: bool = False) -> str:
     if is_log and v > 0:
         exp = round(math.log10(v))
         if abs(math.log10(v) - exp) < 1e-4:
-            if -2 <= exp <= 2:
-                return _format_num(v)
-            return f"10^{{{exp}}}"
-    return _format_num(v)
+            exp_s = f"−{abs(exp)}" if exp < 0 else str(exp)
+            return f"10^{{{exp_s}}}"
+    return _minus_typographic(_format_num(v))
+
+
+def _render_series_marker_svg(
+    mark_id: str,
+    cls: str,
+    attrs_str: str,
+    px: float,
+    py: float,
+    fill_hex: str,
+    shape_idx: int,
+    r_pt: float = 2.35,
+    fill_opacity: float = 1.0,
+) -> str:
+    """Render a borderless (stroke='none') CNS solid geometric marker cycling ● ■ ◆ ▲ across series."""
+    op_attr = f' fill-opacity="{fill_opacity:.2f}"' if fill_opacity < 0.995 else ""
+    kind = shape_idx % 4
+    if kind == 1:
+        hs = r_pt * 0.88
+        return (
+            f'      <rect id="{_esc(mark_id)}" class="{cls}" {attrs_str} '
+            f'x="{_f(px - hs)}" y="{_f(py - hs)}" width="{_f(2.0 * hs)}" height="{_f(2.0 * hs)}" '
+            f'fill="{_esc(fill_hex)}"{op_attr} stroke="none"/>'
+        )
+    if kind == 2:
+        rd = r_pt * 1.18
+        pts = f"{_f(px)},{_f(py - rd)} {_f(px + rd)},{_f(py)} {_f(px)},{_f(py + rd)} {_f(px - rd)},{_f(py)}"
+        return (
+            f'      <polygon id="{_esc(mark_id)}" class="{cls}" {attrs_str} '
+            f'points="{pts}" fill="{_esc(fill_hex)}"{op_attr} stroke="none"/>'
+        )
+    if kind == 3:
+        # Exact centroid y = ((py - rt) + (py + 0.5*rt) + (py + 0.5*rt)) / 3 = py for geometric DT4 readback
+        rt = r_pt * 1.24
+        hw = rt * 0.88
+        pts = f"{_f(px)},{_f(py - rt)} {_f(px + hw)},{_f(py + 0.5 * rt)} {_f(px - hw)},{_f(py + 0.5 * rt)}"
+        return (
+            f'      <polygon id="{_esc(mark_id)}" class="{cls}" {attrs_str} '
+            f'points="{pts}" fill="{_esc(fill_hex)}"{op_attr} stroke="none"/>'
+        )
+    return (
+        f'      <circle id="{_esc(mark_id)}" class="{cls}" {attrs_str} '
+        f'cx="{_f(px)}" cy="{_f(py)}" r="{_f(r_pt)}" fill="{_esc(fill_hex)}"{op_attr} stroke="none"/>'
+    )
+
+
+def _render_legend_swatch_svg(chart: str, cur_x: float, leg_y: float, col_hex: str, shape_idx: int) -> tuple[list[str], float]:
+    """Render CNS borderless legend glyph: —●—/—■—/—◆—/—▲— for line, ●/■/◆/▲ for scatter, flat swatch for bar/box."""
+    ym = leg_y + 3.4
+    kind = shape_idx % 4
+    if chart == "line":
+        cx = cur_x + 7.0
+        parts = [
+            f'          <line x1="{_f(cur_x)}" y1="{_f(ym)}" x2="{_f(cur_x + 14.0)}" y2="{_f(ym)}" '
+            f'stroke="{_esc(col_hex)}" stroke-width="1.15" stroke-linecap="round"/>',
+        ]
+        r_m = 2.05
+        if kind == 1:
+            hs = r_m * 0.88
+            parts.append(f'          <rect x="{_f(cx - hs)}" y="{_f(ym - hs)}" width="{_f(2.0 * hs)}" height="{_f(2.0 * hs)}" fill="{_esc(col_hex)}" stroke="none"/>')
+        elif kind == 2:
+            rd = r_m * 1.18
+            pts = f"{_f(cx)},{_f(ym - rd)} {_f(cx + rd)},{_f(ym)} {_f(cx)},{_f(ym + rd)} {_f(cx - rd)},{_f(ym)}"
+            parts.append(f'          <polygon points="{pts}" fill="{_esc(col_hex)}" stroke="none"/>')
+        elif kind == 3:
+            rt = r_m * 1.24
+            hw = rt * 0.88
+            pts = f"{_f(cx)},{_f(ym - rt)} {_f(cx + hw)},{_f(ym + 0.5 * rt)} {_f(cx - hw)},{_f(ym + 0.5 * rt)}"
+            parts.append(f'          <polygon points="{pts}" fill="{_esc(col_hex)}" stroke="none"/>')
+        else:
+            parts.append(f'          <circle cx="{_f(cx)}" cy="{_f(ym)}" r="{_f(r_m)}" fill="{_esc(col_hex)}" stroke="none"/>')
+        return parts, 17.5
+    if chart == "scatter":
+        cx = cur_x + 3.2
+        r_m = 2.25
+        if kind == 1:
+            hs = r_m * 0.88
+            el = f'          <rect x="{_f(cx - hs)}" y="{_f(ym - hs)}" width="{_f(2.0 * hs)}" height="{_f(2.0 * hs)}" fill="{_esc(col_hex)}" stroke="none"/>'
+        elif kind == 2:
+            rd = r_m * 1.18
+            pts = f"{_f(cx)},{_f(ym - rd)} {_f(cx + rd)},{_f(ym)} {_f(cx)},{_f(ym + rd)} {_f(cx - rd)},{_f(ym)}"
+            el = f'          <polygon points="{pts}" fill="{_esc(col_hex)}" stroke="none"/>'
+        elif kind == 3:
+            rt = r_m * 1.24
+            hw = rt * 0.88
+            pts = f"{_f(cx)},{_f(ym - rt)} {_f(cx + hw)},{_f(ym + 0.5 * rt)} {_f(cx - hw)},{_f(ym + 0.5 * rt)}"
+            el = f'          <polygon points="{pts}" fill="{_esc(col_hex)}" stroke="none"/>'
+        else:
+            el = f'          <circle cx="{_f(cx)}" cy="{_f(ym)}" r="{_f(r_m)}" fill="{_esc(col_hex)}" stroke="none"/>'
+        return [el], 9.5
+    return [
+        f'          <rect x="{_f(cur_x)}" y="{_f(leg_y + 0.6)}" width="7.20" height="5.60" '
+        f'rx="0.80" fill="{_esc(col_hex)}" stroke="none"/>'
+    ], 10.0
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -768,12 +901,12 @@ def _linear_ols(xs: list[float], ys: list[float]) -> Optional[tuple[float, float
 
 
 def _heatmap_color(val: float, v_min: float, v_max: float) -> tuple[str, str]:
-    """Return (fill_hex, contrasting_text_hex) using a colorblind-safe sequential or diverging ramp."""
+    """Return (fill_hex, contrasting_text_hex) using a refined Nature/CNS editorial sequential or diverging ramp."""
     if v_min < 0.0 < v_max:
         v_abs = max(abs(v_min), abs(v_max)) or 1.0
         t = max(-1.0, min(1.0, val / v_abs))
-        base = (248, 250, 252)
-        end = (185, 28, 28) if t >= 0 else (29, 78, 216)
+        base = (248, 249, 250)
+        end = (201, 74, 56) if t >= 0 else (59, 110, 165)
         w = abs(t)
         r = int(round(base[0] * (1.0 - w) + end[0] * w))
         g = int(round(base[1] * (1.0 - w) + end[1] * w))
@@ -781,10 +914,10 @@ def _heatmap_color(val: float, v_min: float, v_max: float) -> tuple[str, str]:
     else:
         t = max(0.0, min(1.0, (val - v_min) / ((v_max - v_min) or 1.0)))
         stops = [
-            (0.0, (248, 250, 252)),
-            (0.35, (186, 230, 253)),
-            (0.70, (2, 132, 199)),
-            (1.0, (12, 74, 110)),
+            (0.0, (250, 251, 253)),
+            (0.35, (184, 214, 236)),
+            (0.70, (46, 109, 164)),
+            (1.0, (19, 54, 92)),
         ]
         r, g, b = stops[-1][1]
         for i in range(len(stops) - 1):
@@ -797,7 +930,7 @@ def _heatmap_color(val: float, v_min: float, v_max: float) -> tuple[str, str]:
                 b = int(round(c0[2] * (1.0 - w) + c1[2] * w))
                 break
     lum = 0.299 * r + 0.587 * g + 0.114 * b
-    return f"#{r:02X}{g:02X}{b:02X}", ("#FFFFFF" if lum < 142.0 else "#0F172A")
+    return f"#{r:02X}{g:02X}{b:02X}", ("#FFFFFF" if lum < 142.0 else "#111827")
 
 
 def _format_sci_label(raw: str) -> str:
@@ -902,28 +1035,33 @@ def _render_hbar_panel_svg(
         x_min, x_max, ticks = float(axis_override[0]), float(axis_override[1]), list(axis_override[2])
         is_log = False
     else:
-        x_min, x_max, ticks = _nice_axis_bounds(min(all_lo), max(all_hi), include_zero=True)
+        is_pct_axis = ("%" in (val_axis_label or "")) or ("%" in (data_spec.unit or ""))
+        x_min, x_max, ticks = _nice_axis_bounds(
+            min(all_lo), max(all_hi), include_zero=True, cap_100_pct=is_pct_axis,
+        )
         is_log = False
 
-    tick_font = 6.2
-    leg_font = 6.0
+    is_compact = r.w < 245.0
+    tick_font = 6.5 if is_compact else 6.8
+    leg_font = 6.5 if is_compact else 6.8
+    axis_font = 7.4 if is_compact else 7.8
     row_keys = [row.get(x_col, f"r{i + 1}") for i, row in enumerate(table.rows)]
-    max_cat_w = max((measure_text_pt(k, 6.4, bold=True) for k in row_keys), default=28.0)
-    pad_left = min(115.0, max(44.0, max_cat_w + (20.0 if cat_axis_label else 12.0)))
+    max_cat_w = max((measure_text_pt(k, tick_font, bold=True) for k in row_keys), default=28.0)
+    pad_left = min(118.0, max(48.0, max_cat_w + (24.0 if cat_axis_label else 12.0)))
     pad_right = 26.0
     leg_rows = 1 if (categories and len(y_cols) > 1) else 0
     if leg_rows:
         sim_x = r.x + pad_left
-        max_leg_x = r.x2 - 14.0
+        max_leg_x = r.x2 - 12.0
         for cat in categories:
-            item_w = 10.0 + measure_text_pt(_format_sci_label(cat), leg_font) + 11.0
+            item_w = 10.0 + measure_text_pt(_format_sci_label(cat), leg_font) + 12.0
             if sim_x + item_w > max_leg_x and sim_x > r.x + pad_left + 1.0:
                 leg_rows += 1
                 sim_x = r.x + pad_left
             sim_x += item_w
-    legend_h = (15.0 + max(0, leg_rows - 1) * 11.5) if leg_rows else 0.0
+    legend_h = (16.0 + max(0, leg_rows - 1) * 12.0) if leg_rows else 0.0
     pad_top = 24.0 + legend_h
-    pad_bottom = 28.0
+    pad_bottom = 32.0
     plot_x1 = r.x + pad_left
     plot_x2 = r.x2 - pad_right
     plot_y1 = r.y + pad_top
@@ -962,104 +1100,97 @@ def _render_hbar_panel_svg(
         f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
         f'data-expected-legend="{len(categories) if len(y_cols) > 1 else 0}">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
+        f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
-            f"letter-panel-{letter}", [letter], r.x + 8.0, r.y + 13.0, 12.0,
-            font_stack, 10.5, "#0F172A", anchor="start", all_bold=True, css_class="panel-letter",
+            f"letter-panel-{letter}", [letter], r.x + 2.0, r.y + 12.0, 12.0,
+            font_stack, 10.5, "#000000", anchor="start", all_bold=True, css_class="panel-letter",
         ),
         "      "
         + _render_multiline_text(
-            f"title-panel-{letter}", [title_raw], r.x + 22.0, r.y + 12.5, 10.0,
-            font_stack, 7.8, "#1E293B", anchor="start", all_bold=True, css_class="panel-title",
+            f"title-panel-{letter}", [title_raw], r.x + 16.0, r.y + 11.5, 10.0,
+            font_stack, 8.2, "#111827", anchor="start", all_bold=True, css_class="panel-title",
         ),
     ]
 
     if categories and len(y_cols) > 1:
-        leg_y = r.y + 22.0
+        leg_y = r.y + 21.0
         cur_x = plot_x1
-        max_leg_x = r.x2 - 14.0
+        max_leg_x = r.x2 - 12.0
         out.append(f'      <g id="legend-panel-{_esc(letter)}" class="data-legend" data-panel="{_esc(letter)}">')
         for c_idx, cat in enumerate(categories):
             col_hex = cmap[cat]
             disp_cat = _format_sci_label(cat)
-            item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
+            sw_els, sw_adv = _render_legend_swatch_svg("hbar", cur_x, leg_y, col_hex, c_idx)
+            item_w = sw_adv + measure_text_pt(disp_cat, leg_font) + 12.0
             if cur_x + item_w > max_leg_x and cur_x > plot_x1 + 1.0:
                 cur_x = plot_x1
-                leg_y += 11.5
+                leg_y += 12.0
+                sw_els, sw_adv = _render_legend_swatch_svg("hbar", cur_x, leg_y, col_hex, c_idx)
             out.append(
                 f'        <g id="legend-item-{_esc(letter)}-{c_idx}" class="data-legend-item" '
                 f'data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(col_hex)}">'
             )
-            out.append(
-                f'          <rect x="{_f(cur_x)}" y="{_f(leg_y + 0.5)}" width="7.50" height="6.00" '
-                f'rx="1.20" fill="{_esc(col_hex)}" stroke="#334155" stroke-width="0.45"/>'
-            )
+            out.extend(sw_els)
             out.append(
                 "          "
                 + _render_multiline_text(
-                    f"legend-cat-{letter}-{c_idx}", [disp_cat], cur_x + 10.0, leg_y + 5.5, 8.0,
-                    font_stack, leg_font, "#1E293B", anchor="start",
+                    f"legend-cat-{letter}-{c_idx}", [disp_cat], cur_x + sw_adv, leg_y + 5.7, 8.5,
+                    font_stack, leg_font, "#1F2937", anchor="start",
                 )
             )
             out.append("        </g>")
             cur_x += item_w
         out.append("      </g>")
 
-    # Vertical gridlines & X ticks
+    # Clean CNS outward X ticks (zero background gridline clutter)
     for t_idx, tv in enumerate(ticks):
         tx = x_to_pt(tv)
         if tx < plot_x1 - 0.5 or tx > plot_x2 + 0.5:
             continue
-        if abs(tv - x_min) > 1e-6:
-            out.append(
-                f'      <line id="grid-x-{_esc(letter)}-{t_idx}" x1="{_f(tx)}" y1="{_f(plot_y1)}" '
-                f'x2="{_f(tx)}" y2="{_f(plot_y2)}" stroke="#E2E8F0" stroke-width="0.60" stroke-dasharray="3,2"/>'
-            )
         out.append(
             f'      <line id="tick-x-{_esc(letter)}-{t_idx}" x1="{_f(tx)}" y1="{_f(plot_y2)}" '
-            f'x2="{_f(tx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
+            f'x2="{_f(tx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
         )
         out.append(
             "      "
             + _render_multiline_text(
                 f"xtick-lbl-{letter}-{t_idx}", [_format_tick_val(tv, is_log=is_log)],
-                tx, plot_y2 + 10.5, 8.0, font_stack, tick_font, "#334155", anchor="middle",
+                tx, plot_y2 + 11.0, 8.5, font_stack, tick_font, "#1F2937", anchor="middle",
             )
         )
 
     out.append(
         f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" '
-        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#111827" stroke-width="0.65" stroke-linecap="square"/>'
     )
     out.append(
         f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" '
-        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#111827" stroke-width="0.65" stroke-linecap="square"/>'
     )
     if not is_log and x_min < 0.0 < x_max:
         out.append(
             f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(zero_x_pt)}" y1="{_f(plot_y1)}" '
-            f'x2="{_f(zero_x_pt)}" y2="{_f(plot_y2)}" stroke="#475569" stroke-width="0.85"/>'
+            f'x2="{_f(zero_x_pt)}" y2="{_f(plot_y2)}" stroke="#64748B" stroke-width="0.60" stroke-dasharray="3,2"/>'
         )
 
     if val_axis_label:
         out.append(
             "      "
             + _render_multiline_text(
-                f"xlabel-{letter}", [val_axis_label], 0.5 * (plot_x1 + plot_x2), r.y2 - 5.0,
-                8.0, font_stack, 6.4, "#1E293B", anchor="middle", all_bold=True,
+                f"xlabel-{letter}", [val_axis_label], 0.5 * (plot_x1 + plot_x2), r.y2 - 4.5,
+                9.0, font_stack, axis_font, "#111827", anchor="middle", all_bold=True,
             )
         )
     if cat_axis_label:
-        yl_x = max(r.x + 9.5, plot_x1 - max_cat_w - 11.0)
+        yl_x = max(r.x + 10.5, plot_x1 - max_cat_w - 13.5)
         yl_y = 0.5 * (plot_y1 + plot_y2)
         out.append(f'      <g transform="rotate(-90 {_f(yl_x)} {_f(yl_y)})">')
         out.append(
             "        "
             + _render_multiline_text(
-                f"ylabel-{letter}", [cat_axis_label], yl_x, yl_y, 8.0,
-                font_stack, 6.3, "#1E293B", anchor="middle", all_bold=True,
+                f"ylabel-{letter}", [cat_axis_label], yl_x, yl_y, 9.0,
+                font_stack, axis_font, "#111827", anchor="middle", all_bold=True,
             )
         )
         out.append("      </g>")
@@ -1068,21 +1199,21 @@ def _render_hbar_panel_svg(
     if n_rows > 0:
         n_series = max(1, len(y_cols))
         slot_h = plot_h / n_rows
-        group_h = slot_h * 0.66
-        bar_h = min(26.0, group_h / n_series)
+        group_h = slot_h * 0.64
+        bar_h = min(24.0, group_h / n_series)
         for r_i, row in enumerate(table.rows):
             row_idx = row.get("_row_idx", str(r_i + 1))
             key_val = row.get(x_col, f"r{row_idx}")
             slot_cy = plot_y1 + (r_i + 0.5) * slot_h
             out.append(
-                f'      <line id="tick-y-{_esc(letter)}-{r_i}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(slot_cy)}" '
-                f'x2="{_f(plot_x1)}" y2="{_f(slot_cy)}" stroke="#334155" stroke-width="0.80"/>'
+                f'      <line id="tick-y-{_esc(letter)}-{r_i}" x1="{_f(plot_x1 - 2.6)}" y1="{_f(slot_cy)}" '
+                f'x2="{_f(plot_x1)}" y2="{_f(slot_cy)}" stroke="#111827" stroke-width="0.60"/>'
             )
             out.append(
                 "      "
                 + _render_multiline_text(
-                    f"ytick-lbl-{letter}-{r_i}", [key_val], plot_x1 - 5.5, slot_cy + 2.2,
-                    8.0, font_stack, 6.3, "#1E293B", anchor="end", all_bold=True,
+                    f"ytick-lbl-{letter}-{r_i}", [key_val], plot_x1 - 5.5, slot_cy + 2.3,
+                    8.5, font_stack, tick_font, "#111827", anchor="end", all_bold=True,
                 )
             )
             for s_i, yc in enumerate(y_cols):
@@ -1103,8 +1234,8 @@ def _render_hbar_panel_svg(
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
                     f'data-value="{_f(fv)}"{err_attr} '
-                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bw)}" height="{_f(bar_h)}" rx="1.60" '
-                    f'fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>'
+                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bw)}" height="{_f(bar_h)}" rx="1.00" '
+                    f'fill="{_esc(fill_hex)}" fill-opacity="0.90" stroke="#1E293B" stroke-width="0.55"/>'
                 )
                 right_tip = bx + bw
                 left_tip = bx
@@ -1112,21 +1243,21 @@ def _render_hbar_panel_svg(
                 if ev is not None and ev > 0:
                     eb_x1 = x_to_pt(max(x_min, fv - ev))
                     eb_x2 = x_to_pt(min(x_max, fv + ev))
-                    cap = min(3.5, bar_h * 0.28)
+                    cap = min(2.8, bar_h * 0.24)
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
                         f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(eb_x1)}" y1="{_f(eb_cy)}" x2="{_f(eb_x2)}" y2="{_f(eb_cy)}" '
-                        f'stroke="#1E293B" stroke-width="0.90"/>'
+                        f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-l-{_esc(mark_id)}" x1="{_f(eb_x1)}" y1="{_f(eb_cy - cap)}" '
-                        f'x2="{_f(eb_x1)}" y2="{_f(eb_cy + cap)}" stroke="#1E293B" stroke-width="0.90"/>'
+                        f'x2="{_f(eb_x1)}" y2="{_f(eb_cy + cap)}" stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-r-{_esc(mark_id)}" x1="{_f(eb_x2)}" y1="{_f(eb_cy - cap)}" '
-                        f'x2="{_f(eb_x2)}" y2="{_f(eb_cy + cap)}" stroke="#1E293B" stroke-width="0.90"/>'
+                        f'x2="{_f(eb_x2)}" y2="{_f(eb_cy + cap)}" stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     right_tip = max(right_tip, eb_x2)
                     left_tip = min(left_tip, eb_x1)
@@ -1135,8 +1266,8 @@ def _render_hbar_panel_svg(
                 out.append(
                     "      "
                     + _render_multiline_text(
-                        f"val-{mark_id}", [_format_num(fv)], lbl_x, eb_cy + 2.1,
-                        7.5, font_stack, 6.0, "#0F172A", anchor=lbl_anchor, all_bold=True,
+                        f"val-{mark_id}", [_minus_typographic(_format_num(fv))], lbl_x, eb_cy + 2.2,
+                        7.8, font_stack, 6.4, "#111827", anchor=lbl_anchor, all_bold=True,
                         css_class="bar-value-label",
                     )
                 )
@@ -1189,11 +1320,14 @@ def _render_heatmap_panel_svg(
     if abs(v_max - v_min) < 1e-9:
         v_max = v_min + 1.0
 
-    max_row_w = max((measure_text_pt(k, 6.2, bold=True) for k in row_keys), default=28.0)
-    pad_left = min(100.0, max(42.0, max_row_w + 14.0))
-    pad_right = 46.0
+    is_compact = r.w < 245.0
+    tick_font = 6.5 if is_compact else 6.8
+    axis_font = 7.4 if is_compact else 7.8
+    max_row_w = max((measure_text_pt(k, tick_font, bold=True) for k in row_keys), default=28.0)
+    pad_left = min(108.0, max(48.0, max_row_w + (24.0 if y_axis_label else 12.0)))
+    pad_right = 44.0
     pad_top = 24.0
-    pad_bottom = 30.0
+    pad_bottom = 33.0
     plot_x1 = r.x + pad_left
     plot_x2 = r.x2 - pad_right
     plot_y1 = r.y + pad_top
@@ -1212,17 +1346,16 @@ def _render_heatmap_panel_svg(
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
         f'data-expected-marks="{expected_marks}" data-expected-err-bars="0" data-expected-legend="0">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
+        f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
-            f"letter-panel-{letter}", [letter], r.x + 8.0, r.y + 13.0, 12.0,
-            font_stack, 10.5, "#0F172A", anchor="start", all_bold=True, css_class="panel-letter",
+            f"letter-panel-{letter}", [letter], r.x + 2.0, r.y + 12.0, 12.0,
+            font_stack, 10.5, "#000000", anchor="start", all_bold=True, css_class="panel-letter",
         ),
         "      "
         + _render_multiline_text(
-            f"title-panel-{letter}", [title_raw], r.x + 22.0, r.y + 12.5, 10.0,
-            font_stack, 7.8, "#1E293B", anchor="start", all_bold=True, css_class="panel-title",
+            f"title-panel-{letter}", [title_raw], r.x + 16.0, r.y + 11.5, 10.0,
+            font_stack, 8.2, "#111827", anchor="start", all_bold=True, css_class="panel-title",
         ),
     ]
 
@@ -1238,8 +1371,8 @@ def _render_heatmap_panel_svg(
         out.append(
             "      "
             + _render_multiline_text(
-                f"ytick-lbl-{letter}-{r_i}", [key_val], plot_x1 - 5.0, cy_top + cell_h * 0.5 + 2.1,
-                8.0, font_stack, 6.2, "#1E293B", anchor="end", all_bold=True,
+                f"ytick-lbl-{letter}-{r_i}", [key_val], plot_x1 - 5.0, cy_top + cell_h * 0.5 + 2.2,
+                8.5, font_stack, tick_font, "#111827", anchor="end", all_bold=True,
             )
         )
         for c_i, yc in enumerate(y_cols):
@@ -1255,15 +1388,15 @@ def _render_heatmap_panel_svg(
                 f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
                 f'data-value="{_f(fv)}" x="{_f(cx_left)}" y="{_f(cy_top)}" '
                 f'width="{_f(cell_w)}" height="{_f(cell_h)}" fill="{_esc(fill_hex)}" '
-                f'stroke="#FFFFFF" stroke-width="0.80"/>'
+                f'stroke="#FFFFFF" stroke-width="0.55"/>'
             )
             if cell_w >= 18.0 and cell_h >= 10.0:
                 out.append(
                     "      "
                     + _render_multiline_text(
-                        f"val-{mark_id}", [_format_num(fv)],
-                        cx_left + cell_w * 0.5, cy_top + cell_h * 0.5 + 2.0,
-                        7.5, font_stack, min(6.2, max(5.2, cell_h * 0.36)), txt_hex,
+                        f"val-{mark_id}", [_minus_typographic(_format_num(fv))],
+                        cx_left + cell_w * 0.5, cy_top + cell_h * 0.5 + 2.1,
+                        7.8, font_stack, min(6.5, max(5.4, cell_h * 0.36)), txt_hex,
                         anchor="middle", all_bold=True, css_class="heatmap-value-label",
                     )
                 )
@@ -1274,24 +1407,28 @@ def _render_heatmap_panel_svg(
             "      "
             + _render_multiline_text(
                 f"xtick-lbl-{letter}-{c_i}", [_format_sci_label(yc)],
-                cx_mid, plot_y2 + 10.5, 8.0, font_stack, 6.2, "#1E293B", anchor="middle", all_bold=True,
+                cx_mid, plot_y2 + 11.2, 8.5, font_stack, tick_font, "#111827", anchor="middle", all_bold=True,
             )
         )
 
     out.append(
         f'      <rect id="frame-heatmap-{_esc(letter)}" x="{_f(plot_x1)}" y="{_f(plot_y1)}" '
-        f'width="{_f(plot_w)}" height="{_f(plot_h)}" fill="none" stroke="#334155" stroke-width="0.90"/>'
+        f'width="{_f(plot_w)}" height="{_f(plot_h)}" fill="none" stroke="#111827" stroke-width="0.65"/>'
     )
 
-    # Continuous vertical colorbar on the right
-    cb_x = plot_x2 + 10.0
-    cb_w = 8.5
+    # Continuous vertical colorbar on the right (strictly symmetric around 0 for diverging ramps!)
+    cb_x = plot_x2 + 9.0
+    cb_w = 7.5
     n_steps = 16
     step_h = plot_h / n_steps
+    is_diverging = (v_min < 0.0 < v_max)
+    cb_lo = -max(abs(v_min), abs(v_max)) if is_diverging else v_min
+    cb_hi = max(abs(v_min), abs(v_max)) if is_diverging else v_max
+    cb_mid = 0.0 if is_diverging else 0.5 * (v_min + v_max)
     out.append(f'      <g id="colorbar-panel-{_esc(letter)}" class="data-colorbar" data-panel="{_esc(letter)}">')
     for k in range(n_steps):
         frac = 1.0 - (k + 0.5) / n_steps
-        val_k = v_min + frac * (v_max - v_min)
+        val_k = cb_lo + frac * (cb_hi - cb_lo)
         c_hex, _ = _heatmap_color(val_k, v_min, v_max)
         out.append(
             f'        <rect x="{_f(cb_x)}" y="{_f(plot_y1 + k * step_h)}" width="{_f(cb_w)}" '
@@ -1299,14 +1436,14 @@ def _render_heatmap_panel_svg(
         )
     out.append(
         f'        <rect x="{_f(cb_x)}" y="{_f(plot_y1)}" width="{_f(cb_w)}" height="{_f(plot_h)}" '
-        f'fill="none" stroke="#334155" stroke-width="0.70"/>'
+        f'fill="none" stroke="#334155" stroke-width="0.55"/>'
     )
-    for t_i, (tv, ty) in enumerate([(v_max, plot_y1 + 4.0), (0.5 * (v_min + v_max), 0.5 * (plot_y1 + plot_y2) + 2.0), (v_min, plot_y2)]):
+    for t_i, (tv, ty) in enumerate([(cb_hi, plot_y1 + 4.5), (cb_mid, 0.5 * (plot_y1 + plot_y2) + 2.0), (cb_lo, plot_y2)]):
         out.append(
             "        "
             + _render_multiline_text(
-                f"cbtick-{letter}-{t_i}", [_format_num(tv)], cb_x + cb_w + 3.5, ty,
-                7.5, font_stack, 5.8, "#334155", anchor="start",
+                f"cbtick-{letter}-{t_i}", [_minus_typographic(_format_num(tv))], cb_x + cb_w + 3.5, ty,
+                7.8, font_stack, 6.2, "#1F2937", anchor="start",
             )
         )
     out.append("      </g>")
@@ -1315,19 +1452,19 @@ def _render_heatmap_panel_svg(
         out.append(
             "      "
             + _render_multiline_text(
-                f"xlabel-{letter}", [x_axis_label], 0.5 * (plot_x1 + plot_x2), r.y2 - 5.0,
-                8.0, font_stack, 6.4, "#1E293B", anchor="middle", all_bold=True,
+                f"xlabel-{letter}", [x_axis_label], 0.5 * (plot_x1 + plot_x2), r.y2 - 4.5,
+                9.0, font_stack, axis_font, "#111827", anchor="middle", all_bold=True,
             )
         )
     if y_axis_label:
-        yl_x = max(r.x + 9.5, plot_x1 - max_row_w - 11.0)
+        yl_x = max(r.x + 10.5, plot_x1 - max_row_w - 13.5)
         yl_y = 0.5 * (plot_y1 + plot_y2)
         out.append(f'      <g transform="rotate(-90 {_f(yl_x)} {_f(yl_y)})">')
         out.append(
             "        "
             + _render_multiline_text(
-                f"ylabel-{letter}", [y_axis_label], yl_x, yl_y, 8.0,
-                font_stack, 6.3, "#1E293B", anchor="middle", all_bold=True,
+                f"ylabel-{letter}", [y_axis_label], yl_x, yl_y, 9.0,
+                font_stack, axis_font, "#111827", anchor="middle", all_bold=True,
             )
         )
         out.append("      </g>")
@@ -1440,7 +1577,7 @@ def render_data_panel_svg(
                 box_groups_order.append(k)
         box_rep_mode = len(box_groups_order) < len(raw_keys)
 
-    # Legend items: categories for single-series bar/box chart, or series names for multi-series / line / scatter
+    # Legend items: omit redundant single-item legend on single-series line/scatter when no legend title is given
     if chart in ("bar", "box") and len(y_cols) == 1:
         categories = (
             list(box_groups_order)
@@ -1448,6 +1585,9 @@ def render_data_panel_svg(
             else [row.get(x_col, "") for row in table.rows if row.get(x_col, "")]
         )
         cmap = color_map if color_map is not None else build_color_map(categories)
+    elif chart in ("line", "scatter") and len(y_cols) == 1 and not data_spec.legend.strip():
+        categories = []
+        cmap = color_map if color_map is not None else build_color_map(list(y_cols))
     else:
         categories = list(y_cols)
         cmap = color_map if color_map is not None else build_color_map(categories)
@@ -1492,40 +1632,57 @@ def render_data_panel_svg(
         y_min, y_max, ticks = float(axis_override[0]), float(axis_override[1]), list(axis_override[2])
         is_log = False
     else:
-        y_min, y_max, ticks = _nice_axis_bounds(min(all_lo), max(all_hi), include_zero=(chart == "bar"))
+        is_pct_axis = ("%" in (y_axis_label or "")) or ("%" in (unit_raw or ""))
+        y_min, y_max, ticks = _nice_axis_bounds(
+            min(all_lo),
+            max(all_hi),
+            include_zero=(chart == "bar"),
+            cap_100_pct=(is_pct_axis and chart in ("line", "bar", "scatter")),
+        )
         is_log = False
     y_span = (y_max - y_min) or 1.0
 
-    # Pre-compute legend row count so multi-row wrapped legends never clip off the right edge or crowd the plot
-    tick_font = 6.2
-    leg_font = 6.0
-    max_ytick_w = max((measure_text_pt(_format_tick_val(tv, is_log=is_log), tick_font) for tv in ticks), default=10.0)
-    pad_left = max(32.0, 22.0 + max_ytick_w + 8.0)
-    pad_right = 18.0
+    # Pre-compute legend row count and generous CNS typography spacing
+    is_compact = r.w < 245.0
+    tick_font = 6.5 if is_compact else 6.8
+    leg_font = 6.5 if is_compact else 6.8
+    axis_font = 7.4 if is_compact else 7.8
+    max_ytick_w = max((measure_text_pt(_format_tick_val(tv, is_log=is_log), tick_font) for tv in ticks), default=12.0)
+    pad_left = max(38.0, 25.0 + max_ytick_w + 9.0)
+    pad_right = 16.0
     leg_title = data_spec.legend.strip() if (chart in ("bar", "box") and len(y_cols) == 1) else ""
     leg_rows = 0
+    swatch_step = 17.5 if chart == "line" else (9.5 if chart == "scatter" else 10.0)
     if categories:
         leg_rows = 1
         sim_x = r.x + pad_left
         if leg_title:
             sim_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
-        max_leg_x = r.x2 - 14.0
+        max_leg_x = r.x2 - 12.0
         for cat in categories:
             disp_cat = _format_sci_label(cat) if (chart not in ("bar", "box") or len(y_cols) > 1) else cat
-            item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
+            item_w = swatch_step + measure_text_pt(disp_cat, leg_font) + 12.0
             if sim_x + item_w > max_leg_x and sim_x > r.x + pad_left + 1.0:
                 leg_rows += 1
                 sim_x = r.x + pad_left
             sim_x += item_w
-    legend_h = (16.0 + max(0, leg_rows - 1) * 11.5) if categories else 0.0
-    pad_top = 24.0 + legend_h
-    pad_bottom = 28.0
+    legend_h = (15.0 + max(0, leg_rows - 1) * 12.0) if categories else 0.0
+    pad_top = 22.0 + legend_h
+    pad_bottom = 32.0
     plot_x1 = r.x + pad_left
     plot_x2 = r.x2 - pad_right
     plot_y1 = r.y + pad_top
     plot_y2 = r.y2 - pad_bottom
     plot_w = max(40.0, plot_x2 - plot_x1)
     plot_h = max(36.0, plot_y2 - plot_y1)
+    # Give sparse full-width log/single-series panels balanced Nature/Science aspect ratio (~2.4:1) instead of 5:1 strips
+    if chart in ("line", "scatter") and len(y_cols) == 1 and len(table.rows) <= 6 and plot_w > plot_h * 2.85:
+        target_pw = max(230.0, plot_h * 2.55)
+        if target_pw < plot_w - 20.0:
+            inset_h = (plot_w - target_pw) * 0.5
+            plot_x1 = max(r.x + pad_left, plot_x1 + inset_h)
+            plot_x2 = plot_x1 + target_pw
+            plot_w = target_pw
     plot_rect = Rect(plot_x1, plot_y1, plot_w, plot_h)
 
     if is_log:
@@ -1559,18 +1716,17 @@ def render_data_panel_svg(
         f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
         f'data-expected-legend="{len(categories)}">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
+        f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
             f"letter-panel-{letter}",
             [letter],
-            r.x + 8.0,
-            r.y + 13.0,
+            r.x + 2.0,
+            r.y + 12.0,
             12.0,
             font_stack,
             10.5,
-            "#0F172A",
+            "#000000",
             anchor="start",
             all_bold=True,
             css_class="panel-letter",
@@ -1579,69 +1735,67 @@ def render_data_panel_svg(
         + _render_multiline_text(
             f"title-panel-{letter}",
             [title_raw],
-            r.x + 22.0,
-            r.y + 12.5,
+            r.x + 16.0,
+            r.y + 11.5,
             10.0,
             font_stack,
-            7.8,
-            "#1E293B",
+            8.2,
+            "#111827",
             anchor="start",
             all_bold=True,
             css_class="panel-title",
         ),
     ]
 
-    # Data legend strip cleanly above the plot area (zero overlap with bars/labels!)
+    # Borderless CNS legend strip cleanly above the plot area (—●—/—■—/—◆—/—▲— for lines, flat swatches for bars)
     if categories:
-        leg_y = r.y + 22.0
-        leg_font = 6.2
-        leg_title = data_spec.legend.strip()
+        leg_y = r.y + 21.0
+        leg_title_disp = data_spec.legend.strip() if (chart in ("bar", "box") and len(y_cols) == 1) else ""
         cur_x = plot_x1
         out.append(f'      <g id="legend-panel-{_esc(letter)}" class="data-legend" data-panel="{_esc(letter)}">')
-        if leg_title:
+        if leg_title_disp:
             out.append(
                 "        "
                 + _render_multiline_text(
                     f"legend-title-{letter}",
-                    [f"{leg_title}:"],
+                    [f"{leg_title_disp}:"],
                     cur_x,
-                    leg_y + 5.5,
-                    8.0,
+                    leg_y + 5.7,
+                    8.5,
                     font_stack,
                     leg_font,
-                    "#475569",
+                    "#334155",
                     anchor="start",
                     all_bold=True,
                 )
             )
-            cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
-        max_leg_x = r.x2 - 14.0
+            cur_x += measure_text_pt(f"{leg_title_disp}:", leg_font, bold=True) + 8.0
+        max_leg_x = r.x2 - 12.0
         for c_idx, cat in enumerate(categories):
             col_hex = cmap[cat]
-            disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
-            item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
+            disp_cat = _format_sci_label(cat) if (chart not in ("bar", "box") or len(y_cols) > 1) else cat
+            sw_els, sw_adv = _render_legend_swatch_svg(chart, cur_x, leg_y, col_hex, c_idx)
+            item_w = sw_adv + measure_text_pt(disp_cat, leg_font) + 12.0
             if cur_x + item_w > max_leg_x and cur_x > plot_x1 + 1.0:
                 cur_x = plot_x1
-                leg_y += 11.5
+                leg_y += 12.0
+                sw_els, sw_adv = _render_legend_swatch_svg(chart, cur_x, leg_y, col_hex, c_idx)
             out.append(
                 f'        <g id="legend-item-{_esc(letter)}-{c_idx}" class="data-legend-item" '
                 f'data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(col_hex)}">'
             )
-            out.append(
-                f'          <rect x="{_f(cur_x)}" y="{_f(leg_y + 0.5)}" width="7.50" height="6.00" '
-                f'rx="1.20" fill="{_esc(col_hex)}" stroke="#334155" stroke-width="0.45"/>'
-            )
+            out.extend(sw_els)
             out.append(
                 "          "
                 + _render_multiline_text(
                     f"legend-cat-{letter}-{c_idx}",
                     [disp_cat],
-                    cur_x + 10.0,
-                    leg_y + 5.5,
-                    8.0,
+                    cur_x + sw_adv,
+                    leg_y + 5.7,
+                    8.5,
                     font_stack,
                     leg_font,
-                    "#1E293B",
+                    "#1F2937",
                     anchor="start",
                 )
             )
@@ -1649,53 +1803,70 @@ def render_data_panel_svg(
             cur_x += item_w
         out.append("      </g>")
 
-    # Horizontal gridlines & Y ticks
+    # Clean CNS outward Y ticks + crisp logarithmic minor decade ticks (2..9 x 10^k) when scale=log!
     for t_idx, tv in enumerate(ticks):
         ty = y_to_pt(tv)
         if ty < plot_y1 - 0.5 or ty > plot_y2 + 0.5:
             continue
-        if abs(tv - y_min) > 1e-6:
-            out.append(
-                f'      <line id="grid-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1)}" y1="{_f(ty)}" '
-                f'x2="{_f(plot_x2)}" y2="{_f(ty)}" stroke="#E2E8F0" stroke-width="0.60" stroke-dasharray="3,2"/>'
-            )
         out.append(
-            f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" '
-            f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.80"/>'
+            f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 2.8)}" y1="{_f(ty)}" '
+            f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#111827" stroke-width="0.62"/>'
         )
         out.append(
             "      "
             + _render_multiline_text(
                 f"ytick-lbl-{letter}-{t_idx}",
                 [_format_tick_val(tv, is_log=is_log)],
-                plot_x1 - 5.5,
-                ty + tick_font * 0.34,
-                8.0,
+                plot_x1 - 5.2,
+                ty + tick_font * 0.35,
+                8.5,
                 font_stack,
                 tick_font,
-                "#334155",
+                "#1F2937",
                 anchor="end",
             )
         )
+    if is_log and len(ticks) >= 2:
+        m_idx = 0
+        for d_i in range(len(ticks) - 1):
+            base_v = ticks[d_i]
+            if base_v <= 0:
+                continue
+            for mult in (2, 3, 4, 5, 6, 7, 8, 9):
+                mv = base_v * mult
+                if mv >= y_max:
+                    break
+                mty = y_to_pt(mv)
+                if plot_y1 + 0.5 < mty < plot_y2 - 0.5:
+                    out.append(
+                        f'      <line id="mtick-y-{_esc(letter)}-{m_idx}" class="log-minor-tick" '
+                        f'x1="{_f(plot_x1 - 1.55)}" y1="{_f(mty)}" x2="{_f(plot_x1)}" y2="{_f(mty)}" '
+                        f'stroke="#475569" stroke-width="0.52"/>'
+                    )
+                    m_idx += 1
 
-    # Axes (+ crisp solid y=0 reference line whenever bars cross zero)
+    # Hairline L-shaped axes (+ subtle dashed y=0 line when crossing zero)
     out.append(
         f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" '
-        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#111827" stroke-width="0.65" stroke-linecap="square"/>'
     )
     out.append(
         f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" '
-        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#111827" stroke-width="0.65" stroke-linecap="square"/>'
     )
     if y_min < 0.0 < y_max:
         out.append(
             f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(zero_y_pt)}" '
-            f'x2="{_f(plot_x2)}" y2="{_f(zero_y_pt)}" stroke="#475569" stroke-width="0.85"/>'
+            f'x2="{_f(plot_x2)}" y2="{_f(zero_y_pt)}" stroke="#64748B" stroke-width="0.60" stroke-dasharray="3,2"/>'
         )
 
-    # Rotated Y-axis label positioned tightly beside Y tick labels + X-axis label
+    # Authoritative CNS axis titles (7.8 pt / 7.4 pt compact; gently fit very long rotated Y labels to plot height)
     if y_axis_label:
-        yl_x = max(r.x + 11.0, plot_x1 - 5.5 - max_ytick_w - 8.5)
+        yl_font = axis_font
+        yl_w_est = measure_text_pt(re.sub(r"[_^]\{([^}]*)\}", r"\1", y_axis_label), yl_font, bold=True)
+        if yl_w_est > plot_h * 1.06:
+            yl_font = max(6.4, axis_font * (plot_h * 1.06 / yl_w_est))
+        yl_x = max(r.x + 10.5, plot_x1 - 5.2 - max_ytick_w - 9.5)
         yl_y = 0.5 * (plot_y1 + plot_y2)
         out.append(f'      <g transform="rotate(-90 {_f(yl_x)} {_f(yl_y)})">')
         out.append(
@@ -1705,10 +1876,10 @@ def render_data_panel_svg(
                 [y_axis_label],
                 yl_x,
                 yl_y,
-                8.0,
+                9.0,
                 font_stack,
-                6.3,
-                "#1E293B",
+                yl_font,
+                "#111827",
                 anchor="middle",
                 all_bold=True,
             )
@@ -1721,11 +1892,11 @@ def render_data_panel_svg(
                 f"xlabel-{letter}",
                 [x_axis_label],
                 0.5 * (plot_x1 + plot_x2),
-                r.y2 - 5.0,
-                8.0,
+                r.y2 - 4.5,
+                9.0,
                 font_stack,
-                6.4,
-                "#1E293B",
+                axis_font,
+                "#111827",
                 anchor="middle",
                 all_bold=True,
             )
@@ -1736,8 +1907,8 @@ def render_data_panel_svg(
     if chart == "bar" and n_rows > 0:
         n_series = max(1, len(y_cols))
         slot_w = plot_w / n_rows
-        group_w = slot_w * 0.62
-        bar_w = min(42.0, group_w / n_series)
+        group_w = slot_w * 0.60
+        bar_w = min(40.0, group_w / n_series)
         zero_y = y_to_pt(max(y_min, 0.0))
 
         for r_i, row in enumerate(table.rows):
@@ -1745,22 +1916,21 @@ def render_data_panel_svg(
             key_val = row.get(x_col, f"r{row_idx}")
             slot_cx = plot_x1 + (r_i + 0.5) * slot_w
 
-            # X tick and category label
             out.append(
                 f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
-                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
+                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
             )
             out.append(
                 "      "
                 + _render_multiline_text(
                     f"xtick-lbl-{letter}-{r_i}",
-                    [key_val],
+                    [_minus_typographic(key_val)],
                     slot_cx,
-                    plot_y2 + 10.5,
-                    8.0,
+                    plot_y2 + 11.2,
+                    8.5,
                     font_stack,
-                    6.4,
-                    "#1E293B",
+                    tick_font,
+                    "#111827",
                     anchor="middle",
                     all_bold=True,
                 )
@@ -1785,8 +1955,8 @@ def render_data_panel_svg(
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
                     f'data-value="{_f(fv)}"{err_attr} '
-                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.80" '
-                    f'fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>'
+                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.00" '
+                    f'fill="{_esc(fill_hex)}" fill-opacity="0.90" stroke="#1E293B" stroke-width="0.55"/>'
                 )
 
                 top_label_y = by
@@ -1795,42 +1965,41 @@ def render_data_panel_svg(
                     eb_cx = bx + bar_w * 0.5
                     eb_y1 = y_to_pt(min(y_max, fv + ev))
                     eb_y2 = y_to_pt(max(y_min, fv - ev))
-                    cap = min(4.0, bar_w * 0.25)
+                    cap = min(3.2, bar_w * 0.22)
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
                         f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
-                        f'stroke="#1E293B" stroke-width="0.90"/>'
+                        f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.90"/>'
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y2)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.90"/>'
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     top_label_y = min(top_label_y, eb_y1)
                     bot_label_y = max(bot_label_y, eb_y2)
 
-                # Value label cleanly above positive bars and below negative bars
                 val_lbl_y = (
-                    min(plot_y2 - 2.0, bot_label_y + 7.5)
+                    min(plot_y2 - 2.0, bot_label_y + 7.8)
                     if fv < 0
-                    else max(plot_y1 + 6.0, top_label_y - 3.5)
+                    else max(plot_y1 + 6.0, top_label_y - 3.2)
                 )
                 out.append(
                     "      "
                     + _render_multiline_text(
                         f"val-{mark_id}",
-                        [_format_num(fv)],
+                        [_minus_typographic(_format_num(fv))],
                         bx + bar_w * 0.5,
                         val_lbl_y,
-                        7.5,
+                        7.8,
                         font_stack,
-                        6.1,
-                        "#0F172A",
+                        6.3,
+                        "#111827",
                         anchor="middle",
                         all_bold=True,
                         css_class="bar-value-label",
@@ -1854,28 +2023,32 @@ def render_data_panel_svg(
             def x_to_pt(idx_r: int) -> float:
                 return plot_x1 + ((idx_r + 0.5) / max(1, n_rows)) * plot_w
 
-        # Decimate dense X-tick labels when n_rows > 12 so time-series / sweep curves never smear
         tick_step = max(1, math.ceil(n_rows / 10)) if n_rows > 12 else 1
+        uni_dec = _uniform_decimal_places([v for v in x_nums if v is not None]) if numeric_x else None
         for r_i, row in enumerate(table.rows):
             if tick_step > 1 and (r_i % tick_step != 0) and (r_i != n_rows - 1):
                 continue
             px = x_to_pt(r_i)
             key_val = row.get(x_col, str(r_i + 1))
+            if uni_dec is not None and x_nums[r_i] is not None:
+                disp_x = _minus_typographic(f"{x_nums[r_i]:.{uni_dec}f}")
+            else:
+                disp_x = _minus_typographic(key_val)
             out.append(
                 f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(px)}" y1="{_f(plot_y2)}" '
-                f'x2="{_f(px)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
+                f'x2="{_f(px)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
             )
             out.append(
                 "      "
                 + _render_multiline_text(
                     f"xtick-lbl-{letter}-{r_i}",
-                    [key_val],
+                    [disp_x],
                     px,
-                    plot_y2 + 10.5,
-                    8.0,
+                    plot_y2 + 11.2,
+                    8.5,
                     font_stack,
-                    6.2,
-                    "#1E293B",
+                    tick_font,
+                    "#1F2937",
                     anchor="middle",
                 )
             )
@@ -1889,11 +2062,31 @@ def render_data_panel_svg(
                     continue
                 ev = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
                 pts.append((x_to_pt(r_i), y_to_pt(fv), row.get("_row_idx", str(r_i + 1)), row.get(x_col, ""), fv, ev))
+            # Subtle translucent ±SD confidence band behind error bars (Nature / Science multi-series style)
+            if len(pts) >= 2 and any(ev is not None and ev > 0 for *_, ev in pts):
+                upper_pts = [f"{_f(px)},{_f(y_to_pt(min(y_max, fv + (ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in pts]
+                lower_pts = [f"{_f(px)},{_f(y_to_pt(max(y_min, fv - (ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in reversed(pts)]
+                out.append(
+                    f'      <polygon id="ribbon-{_esc(letter)}-{s_i}" class="confidence-ribbon" '
+                    f'points="{" ".join(upper_pts + lower_pts)}" fill="{_esc(stroke_hex)}" '
+                    f'fill-opacity="0.11" stroke="none"/>'
+                )
+            elif len(pts) >= 2 and len(y_cols) == 1 and is_log:
+                # Subtle editorial area wash under sparse single-series log curve
+                area_pts = [f"{_f(px)},{_f(py)}" for px, py, *_ in pts] + [
+                    f"{_f(pts[-1][0])},{_f(plot_y2)}",
+                    f"{_f(pts[0][0])},{_f(plot_y2)}",
+                ]
+                out.append(
+                    f'      <polygon id="area-{_esc(letter)}-{s_i}" class="curve-area-wash" '
+                    f'points="{" ".join(area_pts)}" fill="{_esc(stroke_hex)}" '
+                    f'fill-opacity="0.07" stroke="none"/>'
+                )
             if len(pts) >= 2:
                 pstr = " ".join(f"{_f(px)},{_f(py)}" for px, py, *_ in pts)
                 out.append(
                     f'      <polyline id="series-{_esc(letter)}-{s_i}" class="data-line" '
-                    f'points="{pstr}" fill="none" stroke="{_esc(stroke_hex)}" stroke-width="1.45" '
+                    f'points="{pstr}" fill="none" stroke="{_esc(stroke_hex)}" stroke-width="1.25" '
                     f'stroke-linecap="round" stroke-linejoin="round"/>'
                 )
             for px, py, row_idx, key_val, fv, ev in pts:
@@ -1901,30 +2094,49 @@ def render_data_panel_svg(
                 if ev is not None and ev > 0:
                     eb_y1 = y_to_pt(min(y_max, fv + ev))
                     eb_y2 = y_to_pt(max(y_min, fv - ev))
-                    cap = 3.0
+                    cap = 2.4
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
                         f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                        f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                        f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
-                        f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                        f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                     )
                 err_attr = f' data-err="{_f(ev)}"' if ev is not None else ""
-                out.append(
-                    f'      <circle id="{_esc(mark_id)}" class="data-mark line-mark" '
+                m_attrs = (
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f(fv)}"{err_attr} cx="{_f(px)}" cy="{_f(py)}" r="2.80" '
-                    f'fill="{_esc(stroke_hex)}" stroke="#FFFFFF" stroke-width="0.75"/>'
+                    f'data-value="{_f(fv)}"{err_attr}'
                 )
+                out.append(
+                    _render_series_marker_svg(
+                        mark_id, "data-mark line-mark", m_attrs, px, py, stroke_hex, s_i, r_pt=2.55
+                    )
+                )
+                if len(y_cols) == 1 and is_log and len(pts) <= 6:
+                    out.append(
+                        "      "
+                        + _render_multiline_text(
+                            f"val-{mark_id}",
+                            [_format_tick_val(fv, is_log=True)],
+                            px,
+                            max(plot_y1 + 6.5, py - 5.5),
+                            7.6,
+                            font_stack,
+                            6.1,
+                            "#1E293B",
+                            anchor="middle",
+                            all_bold=True,
+                        )
+                    )
 
     elif chart == "scatter" and n_rows > 0:
         x_nums = [_parse_float(row.get(x_col, "")) for row in table.rows]
@@ -1940,20 +2152,15 @@ def render_data_panel_svg(
                 tx = sx_to_pt(txv)
                 if tx < plot_x1 - 0.5 or tx > plot_x2 + 0.5:
                     continue
-                if abs(txv - x_min_v) > 1e-6:
-                    out.append(
-                        f'      <line id="grid-x-{_esc(letter)}-{t_i}" x1="{_f(tx)}" y1="{_f(plot_y1)}" '
-                        f'x2="{_f(tx)}" y2="{_f(plot_y2)}" stroke="#E2E8F0" stroke-width="0.60" stroke-dasharray="3,2"/>'
-                    )
                 out.append(
                     f'      <line id="tick-x-{_esc(letter)}-{t_i}" x1="{_f(tx)}" y1="{_f(plot_y2)}" '
-                    f'x2="{_f(tx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
+                    f'x2="{_f(tx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
                 )
                 out.append(
                     "      "
                     + _render_multiline_text(
-                        f"xtick-lbl-{letter}-{t_i}", [_format_num(txv)],
-                        tx, plot_y2 + 10.5, 8.0, font_stack, 6.2, "#334155", anchor="middle",
+                        f"xtick-lbl-{letter}-{t_i}", [_minus_typographic(_format_num(txv))],
+                        tx, plot_y2 + 11.2, 8.5, font_stack, tick_font, "#1F2937", anchor="middle",
                     )
                 )
 
@@ -1978,30 +2185,33 @@ def render_data_panel_svg(
                     if ev is not None and ev > 0:
                         eb_y1 = y_to_pt(min(y_max, fv + ev))
                         eb_y2 = y_to_pt(max(y_min, fv - ev))
-                        cap = 2.8
+                        cap = 2.4
                         out.append(
                             f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                             f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
                             f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                             f'x1="{_f(px)}" y1="{_f(eb_y1)}" x2="{_f(px)}" y2="{_f(eb_y2)}" '
-                            f'stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                            f'stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                         )
                         out.append(
                             f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y1)}" '
-                            f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                            f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                         )
                         out.append(
                             f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
-                            f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                            f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                         )
                     err_attr = f' data-err="{_f(ev)}"' if ev is not None else ""
-                    out.append(
-                        f'      <circle id="{_esc(mark_id)}" class="data-mark scatter-mark" '
+                    m_attrs = (
                         f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                         f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                        f'data-x-val="{_f(xv)}" data-value="{_f(fv)}"{err_attr} '
-                        f'cx="{_f(px)}" cy="{_f(py)}" r="3.00" fill="{_esc(stroke_hex)}" '
-                        f'fill-opacity="0.88" stroke="#FFFFFF" stroke-width="0.75"/>'
+                        f'data-x-val="{_f(xv)}" data-value="{_f(fv)}"{err_attr}'
+                    )
+                    out.append(
+                        _render_series_marker_svg(
+                            mark_id, "data-mark scatter-mark", m_attrs, px, py, stroke_hex, s_i,
+                            r_pt=2.35, fill_opacity=0.92,
+                        )
                     )
                 if pspec.fit == "linear" and not is_log and len(s_xs) >= 2:
                     ols = _linear_ols(s_xs, s_ys)
@@ -2015,36 +2225,41 @@ def render_data_panel_svg(
                             f'data-slope="{slope:.4f}" data-intercept="{intercept:.4f}" data-r2="{r2:.4f}" '
                             f'x1="{_f(sx_to_pt(fx1))}" y1="{_f(y_to_pt(fy1))}" '
                             f'x2="{_f(sx_to_pt(fx2))}" y2="{_f(y_to_pt(fy2))}" '
-                            f'stroke="{_esc(stroke_hex)}" stroke-width="1.20" stroke-dasharray="4,2.5"/>'
+                            f'stroke="{_esc(stroke_hex)}" stroke-width="0.95" stroke-dasharray="3.5,2.2"/>'
                         )
                         fit_lbl = f"R^{{2}} = {r2:.3f}" if len(y_cols) == 1 else f"{_format_sci_label(yc)}: R^{{2}} = {r2:.3f}"
+                        # Place regression statistic in the open upper corner opposite the trendline (zero point overlap)
+                        if slope >= 0:
+                            fit_x, fit_anchor = plot_x1 + 8.0, "start"
+                        else:
+                            fit_x, fit_anchor = plot_x2 - 6.0, "end"
                         out.append(
                             "      "
                             + _render_multiline_text(
                                 f"fit-lbl-{letter}-{s_i}", [fit_lbl],
-                                plot_x2 - 4.0, plot_y1 + 9.0 + fit_y_offset, 8.0,
-                                font_stack, 6.0, stroke_hex, anchor="end", all_bold=True,
+                                fit_x, plot_y1 + 11.0 + fit_y_offset, 8.5,
+                                font_stack, 6.6, stroke_hex, anchor=fit_anchor, all_bold=True,
                             )
                         )
-                        fit_y_offset += 9.5
+                        fit_y_offset += 10.0
 
     elif chart == "box" and n_rows > 0:
         n_series = max(1, len(y_cols))
         groups = list(box_groups_order) if box_rep_mode else [row.get(x_col, f"r{i + 1}") for i, row in enumerate(table.rows)]
         n_g = max(1, len(groups))
         slot_w = plot_w / n_g
-        box_w = min(28.0, (slot_w * 0.56) / n_series)
+        box_w = min(26.0, (slot_w * 0.52) / n_series)
         for g_i, g_key in enumerate(groups):
             slot_cx = plot_x1 + (g_i + 0.5) * slot_w
             out.append(
                 f'      <line id="tick-x-{_esc(letter)}-{g_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
-                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
+                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
             )
             out.append(
                 "      "
                 + _render_multiline_text(
-                    f"xtick-lbl-{letter}-{g_i}", [g_key], slot_cx, plot_y2 + 10.5,
-                    8.0, font_stack, 6.4, "#1E293B", anchor="middle", all_bold=True,
+                    f"xtick-lbl-{letter}-{g_i}", [g_key], slot_cx, plot_y2 + 11.2,
+                    8.5, font_stack, tick_font, "#111827", anchor="middle", all_bold=True,
                 )
             )
             for s_i, yc in enumerate(y_cols):
@@ -2067,40 +2282,40 @@ def render_data_panel_svg(
                     q3 = _quantile(g_vals, 0.75)
                     y_q1, y_q3, y_med = y_to_pt(q1), y_to_pt(q3), y_to_pt(med)
                     y_w_hi, y_w_lo = y_to_pt(v_max_g), y_to_pt(v_min_g)
-                    cap = min(4.5, box_w * 0.30)
+                    cap = min(3.8, box_w * 0.28)
                     mark_id = f"mark-{letter}-g{g_i}" if n_series == 1 else f"mark-{letter}-s{s_i}-g{g_i}"
                     out.append(
                         f'      <line id="whisker-{_esc(mark_id)}" x1="{_f(cx)}" y1="{_f(y_w_hi)}" '
-                        f'x2="{_f(cx)}" y2="{_f(y_w_lo)}" stroke="#334155" stroke-width="0.90"/>'
+                        f'x2="{_f(cx)}" y2="{_f(y_w_lo)}" stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line x1="{_f(cx - cap)}" y1="{_f(y_w_hi)}" x2="{_f(cx + cap)}" y2="{_f(y_w_hi)}" '
-                        f'stroke="#334155" stroke-width="0.90"/>'
+                        f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <line x1="{_f(cx - cap)}" y1="{_f(y_w_lo)}" x2="{_f(cx + cap)}" y2="{_f(y_w_lo)}" '
-                        f'stroke="#334155" stroke-width="0.90"/>'
+                        f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
                     out.append(
                         f'      <rect id="iqr-{_esc(mark_id)}" class="box-iqr" '
                         f'x="{_f(bx)}" y="{_f(min(y_q1, y_q3))}" width="{_f(box_w)}" '
-                        f'height="{_f(max(1.5, abs(y_q1 - y_q3)))}" rx="1.60" '
-                        f'fill="{_esc(fill_hex)}" fill-opacity="0.34" stroke="{_esc(fill_hex)}" stroke-width="1.05"/>'
+                        f'height="{_f(max(1.5, abs(y_q1 - y_q3)))}" rx="1.00" '
+                        f'fill="{_esc(fill_hex)}" fill-opacity="0.22" stroke="{_esc(fill_hex)}" stroke-width="0.75"/>'
                     )
                     out.append(
                         f'      <line id="{_esc(mark_id)}" class="data-mark box-mark" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(g_key)}" data-category="{_esc(cat_key)}" '
                         f'data-col="{_esc(yc)}" data-value="{_f(med)}" '
                         f'x1="{_f(bx)}" y1="{_f(y_med)}" x2="{_f(bx + box_w)}" y2="{_f(y_med)}" '
-                        f'fill="{_esc(fill_hex)}" stroke="#0F172A" stroke-width="1.65"/>'
+                        f'fill="{_esc(fill_hex)}" stroke="#0F172A" stroke-width="1.20"/>'
                     )
-                    # Deterministic symmetric replicate dot overlay
+                    # Deterministic symmetric borderless solid replicate dots (stroke="none")
                     n_pts = len(g_vals)
                     for d_i, dv in enumerate(g_vals):
-                        jit = 0.0 if n_pts <= 1 else (((d_i / (n_pts - 1)) - 0.5) * box_w * 0.58)
+                        jit = 0.0 if n_pts <= 1 else (((d_i / (n_pts - 1)) - 0.5) * box_w * 0.54)
                         out.append(
                             f'      <circle class="replicate-dot" cx="{_f(cx + jit)}" cy="{_f(y_to_pt(dv))}" '
-                            f'r="1.90" fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#FFFFFF" stroke-width="0.50"/>'
+                            f'r="1.75" fill="{_esc(fill_hex)}" fill-opacity="0.90" stroke="none"/>'
                         )
                 else:
                     row = table.rows[g_i]
@@ -2115,40 +2330,40 @@ def render_data_panel_svg(
                         eb_y2 = y_to_pt(max(y_min, fv - ev))
                         iqr_y1 = y_to_pt(min(y_max, fv + ev * 0.5))
                         iqr_y2 = y_to_pt(max(y_min, fv - ev * 0.5))
-                        cap = min(4.0, box_w * 0.30)
+                        cap = min(3.4, box_w * 0.28)
                         out.append(
                             f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                             f'data-panel="{_esc(letter)}" data-key="{_esc(g_key)}" data-col="{_esc(yc)}" '
                             f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                             f'x1="{_f(cx)}" y1="{_f(eb_y1)}" x2="{_f(cx)}" y2="{_f(eb_y2)}" '
-                            f'stroke="#334155" stroke-width="0.90"/>'
+                            f'stroke="#1E293B" stroke-width="0.65"/>'
                         )
                         out.append(
                             f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(cx - cap)}" y1="{_f(eb_y1)}" '
-                            f'x2="{_f(cx + cap)}" y2="{_f(eb_y1)}" stroke="#334155" stroke-width="0.90"/>'
+                            f'x2="{_f(cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.65"/>'
                         )
                         out.append(
                             f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(cx - cap)}" y1="{_f(eb_y2)}" '
-                            f'x2="{_f(cx + cap)}" y2="{_f(eb_y2)}" stroke="#334155" stroke-width="0.90"/>'
+                            f'x2="{_f(cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.65"/>'
                         )
                         out.append(
                             f'      <rect id="iqr-{_esc(mark_id)}" class="box-iqr" '
                             f'x="{_f(bx)}" y="{_f(min(iqr_y1, iqr_y2))}" width="{_f(box_w)}" '
-                            f'height="{_f(max(2.0, abs(iqr_y2 - iqr_y1)))}" rx="1.60" '
-                            f'fill="{_esc(fill_hex)}" fill-opacity="0.32" stroke="{_esc(fill_hex)}" stroke-width="1.05"/>'
+                            f'height="{_f(max(2.0, abs(iqr_y2 - iqr_y1)))}" rx="1.00" '
+                            f'fill="{_esc(fill_hex)}" fill-opacity="0.22" stroke="{_esc(fill_hex)}" stroke-width="0.75"/>'
                         )
                     py = y_to_pt(fv)
                     out.append(
                         f'      <line x1="{_f(bx)}" y1="{_f(py)}" x2="{_f(bx + box_w)}" y2="{_f(py)}" '
-                        f'stroke="#0F172A" stroke-width="1.50"/>'
+                        f'stroke="#0F172A" stroke-width="1.20"/>'
                     )
                     err_attr = f' data-err="{_f(ev)}"' if ev is not None else ""
                     out.append(
                         f'      <circle id="{_esc(mark_id)}" class="data-mark box-mark" '
                         f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                         f'data-key="{_esc(g_key)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
-                        f'data-value="{_f(fv)}"{err_attr} cx="{_f(cx)}" cy="{_f(py)}" r="2.70" '
-                        f'fill="{_esc(fill_hex)}" stroke="#FFFFFF" stroke-width="0.75"/>'
+                        f'data-value="{_f(fv)}"{err_attr} cx="{_f(cx)}" cy="{_f(py)}" r="2.20" '
+                        f'fill="{_esc(fill_hex)}" stroke="none"/>'
                     )
 
     out.append("    </g>")
@@ -2616,7 +2831,9 @@ def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -
             if tag == "rect" and "y" in child.attrib:
                 top_y = float(child.attrib["y"])
                 bh = float(child.attrib.get("height", "0"))
-                if not is_log_y and y_min < 0.0 and abs(top_y - zero_y) <= 0.85 and (top_y + bh) > zero_y + 0.85:
+                if "line-mark" in cls or "scatter-mark" in cls:
+                    ref_y = top_y + 0.5 * bh
+                elif not is_log_y and y_min < 0.0 and abs(top_y - zero_y) <= 0.85 and (top_y + bh) > zero_y + 0.85:
                     ref_y = top_y + bh
                 else:
                     ref_y = top_y
@@ -2624,6 +2841,15 @@ def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -
             elif tag == "circle" and "cy" in child.attrib:
                 cy = float(child.attrib["cy"])
                 out[(letter, key, col)] = _decode_axis_coord(cy, plot_y1, plot_y2, y_min, y_max, is_log=is_log_y, inverted=True)
+            elif tag == "polygon" and "points" in child.attrib:
+                ys_p = [
+                    float(pair.split(",", 1)[1])
+                    for pair in child.attrib["points"].strip().split()
+                    if "," in pair
+                ]
+                if ys_p:
+                    cy_p = sum(ys_p) / len(ys_p)
+                    out[(letter, key, col)] = _decode_axis_coord(cy_p, plot_y1, plot_y2, y_min, y_max, is_log=is_log_y, inverted=True)
             elif tag == "line" and "y1" in child.attrib:
                 ly = 0.5 * (float(child.attrib["y1"]) + float(child.attrib.get("y2", child.attrib["y1"])))
                 out[(letter, key, col)] = _decode_axis_coord(ly, plot_y1, plot_y2, y_min, y_max, is_log=is_log_y, inverted=True)
@@ -3222,7 +3448,7 @@ def verify_data_svg(
             has_cb = any("data-colorbar" in e.attrib.get("class", "") for e in panel_el.iter())
             if not has_cb:
                 dt1_issues.append(f"panel {letter}: heatmap colorbar missing")
-        elif chart_kind == "hbar" and len(y_cols) == 1:
+        elif chart_kind in ("hbar", "line", "scatter") and len(y_cols) == 1 and not bp.data_spec.legend.strip():
             pass
         else:
             if set(legend_cats) != set(used_cats) or len(legend_cats) != len(set(legend_cats)):

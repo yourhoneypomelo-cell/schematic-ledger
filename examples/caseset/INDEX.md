@@ -8,11 +8,11 @@ All figures rebuild **byte-identically** from their gold ledgers/patches using `
 
 | File | Case ID | Kind | Mode | Expected SVG Bytes | Expected SVG SHA-256 |
 | --- | --- | --- | --- | ---: | --- |
-| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 12663 | `a4066d78698771a89e3ebc4a08194ae9b3a6a8d55d5b6903188bf11fd3fe3d0a` |
-| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 12781 | `4d9f9a60533d12ab54056f989c1d701d1e07495594efa409e3c0ad6e371abc01` |
-| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 16125 | `373929ca8026c8dc357dfe1a19bc33c05c5f78d69f1a3d265057af5361bdf074` |
-| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 19990 | `fa997374f84ff54d2ac67d2ef4376d5d657b29ce90d7752833cd8c658992f7cd` |
-| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 21158 | `662066961374744041354e6f57261e66fd18b9f53b0372e6234ce6fa0328daba` |
+| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 15305 | `c39ae583eb2f91e684972f92bde5006177218ce28ef4862ade87391f3aa63dc8` |
+| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 18330 | `94322a8a59825ac3444414b605ee3c883c87b6477ee542b12dd2f1b72eb36f8b` |
+| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 21854 | `090c3a28eb68857ab9594da17dd8042f2a247c393104accf15d8619b2d1d8487` |
+| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 25638 | `3093730989cdec3197b99f49f924034c3ef2af7d70a4fdccc225d7aa104054e5` |
+| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 24533 | `cf50ed19997afdbc1037b8a0a12bf62c39640e2f637bc22c8cc4eae74602d9c5` |
 | `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1205 | `d4753dc1f68e70f9ab4a95027537b7e4fab0259320a3f3aa8f6cfa24066cfca0` |
 
 ## How to Rebuild Any Case

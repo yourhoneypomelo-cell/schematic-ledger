@@ -22,6 +22,7 @@ from . import (
     SIZE_WIDTH_MM,
     STRUCTURE_LAYER_CYCLE,
 )
+from .icons import infer_group_motif, infer_node_icon
 from .ledger import EdgeSpec, GroupSpec, Ledger, NodeSpec, PanelSpec
 
 MM_TO_PT = 72.0 / 25.4
@@ -95,6 +96,8 @@ class PlacedNode:
     rx: float
     is_slab: bool = False
     show_accent_bar: bool = False
+    icon: str = ""
+    icon_pad_l: float = 0.0
 
 
 @dataclass
@@ -110,6 +113,7 @@ class PlacedGroup:
     header_text: str
     depth: int = 0
     header_align: str = "start"
+    motif: str = "compartment"
 
 
 @dataclass
@@ -128,6 +132,8 @@ class PlacedEdge:
     label_anchor: Optional[tuple[float, float]] = None
     label_drift_pt: float = 0.0
     label_needs_leader: bool = False
+    label_needs_border: bool = False
+    label_on_wire: bool = False
     label_vertical: bool = False
 
 
@@ -261,30 +267,41 @@ def measure_text_pt(text: str, font_size: float, bold: bool = False) -> float:
     return total * font_size * scale
 
 
-def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False) -> list[str]:
+def _wrap_segment(
+    text: str,
+    font_size: float,
+    max_w: float,
+    bold: bool = False,
+    cont_font_size: Optional[float] = None,
+    cont_bold: Optional[bool] = None,
+) -> list[str]:
     words = text.split()
     if not words:
         return []
     lines: list[str] = []
     cur = ""
     for word in words:
+        use_fs = font_size if not lines else (cont_font_size if cont_font_size is not None else font_size)
+        use_b = bold if not lines else (cont_bold if cont_bold is not None else bold)
         cand = f"{cur} {word}".strip() if cur else word
-        if measure_text_pt(cand, font_size, bold=bold) <= max_w:
+        if measure_text_pt(cand, use_fs, bold=use_b) <= max_w:
             cur = cand
             continue
         if cur:
             lines.append(cur)
             cur = ""
+            use_fs = cont_font_size if cont_font_size is not None else font_size
+            use_b = cont_bold if cont_bold is not None else bold
         # Word alone fits?
-        if measure_text_pt(word, font_size, bold=bold) <= max_w:
+        if measure_text_pt(word, use_fs, bold=use_b) <= max_w:
             cur = word
             continue
         # Break long word cleanly on '-', '/', '_' delimiters first before character chunks
         sub_tokens = [t for t in re.split(r"(?<=[/\-_])", word) if t]
-        if len(sub_tokens) > 1 and all(measure_text_pt(t, font_size, bold=bold) <= max_w for t in sub_tokens):
+        if len(sub_tokens) > 1 and all(measure_text_pt(t, use_fs, bold=use_b) <= max_w for t in sub_tokens):
             sub_cur = ""
             for st in sub_tokens:
-                if sub_cur and measure_text_pt(sub_cur + st, font_size, bold=bold) > max_w:
+                if sub_cur and measure_text_pt(sub_cur + st, use_fs, bold=use_b) > max_w:
                     lines.append(sub_cur)
                     sub_cur = st
                 else:
@@ -293,7 +310,7 @@ def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False)
             continue
         chunk = ""
         for ch in word:
-            if chunk and measure_text_pt(chunk + ch, font_size, bold=bold) > max_w:
+            if chunk and measure_text_pt(chunk + ch, use_fs, bold=use_b) > max_w:
                 lines.append(chunk)
                 chunk = ch
             else:
@@ -310,7 +327,7 @@ def wrap_node_label(
     detail_font: float,
     max_w: float,
 ) -> list[str]:
-    """Wrap a node label cleanly, preferring a split before parenthetical details."""
+    """Wrap a node label cleanly, matching svgout (line 0 title_font bold, lines 1+ detail_font regular)."""
     clean = " ".join(label.split())
     if not clean:
         return [""]
@@ -322,12 +339,12 @@ def wrap_node_label(
     if paren_idx > 1 and clean.endswith(")"):
         head = clean[:paren_idx].strip()
         tail = clean[paren_idx + 1:].strip()
-        head_lines = _wrap_segment(head, title_font, max_w, bold=True)
+        head_lines = _wrap_segment(head, title_font, max_w, bold=True, cont_font_size=detail_font, cont_bold=False)
         tail_lines = _wrap_segment(tail, detail_font, max_w, bold=False)
         if head_lines and tail_lines:
             return head_lines + tail_lines
 
-    all_lines = _wrap_segment(clean, title_font, max_w, bold=True)
+    all_lines = _wrap_segment(clean, title_font, max_w, bold=True, cont_font_size=detail_font, cont_bold=False)
     return all_lines or [clean]
 
 
@@ -719,7 +736,7 @@ def _resolve_node_style(
         fill = node.color or cyc["fill"]
         stroke = cyc["stroke"]
         accent = cyc["accent"]
-        rx = 2.0
+        rx = 0.0
         is_slab = True
     elif kind == "workflow" and node.ntype in ("process", "output", "default"):
         show_accent_bar = True
@@ -754,7 +771,10 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.label
                     n.label = val
-                    allowed_ids.update({f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}", f"box-node-{tgt}"})
+                    allowed_ids.update({
+                        f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}",
+                        f"box-node-{tgt}", f"shape-node-{tgt}", f"icon-node-{tgt}",
+                    })
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -778,7 +798,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.color or "default"
                     n.color = val
-                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"accent-node-{tgt}"})
+                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"accent-node-{tgt}", f"grad-node-{tgt}", f"icon-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -789,7 +809,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.ntype
                     n.ntype = val
-                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}"})
+                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"grad-node-{tgt}", f"icon-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -910,18 +930,23 @@ def layout_figure(
                 slab_idx += 1
             n_title_f = node_title_font
             n_detail_f = node_detail_font
+            is_dia_l = (node.shape or "").lower() == "diamond" or node.ntype in ("checkpoint", "decision")
+            inf_ic_l = infer_node_icon(node.ntype, node.label, node.shape, getattr(node, "icon", ""))
             if node.id in locked_positions:
                 lx, ly, lw, lh = locked_positions[node.id]
-                pad_x = 9.0 if kind == "workflow" else 7.0
-                lines = wrap_node_label(node.label, n_title_f, n_detail_f, max(24.0, lw - 2.0 * pad_x))
+                # Preserve exact v1 icon presence & clearance so v1 -> v2 locked edits never add/drop icon-node-*!
+                use_ic_l = inf_ic_l if (inf_ic_l and not is_dia_l and lw >= 56.0) else ""
+                ic_pad_l = (13.5 if (is_narrow or n_cols >= 4) else 15.0) if use_ic_l else 0.0
+                pad_x = 7.0 if (kind == "workflow" and n_cols < 4) else (6.0 if n_cols >= 4 else 7.0)
+                lines = wrap_node_label(node.label, n_title_f, n_detail_f, max(24.0, lw - 2.0 * pad_x - ic_pad_l))
                 line_h = n_title_f * 1.30
                 # Keep exact locked box height whenever tighter padding/leading fits cleanly at full font size first
                 if len(lines) * line_h + 2.0 > lh:
-                    for scale_f, px_try in ((1.0, 4.5), (0.96, 4.5), (0.92, 5.0), (0.86, 4.5), (0.80, 4.0), (0.74, 3.5)):
+                    for scale_f, px_try in ((1.0, 4.5), (0.96, 4.2), (0.94, 4.0), (0.92, 4.0), (0.89, 3.8), (0.86, 3.8), (0.80, 3.6), (0.74, 3.5)):
                         tf_try = max(5.1, node_title_font * scale_f)
                         df_try = max(5.0, node_detail_font * scale_f)
-                        l_try = wrap_node_label(node.label, tf_try, df_try, max(24.0, lw - 2.0 * px_try))
-                        lh_try = tf_try * 1.14
+                        l_try = wrap_node_label(node.label, tf_try, df_try, max(24.0, lw - 2.0 * px_try - ic_pad_l))
+                        lh_try = tf_try * 1.08
                         if len(l_try) * lh_try + 2.0 <= lh:
                             n_title_f, n_detail_f, lines, line_h = tf_try, df_try, l_try, lh_try
                             break
@@ -931,7 +956,9 @@ def layout_figure(
                 # Newly added node in v2: place below existing nodes
                 max_y = max((v[1] + v[3] for v in locked_positions.values()), default=cursor_y)
                 lw = 120.0
-                lines = wrap_node_label(node.label, n_title_f, n_detail_f, lw - 16.0)
+                use_ic_l = inf_ic_l if (inf_ic_l and not is_dia_l) else ""
+                ic_pad_l = (14.5 if is_narrow else 16.5) if use_ic_l else 0.0
+                lines = wrap_node_label(node.label, n_title_f, n_detail_f, max(24.0, lw - 16.0 - ic_pad_l))
                 line_h = n_title_f * 1.28
                 rect = Rect(margin_x + corridor_pad_x, max_y + 24.0, lw, max(26.0, len(lines) * line_h + 12.0))
             pn = PlacedNode(
@@ -950,19 +977,21 @@ def layout_figure(
                 rx=rx,
                 is_slab=is_slab,
                 show_accent_bar=accent_bar,
+                icon=use_ic_l,
+                icon_pad_l=ic_pad_l,
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
     elif n_rows > 0 and n_cols > 0:
         # Compute generous per-column gap (extra clearance for inter-group borders, horizontal edge labels,
         # parallel horizontal edges, and structure-stack side carrier arrows — P2/P4/P14)
-        base_col_gap = 22.0 if is_narrow else (30.0 if kind == "workflow" else 36.0)
+        base_col_gap = 22.0 if (is_narrow or n_cols >= 4) else (28.0 if kind == "workflow" else 34.0)
         col_gaps: list[float] = []
         for c in range(n_cols - 1):
             g_left = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c and n.group}
             g_right = {n.group for n in ledger.nodes if grid_pos[n.id][1] == c + 1 and n.group}
             if g_left != g_right and g_left and g_right:
-                extra = 32.0  # Both sides are in distinct groups (each pads 11 pt outward + clear gutter)
+                extra = 30.0  # Both sides are in distinct groups (each pads 11 pt outward + clear gutter)
             elif g_left != g_right and (g_left or g_right):
                 extra = 22.0  # One side is grouped (11 pt pad + clear gutter)
             else:
@@ -980,8 +1009,8 @@ def layout_figure(
             lbl_need = 0.0
             horiz_pair_counts: dict[int, int] = {}
             if n_cols <= 5:
-                max_lbl_gap = 96.0 if n_cols >= 4 else 108.0
-                grp_pad_bonus = 18.0 if (g_left != g_right and g_left and g_right) else (11.0 if (g_left != g_right and (g_left or g_right)) else 0.0)
+                max_lbl_gap = 92.0 if n_cols >= 4 else 104.0
+                grp_pad_bonus = 20.0 if (g_left != g_right and g_left and g_right) else (13.0 if (g_left != g_right and (g_left or g_right)) else 0.0)
                 for e in ledger.edges:
                     if e.src in grid_pos and e.dst in grid_pos:
                         sr, sc = grid_pos[e.src]
@@ -994,33 +1023,58 @@ def layout_figure(
                                 w_floor = max((measure_text_pt(w, edge_font) for w in words_e), default=20.0) + 1.5
                                 w_lines = wrap_plain_text(et, edge_font, max(56.0, w_floor), bold=False)
                                 pill_w = max((measure_text_pt(ln, edge_font) for ln in w_lines), default=20.0) + 6.5
-                                lw_est = min(max_lbl_gap, pill_w + 15.5 + grp_pad_bonus)
+                                lw_est = min(max_lbl_gap, pill_w + 13.5 + grp_pad_bonus)
                                 lbl_need = max(lbl_need, lw_est)
                 if any(cnt >= 2 for cnt in horiz_pair_counts.values()):
-                    lbl_need = max(lbl_need, 76.0)
+                    lbl_need = max(lbl_need, 74.0)
             col_gaps.append(max(base_col_gap + extra, lbl_need))
         total_col_gaps = sum(col_gaps)
         avail_for_cols = max(68.0 * n_cols, grid_usable_w - total_col_gaps)
 
-        # Estimate label width demand per column so wider columns get proportionally more space
-        # and no single scientific word (e.g. "Immunopurification") is awkwardly broken mid-word.
+        # Estimate label width demand per column (including vector icon clearance so NO single
+        # scientific word is ever split mid-word, and single-col group headers avoid 3-line wrapping!)
         col_demand: list[float] = []
         col_min_word: list[float] = []
+        ic_est_pad = 13.5 if (is_narrow or n_cols >= 4) else 15.0
         for c in range(n_cols):
             cnodes = [n for n in ledger.nodes if grid_pos[n.id][1] == c]
             if not cnodes:
                 col_demand.append(72.0)
                 col_min_word.append(54.0)
             else:
-                max_lbl = max(measure_text_pt(n.label, node_title_font, bold=True) for n in cnodes)
-                longest_word_w = max(
-                    (measure_text_pt(w, node_title_font, bold=True) for n in cnodes for w in n.label.split()),
-                    default=40.0,
-                )
-                pad_x_est = 7.0 if kind == "workflow" else 6.0
-                min_w_for_word = min(132.0, longest_word_w + 2.0 * pad_x_est + 4.0)
-                col_min_word.append(max(56.0 if is_narrow else 66.0, min_w_for_word))
-                col_demand.append(max(min_w_for_word, min(180.0, max_lbl * 0.58 + 20.0)))
+                def _node_ic_pad(nd: NodeSpec) -> float:
+                    is_d = (nd.shape or "").lower() == "diamond" or nd.ntype in ("checkpoint", "decision")
+                    if is_d:
+                        return 0.0
+                    return ic_est_pad if infer_node_icon(nd.ntype, nd.label, nd.shape, getattr(nd, "icon", "")) else 0.0
+
+                def _word_w(nd: NodeSpec) -> float:
+                    toks = nd.label.split()
+                    if not toks:
+                        return 40.0
+                    icp = _node_ic_pad(nd)
+                    best = 40.0
+                    in_detail = False
+                    for ti, w in enumerate(toks):
+                        if w.startswith("(") or ti >= 2:
+                            in_detail = True
+                        fs = node_detail_font if in_detail else node_title_font
+                        best = max(best, measure_text_pt(w, fs, bold=(not in_detail)) + icp)
+                    return best
+
+                max_lbl = max(measure_text_pt(n.label, node_title_font, bold=True) + _node_ic_pad(n) for n in cnodes)
+                longest_word_w = max((_word_w(n) for n in cnodes), default=40.0)
+                pad_x_est = 7.0 if (kind == "workflow" and n_cols < 4) else (6.0 if n_cols >= 4 else 7.0)
+                min_w_for_word = min(148.0, longest_word_w + 2.0 * pad_x_est + 2.5)
+                # Give single-column groups with long headers room to stay on <= 2 balanced lines
+                for g in ledger.groups:
+                    g_cols = {grid_pos[n.id][1] for n in ledger.nodes if g.id in _group_ancestors(n.group, gmap)}
+                    if g_cols == {c}:
+                        gw_half = measure_text_pt(g.label, group_font, bold=True) * 0.56 + 10.0
+                        if gw_half > min_w_for_word:
+                            min_w_for_word = max(min_w_for_word, min(124.0, gw_half))
+                col_min_word.append(max(58.0 if is_narrow else 72.0, min_w_for_word))
+                col_demand.append(max(min_w_for_word, min(186.0, max_lbl * 0.62 + 22.0)))
 
         # If total single-word floor exceeds available width, widen canvas cleanly rather than splitting words
         min_sum = sum(col_min_word)
@@ -1042,9 +1096,9 @@ def layout_figure(
             slack_sum = sum(slack) or 1.0
             col_widths = [col_widths[c] - excess * (slack[c] / slack_sum) for c in range(n_cols)]
         # Clamp widths cleanly so cards aren't over-stretched and side bypass corridors + labels stay inside width_mm
-        max_card_w = 136.0 if (not is_narrow and n_cols >= 3) else (165.0 if not is_narrow else 132.0)
+        max_card_w = 152.0 if (not is_narrow and n_cols >= 3) else (174.0 if not is_narrow else 138.0)
         if kind == "structure":
-            max_card_w = 148.0 if not is_narrow else 124.0
+            max_card_w = 156.0 if not is_narrow else 130.0
         col_widths = [max(col_min_word[c], min(col_widths[c], max_card_w)) for c in range(n_cols)]
 
         # Center the grid horizontally inside usable_w
@@ -1060,18 +1114,30 @@ def layout_figure(
         qty_vals = [n.qty for n in ledger.nodes if n.qty is not None and n.qty > 0]
         max_qty = max(qty_vals) if qty_vals else 0.0
 
-        # Pre-compute node text wrapping and individual node heights
+        # Pre-compute node text wrapping, vector icon reservation, and individual node heights
         node_lines_map: dict[str, list[str]] = {}
         node_h_map: dict[str, float] = {}
         node_w_map: dict[str, float] = {}
+        node_icon_map: dict[str, str] = {}
+        node_icon_pad_map: dict[str, float] = {}
         line_h = node_title_font * 1.30
         pad_y = (6.5 if is_narrow else 8.0) * (1.0 if _compact_level == 0 else (0.78 if _compact_level == 1 else 0.62))
 
         for node in ledger.nodes:
             r, c = grid_pos[node.id]
             cw = col_widths[c]
-            pad_x = 9.0 if kind == "workflow" else 7.0
-            lines = wrap_node_label(node.label, node_title_font, node_detail_font, max(28.0, cw - 2.0 * pad_x))
+            pad_x = 7.0 if (kind == "workflow" and n_cols < 4) else (6.0 if n_cols >= 4 else 7.0)
+            is_slab = kind == "structure" and (node.ntype in ("layer", "electrode") or node.qty is not None)
+            is_diamond = (node.shape or "").lower() == "diamond" or node.ntype in ("checkpoint", "decision")
+            is_hex = (node.shape or "").lower() == "hexagon" or node.ntype == "complex"
+            # Infer domain/form scientific vector icon (skip inside narrow diamonds or ultra-tiny cells)
+            inferred_ic = infer_node_icon(node.ntype, node.label, node.shape, getattr(node, "icon", ""))
+            use_ic = inferred_ic if (inferred_ic and not is_diamond and cw >= (52.0 if is_narrow else 56.0)) else ""
+            ic_pad = (13.5 if (is_narrow or n_cols >= 4) else 15.0) if use_ic else 0.0
+            node_icon_map[node.id] = use_ic
+            node_icon_pad_map[node.id] = ic_pad
+
+            lines = wrap_node_label(node.label, node_title_font, node_detail_font, max(28.0, cw - 2.0 * pad_x - ic_pad))
             node_lines_map[node.id] = lines
 
             # Compute required text width so short labels don't sit in huge empty boxes (except structure slabs)
@@ -1079,15 +1145,16 @@ def layout_figure(
                 measure_text_pt(ln, node_title_font if idx == 0 else node_detail_font, bold=(idx == 0))
                 for idx, ln in enumerate(lines)
             )
-            is_slab = kind == "structure" and (node.ntype in ("layer", "electrode") or node.qty is not None)
-            is_diamond = (node.shape or "").lower() == "diamond" or node.ntype in ("checkpoint", "decision")
-            is_hex = (node.shape or "").lower() == "hexagon" or node.ntype == "complex"
             if is_slab:
                 nw = cw
             else:
-                min_nw = min(cw, 66.0 if is_narrow else 88.0)
+                min_nw = min(cw, 70.0 if is_narrow else 92.0)
                 extra_shape_w = 24.0 if is_diamond else (12.0 if is_hex else 0.0)
-                nw = min(cw, max(min_nw, max_line_w + 2.0 * pad_x + 6.0 + extra_shape_w))
+                nw = min(cw, max(min_nw, max_line_w + 2.0 * pad_x + 6.0 + extra_shape_w + ic_pad))
+                # If clamping shrunk width too close to icon + text, drop icon gracefully so text never crowds
+                if use_ic and (max_line_w + ic_pad + 10.0 > nw):
+                    node_icon_map[node.id] = ""
+                    node_icon_pad_map[node.id] = 0.0
             node_w_map[node.id] = nw
 
             text_h = len(lines) * line_h
@@ -1151,7 +1218,8 @@ def layout_figure(
                     and (r + 1) not in group_starts_at
                 )
                 if both_slabs_same_grp:
-                    gap = 6.0
+                    # Flush-bonded device cross-section interface (Nature Energy perovskite stack standard)
+                    gap = 0.0
                 else:
                     gap = base_row_gap
                     if r in group_ends_at:
@@ -1173,7 +1241,7 @@ def layout_figure(
             else:
                 cy_acc += row_heights[r] + ((14.0 if r in group_ends_at else 6.0) * (1.0 if _compact_level == 0 else 0.80))
 
-        # Build PlacedNode objects
+        # Build PlacedNode objects (with continuous flush-bonded cross-section slabs on structure figures!)
         slab_idx = 0
         for node in ledger.nodes:
             r, c = grid_pos[node.id]
@@ -1200,9 +1268,34 @@ def layout_figure(
                 rx=rx,
                 is_slab=is_slab,
                 show_accent_bar=accent_bar,
+                icon=node_icon_map.get(node.id, ""),
+                icon_pad_l=node_icon_pad_map.get(node.id, 0.0),
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
+
+        # For structure diagrams, pack adjacent device slabs flush (gap=0) inside each stack column
+        # and ensure non-slab annotation cards in side columns maintain generous >=16 pt vertical spacing!
+        if kind == "structure":
+            by_col_nodes: dict[int, list[PlacedNode]] = {}
+            for pn in placed_nodes:
+                by_col_nodes.setdefault(pn.col, []).append(pn)
+            for _c_idx, c_list in by_col_nodes.items():
+                c_list.sort(key=lambda p: (p.row, p.rect.y))
+                slabs_in_col = [p for p in c_list if p.is_slab]
+                if len(slabs_in_col) >= 2:
+                    cur_sy = slabs_in_col[0].rect.y
+                    for p in slabs_in_col:
+                        p.rect = Rect(p.rect.x, cur_sy, p.rect.w, p.rect.h)
+                        cur_sy += p.rect.h
+                non_slabs = [p for p in c_list if not p.is_slab]
+                if len(non_slabs) >= 2:
+                    min_card_gap = 18.0
+                    for k_ns in range(1, len(non_slabs)):
+                        prev_ns = non_slabs[k_ns - 1]
+                        cur_ns = non_slabs[k_ns]
+                        if cur_ns.rect.y < prev_ns.rect.y2 + min_card_gap:
+                            cur_ns.rect = Rect(cur_ns.rect.x, prev_ns.rect.y2 + min_card_gap, cur_ns.rect.w, cur_ns.rect.h)
 
     # 3. Compute Group bounding boxes bottom-up around their members
     placed_groups = _place_groups(ledger, placed_nodes, node_by_id, group_font, is_narrow)
@@ -1321,14 +1414,14 @@ def layout_figure(
         if not any_panel_at:
             for idx, pspec in enumerate(ledger.panels):
                 letter = pspec.id.lower() if len(pspec.id) == 1 else chr(base_letter_ord + idx)
-                panel_h = (155.0 if not is_narrow else 130.0) * (1.0 if _compact_level == 0 else 0.88)
+                panel_h = (174.0 if not is_narrow else 138.0) * (1.0 if _compact_level == 0 else 0.88)
                 prect = Rect(margin_x, cursor_y, usable_w, panel_h)
                 ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
                 placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=ptitle))
                 cursor_y = prect.y2 + (10.0 * v_scale)
         else:
             # 2D Multi-Panel Grid Composition (e.g. a / (b | c) or 2x2) honoring PanelSpec.at!
-            panel_gutter = (8.0 if is_narrow else 10.0)
+            panel_gutter = (10.0 if is_narrow else 14.0)
             placed_specs: list[tuple[int, PanelSpec, int, int, int, int]] = []
             max_spec_r = max((p.at.row_end for p in ledger.panels if p.at is not None), default=0)
             auto_r = max_spec_r + 1
@@ -1356,7 +1449,7 @@ def layout_figure(
             row_bot: dict[int, float] = {}
             for gr in all_grid_rows:
                 nc_r = row_max_c[gr]
-                base_h = (146.0 if nc_r >= 2 else 155.0) if not is_narrow else 128.0
+                base_h = (150.0 if nc_r >= 2 else 166.0) if not is_narrow else 132.0
                 row_h = base_h * (1.0 if _compact_level == 0 else 0.86)
                 row_top[gr] = cursor_y
                 row_bot[gr] = cursor_y + row_h
@@ -1551,29 +1644,40 @@ def _place_groups(
     # Process deepest groups first so parent groups enclose child groups cleanly
     ordered = sorted(ledger.groups, key=lambda g: (-depths[g.id], ledger.groups.index(g)))
     placed_map: dict[str, PlacedGroup] = {}
-    pad_x = 8.0 if is_narrow else 11.0
-    pad_bottom = 8.0 if is_narrow else 11.0
+    base_pad_x = 10.0 if is_narrow else 13.0
+    base_pad_bottom = 10.0 if is_narrow else 13.0
     header_h = group_font * 1.35 + 6.0
 
     for idx, g in enumerate(ordered):
         child_rects: list[Rect] = []
+        has_child_ptm = False
         for n in placed_nodes:
             if n.spec.group == g.id:
                 child_rects.append(n.rect)
+                if getattr(n.spec, "ptm", ""):
+                    has_child_ptm = True
         for cg in ledger.groups:
             if cg.parent == g.id and cg.id in placed_map:
                 child_rects.append(placed_map[cg.id].rect)
         if not child_rects:
             continue
 
+        motif = infer_group_motif(getattr(g, "style", ""), g.label, ledger.figure.kind)
+        is_mem = motif == "membrane"
+        is_cat = motif == "catalyst"
+        pad_x = (base_pad_x + 2.5) if is_mem else base_pad_x
+        pad_bottom = (base_pad_bottom + 2.0) if is_mem else ((base_pad_bottom + 11.0) if is_cat else base_pad_bottom)
+        top_clear = (10.5 if is_mem else 8.0) + (5.5 if has_child_ptm else 0.0)
+
         x1 = min(r.x for r in child_rects) - pad_x
-        y1 = min(r.y for r in child_rects) - header_h - 6.0
+        y1 = min(r.y for r in child_rects) - header_h - top_clear
         x2 = max(r.x2 for r in child_rects) + pad_x
         y2 = max(r.y2 for r in child_rects) + pad_bottom
 
-        # Ensure header label fits inside group width (wrap to 2 lines if needed)
+        # Ensure header label fits inside group width (account for workflow stage badge when present)
         gw = x2 - x1
-        lbl_lines = wrap_plain_text(g.label, group_font, max(50.0, gw - 12.0), bold=True)
+        hdr_pad_extra = 16.0 if motif == "workflow_stage" else 0.0
+        lbl_lines = wrap_plain_text(g.label, group_font, max(50.0, gw - 12.0 - hdr_pad_extra), bold=True)
         real_header_h = max(header_h, len(lbl_lines) * (group_font * 1.25) + 6.0)
         if real_header_h > header_h:
             y1 -= real_header_h - header_h
@@ -1592,6 +1696,7 @@ def _place_groups(
             header_bg=pal["header_bg"],
             header_text=pal["header_text"],
             depth=depths[g.id],
+            motif=motif,
         )
 
     # Return outer-to-inner drawing order so parent fills draw behind child groups
@@ -1655,8 +1760,78 @@ def _pick_sides(
     return (ss, ds)
 
 
-def _anchor_on_side(rect: Rect, side: str, frac: float) -> tuple[float, float]:
+def _resolve_shape_kind(node: Optional[NodeSpec]) -> str:
+    """Resolve rendered SVG shape kind identically to svgout._resolve_node_shape (P23)."""
+    if node is None:
+        return "rect"
+    explicit = (node.shape or "").strip().lower()
+    if explicit in ("rect", "pill", "capsule", "hexagon", "diamond", "ellipse"):
+        return explicit
+    nt = (node.ntype or "").strip().lower()
+    if nt == "metabolite":
+        return "pill"
+    if nt in ("checkpoint", "decision"):
+        return "diamond"
+    if nt == "complex":
+        return "hexagon"
+    return "rect"
+
+
+def _anchor_on_side(rect: Rect, side: str, frac: float, shape: str = "rect") -> tuple[float, float]:
+    """Compute exact point on the visible perimeter of `shape` along `side` at fraction `frac` (P23)."""
     f = max(0.18, min(0.82, frac))
+    sh = (shape or "rect").strip().lower()
+    u = abs(2.0 * f - 1.0)  # 0 at face midpoint, 1 at bounding-box corner
+
+    if sh == "diamond":
+        if side == "top":
+            return (rect.x + rect.w * f, rect.y + u * (rect.h * 0.5))
+        if side == "bottom":
+            return (rect.x + rect.w * f, rect.y2 - u * (rect.h * 0.5))
+        if side == "left":
+            return (rect.x + u * (rect.w * 0.5), rect.y + rect.h * f)
+        return (rect.x2 - u * (rect.w * 0.5), rect.y + rect.h * f)
+
+    if sh == "ellipse":
+        rx, ry = rect.w * 0.5, rect.h * 0.5
+        s = math.sqrt(max(0.0, 1.0 - u * u))
+        if side == "top":
+            return (rect.x + rect.w * f, rect.cy - ry * s)
+        if side == "bottom":
+            return (rect.x + rect.w * f, rect.cy + ry * s)
+        if side == "left":
+            return (rect.cx - rx * s, rect.y + rect.h * f)
+        return (rect.cx + rx * s, rect.y + rect.h * f)
+
+    if sh == "hexagon":
+        ch = min(9.0, rect.w * 0.16, rect.h * 0.46)
+        if side in ("top", "bottom"):
+            px = rect.x + rect.w * f
+            d_edge = min(px - rect.x, rect.x2 - px)
+            dy = ((1.0 - d_edge / ch) * (rect.h * 0.5)) if (ch > 1e-6 and d_edge < ch) else 0.0
+            return (px, rect.y + dy) if side == "top" else (px, rect.y2 - dy)
+        py = rect.y + rect.h * f
+        dx = u * ch
+        return (rect.x + dx, py) if side == "left" else (rect.x2 - dx, py)
+
+    if sh in ("pill", "capsule"):
+        pr = min(rect.h * 0.5, rect.w * 0.45)
+        if side in ("top", "bottom"):
+            px = rect.x + rect.w * f
+            if px < rect.x + pr:
+                dc = (rect.x + pr) - px
+                dy = pr - math.sqrt(max(0.0, pr * pr - dc * dc))
+            elif px > rect.x2 - pr:
+                dc = px - (rect.x2 - pr)
+                dy = pr - math.sqrt(max(0.0, pr * pr - dc * dc))
+            else:
+                dy = 0.0
+            return (px, rect.y + dy) if side == "top" else (px, rect.y2 - dy)
+        py = rect.y + rect.h * f
+        dy_c = min(pr, abs(py - rect.cy))
+        dx = pr - math.sqrt(max(0.0, pr * pr - dy_c * dy_c))
+        return (rect.x + dx, py) if side == "left" else (rect.x2 - dx, py)
+
     if side == "top":
         return (rect.x + rect.w * f, rect.y)
     if side == "bottom":
@@ -1664,6 +1839,63 @@ def _anchor_on_side(rect: Rect, side: str, frac: float) -> tuple[float, float]:
     if side == "left":
         return (rect.x, rect.y + rect.h * f)
     return (rect.x2, rect.y + rect.h * f)
+
+
+def _point_in_shape_shrunk(px: float, py: float, rect: Rect, shape: str, margin: float) -> bool:
+    """Return True iff point (px, py) lies strictly inside `shape` shrunk inward by `margin`."""
+    sh = (shape or "rect").strip().lower()
+    if sh == "rect":
+        return (rect.x + margin < px < rect.x2 - margin) and (rect.y + margin < py < rect.y2 - margin)
+    rx = rect.w * 0.5
+    ry = rect.h * 0.5
+    if rx <= margin + 0.5 or ry <= margin + 0.5:
+        return False
+    dx = abs(px - rect.cx)
+    dy = abs(py - rect.cy)
+    if sh == "diamond":
+        return (dx / (rx - margin) + dy / (ry - margin)) < 1.0
+    if sh == "ellipse":
+        return ((dx / (rx - margin)) ** 2 + (dy / (ry - margin)) ** 2) < 1.0
+    if sh == "hexagon":
+        if dy >= ry - margin or dx >= rx - margin:
+            return False
+        ch = min(9.0, rect.w * 0.16, rect.h * 0.46)
+        x_lim = (rx - ch) + (1.0 - dy / max(1.0, ry)) * ch - margin
+        return dx < x_lim
+    if sh in ("pill", "capsule"):
+        if dy >= ry - margin or dx >= rx - margin:
+            return False
+        pr = min(rect.h * 0.5, rect.w * 0.45)
+        flat_half = max(0.0, rx - pr)
+        if dx <= flat_half:
+            return True
+        return math.hypot(dx - flat_half, dy) < max(0.5, pr - margin)
+    return (rect.x + margin < px < rect.x2 - margin) and (rect.y + margin < py < rect.y2 - margin)
+
+
+def _seg_intersects_shape_interior(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    rect: Rect,
+    shape: str,
+    margin: float,
+) -> bool:
+    """Shape-aware interior intersection check so wires landing on sloped diamond/ellipse edges never false-hit (P23)."""
+    inner_box = rect.inflated(-margin)
+    if inner_box.w <= 0 or inner_box.h <= 0:
+        return False
+    if not _seg_intersects_rect(a, b, inner_box):
+        return False
+    sh = (shape or "rect").strip().lower()
+    if sh == "rect":
+        return True
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    l2 = vx * vx + vy * vy
+    t_star = 0.5 if l2 < 1e-9 else max(0.0, min(1.0, ((rect.cx - a[0]) * vx + (rect.cy - a[1]) * vy) / l2))
+    for t in (t_star, 0.08, 0.20, 0.35, 0.50, 0.65, 0.80, 0.92):
+        if _point_in_shape_shrunk(a[0] + t * vx, a[1] + t * vy, rect, sh, margin):
+            return True
+    return False
 
 
 def _stub_point(pt: tuple[float, float], side: str, dist: float) -> tuple[float, float]:
@@ -1699,6 +1931,21 @@ def _route_edges(
             return group_rect_map[eid], 0, 0
         return None, 0, 0
 
+    # Pre-compute per-group candidate header text boxes (start/end/middle) so vertical cross-group edges
+    # can drop straight down into top ports whenever at least one header alignment remains clear (P5/D45).
+    group_by_id = {g.spec.id: g for g in placed_groups}
+    group_hdr_cands: dict[str, list[tuple[str, Rect]]] = {}
+    for g in placed_groups:
+        hr = g.header_rect
+        tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
+        extra_b = 14.0 if getattr(g, "motif", "") == "workflow_stage" else 0.0
+        w_eff = min(hr.w - 4.0, tw + 18.0 + extra_b)
+        group_hdr_cands[g.spec.id] = [
+            ("start", Rect(max(hr.x, hr.x + 2.0), hr.y, w_eff, hr.h)),
+            ("end", Rect(max(hr.x, hr.x2 - w_eff - 2.0), hr.y, w_eff, hr.h)),
+            ("middle", Rect(max(hr.x, hr.cx - w_eff * 0.5), hr.y, w_eff, hr.h)),
+        ]
+
     # Pre-choose sides so we can distribute ports evenly on multi-edge faces
     occupied_cells = {(n.row, n.col) for n in placed_nodes}
     edge_sides: list[tuple[str, str]] = []
@@ -1715,13 +1962,19 @@ def _route_edges(
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
             side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
             ss, ds = side, side
-        # Avoid crossing a target group's top header text (P5): whenever an edge enters a grouped node
-        # from OUTSIDE its group (cross-column OR same-column), enter cleanly from its horizontal side below the header bar!
+        # Only redirect vertical top entry to a horizontal side if ALL 3 header alignments block dr.cx (narrow 1-col group)
         if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
             src_grp = node_by_id[e.src].spec.group if e.src in node_by_id else None
-            if dst_grp and dst_grp != src_grp:
-                ds = "left" if sr.cx <= dr.cx else "right"
+            if dst_grp and dst_grp != src_grp and dst_grp in group_by_id:
+                dg = group_by_id[dst_grp]
+                drop_seg = ((dr.cx, dg.rect.y - 2.0), (dr.cx, dr.y))
+                has_clear_hdr = any(
+                    not _seg_intersects_rect(drop_seg[0], drop_seg[1], hrect)
+                    for _, hrect in group_hdr_cands[dst_grp]
+                )
+                if not has_clear_hdr:
+                    ds = "left" if sr.cx <= dr.cx else "right"
         edge_sides.append((ss, ds))
 
         # Sort key along the face axis so ports don't twist/cross
@@ -1739,37 +1992,75 @@ def _route_edges(
             frac = 0.5 if k == 1 else (0.24 + 0.52 * (pos_i / (k - 1)))
             port_frac[(eidx, end_kind)] = frac
 
-    # Straighten opposing adjacent edges when one side has a single port so arrows stay laser-straight
+    # Straighten opposing adjacent edges when one side has a single port so arrows stay laser-straight.
+    # For pointed/curved shapes (diamond, ellipse), NEVER shift a single-port vertex off 0.5; instead align
+    # the opposite flat box port to the vertex center whenever it stays >= 14 pt clear of sibling ports (P23).
+    def _shape_of(eid: str) -> str:
+        pn_s = node_by_id.get(eid)
+        return _resolve_shape_kind(pn_s.spec) if pn_s is not None else "rect"
+
+    def _can_shift_sibling_port(eid: str, side: str, edge_idx: int, end_kind: str, new_f: float, span: float) -> bool:
+        if not (0.18 <= new_f <= 0.82):
+            return False
+        for _, other_i, other_k in port_buckets.get((eid, side), []):
+            if other_i == edge_idx and other_k == end_kind:
+                continue
+            other_f = port_frac.get((other_i, other_k), 0.5)
+            if abs(new_f - other_f) * span < 14.0:
+                return False
+        return True
+
     for idx, e in enumerate(ledger.edges):
         sr, srow, scol = get_rect_and_rc(e.src)
         dr, drow, dcol = get_rect_and_rc(e.dst)
         if sr is None or dr is None:
             continue
         ss, ds = edge_sides[idx]
+        s_sh, d_sh = _shape_of(e.src), _shape_of(e.dst)
         s_cnt = len(port_buckets.get((e.src, ss), []))
         d_cnt = len(port_buckets.get((e.dst, ds), []))
         if ss in ("right", "left") and ds in ("right", "left") and ss != ds and srow == drow:
             if s_cnt > 1 and d_cnt == 1 and dr.h > 1.0:
-                sy = _anchor_on_side(sr, ss, port_frac[(idx, "src")])[1]
-                f = (sy - dr.y) / dr.h
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "dst")] = f
+                if d_sh in ("diamond", "ellipse"):
+                    f_src = (dr.cy - sr.y) / max(1.0, sr.h)
+                    if s_sh not in ("diamond", "ellipse") and _can_shift_sibling_port(e.src, ss, idx, "src", f_src, sr.h):
+                        port_frac[(idx, "src")] = f_src
+                else:
+                    sy = _anchor_on_side(sr, ss, port_frac[(idx, "src")], s_sh)[1]
+                    f = (sy - dr.y) / dr.h
+                    if 0.18 <= f <= 0.82:
+                        port_frac[(idx, "dst")] = f
             elif d_cnt > 1 and s_cnt == 1 and sr.h > 1.0:
-                dy = _anchor_on_side(dr, ds, port_frac[(idx, "dst")])[1]
-                f = (dy - sr.y) / sr.h
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "src")] = f
+                if s_sh in ("diamond", "ellipse"):
+                    f_dst = (sr.cy - dr.y) / max(1.0, dr.h)
+                    if d_sh not in ("diamond", "ellipse") and _can_shift_sibling_port(e.dst, ds, idx, "dst", f_dst, dr.h):
+                        port_frac[(idx, "dst")] = f_dst
+                else:
+                    dy = _anchor_on_side(dr, ds, port_frac[(idx, "dst")], d_sh)[1]
+                    f = (dy - sr.y) / sr.h
+                    if 0.18 <= f <= 0.82:
+                        port_frac[(idx, "src")] = f
         elif ss in ("bottom", "top") and ds in ("bottom", "top") and ss != ds and scol == dcol:
             if s_cnt > 1 and d_cnt == 1 and dr.w > 1.0:
-                sx = _anchor_on_side(sr, ss, port_frac[(idx, "src")])[0]
-                f = (sx - dr.x) / dr.w
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "dst")] = f
+                if d_sh in ("diamond", "ellipse"):
+                    f_src = (dr.cx - sr.x) / max(1.0, sr.w)
+                    if s_sh not in ("diamond", "ellipse") and _can_shift_sibling_port(e.src, ss, idx, "src", f_src, sr.w):
+                        port_frac[(idx, "src")] = f_src
+                else:
+                    sx = _anchor_on_side(sr, ss, port_frac[(idx, "src")], s_sh)[0]
+                    f = (sx - dr.x) / dr.w
+                    if 0.18 <= f <= 0.82:
+                        port_frac[(idx, "dst")] = f
             elif d_cnt > 1 and s_cnt == 1 and sr.w > 1.0:
-                dx = _anchor_on_side(dr, ds, port_frac[(idx, "dst")])[0]
-                f = (dx - sr.x) / sr.w
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "src")] = f
+                if s_sh in ("diamond", "ellipse"):
+                    f_dst = (sr.cx - dr.x) / max(1.0, dr.w)
+                    if d_sh not in ("diamond", "ellipse") and _can_shift_sibling_port(e.dst, ds, idx, "dst", f_dst, dr.w):
+                        port_frac[(idx, "dst")] = f_dst
+                else:
+                    dx = _anchor_on_side(dr, ds, port_frac[(idx, "dst")], d_sh)[0]
+                    f = (dx - sr.x) / sr.w
+                    if 0.18 <= f <= 0.82:
+                        port_frac[(idx, "src")] = f
 
     # Global bounding box of all nodes AND groups so outer bypass corridors clear group borders (P4)
     min_nx = min([n.rect.x for n in placed_nodes] + [g.rect.x for g in placed_groups], default=margin_x)
@@ -1828,6 +2119,7 @@ def _route_edges(
         return anc
 
     routed_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    group_hdr_avail: dict[str, set[str]] = {g.spec.id: {"start", "end", "middle"} for g in placed_groups}
     placed_edges: list[PlacedEdge] = []
 
     for idx, e in enumerate(ledger.edges):
@@ -1836,8 +2128,10 @@ def _route_edges(
         if sr is None or dr is None:
             continue
         ss, ds = edge_sides[idx]
-        p_start = _anchor_on_side(sr, ss, port_frac.get((idx, "src"), 0.5))
-        p_end = _anchor_on_side(dr, ds, port_frac.get((idx, "dst"), 0.5))
+        s_sh = _shape_of(e.src)
+        d_sh = _shape_of(e.dst)
+        p_start = _anchor_on_side(sr, ss, port_frac.get((idx, "src"), 0.5), s_sh)
+        p_end = _anchor_on_side(dr, ds, port_frac.get((idx, "dst"), 0.5), d_sh)
 
         # Groups NOT owning either endpoint — penalize traversing their interior when an outer corridor exists
         own_groups = _group_ancestors(node_group_map.get(e.src, "")) | _group_ancestors(node_group_map.get(e.dst, "")) | {e.src, e.dst}
@@ -1849,9 +2143,6 @@ def _route_edges(
             for n in placed_nodes
             if n.spec.id != e.src and n.spec.id != e.dst
         ]
-        # Avoid cutting straight through src or dst interior either on bypass loops
-        src_inner = sr.inflated(-1.5)
-        dst_inner = dr.inflated(-1.5)
 
         # Give every orthogonal edge a generous destination lead-in (>= 15 pt, 22 pt on same-side U-brackets)
         # so 90-degree bends NEVER crowd or collide with arrowheads (P2, P8).
@@ -1902,7 +2193,14 @@ def _route_edges(
                     x_c = xm + off
                     if off == 0.0 or (lo_x <= x_c <= hi_x):
                         candidates.append([p_start, s1, (x_c, s1[1]), (x_c, e1[1]), e1, p_end])
-            # Vertical U-bracket / bypass corridors clear of enclosing group borders (P2, P4)
+            # Vertical U-bracket / bypass corridors: try direct inter-column lane first (without s1/e1 hairpin!), then outer group bypass (P2, P4)
+            inner_x = max(s1[0], e1[0]) if ss == "right" else min(s1[0], e1[0])
+            for off_in in (0.0, 3.0, 4.0, -3.0, -4.0):
+                xc_in = inner_x + off_in
+                if (ss == "right" and xc_in >= sr.x2 + 6.0 and xc_in >= dr.x2 + 6.0) or (
+                    ss == "left" and xc_in <= sr.x - 6.0 and xc_in <= dr.x - 6.0
+                ):
+                    candidates.append([p_start, (xc_in, p_start[1]), (xc_in, p_end[1]), p_end])
             base_x = max(s1[0], e1[0]) + 4.0 if ss == "right" else min(s1[0], e1[0]) - 4.0
             for g in placed_groups:
                 if ss == "right" and (g.rect.contains(sr) or g.rect.contains(dr)):
@@ -2006,9 +2304,9 @@ def _route_edges(
                 for orect in obs_rects:
                     if _seg_intersects_rect(a, b, orect):
                         obs_hits += 1
-                if _seg_intersects_rect(a, b, src_inner):
+                if _seg_intersects_shape_interior(a, b, sr, s_sh, 1.5):
                     obs_hits += 1
-                if _seg_intersects_rect(a, b, dst_inner):
+                if _seg_intersects_shape_interior(a, b, dr, d_sh, 1.5):
                     obs_hits += 1
             crossings = 0
             mid_cross_pen = 0.0
@@ -2033,11 +2331,14 @@ def _route_edges(
                 for ga, gb in group_border_segments:
                     if _segs_collinear_overlap(a, b, ga, gb, tol=6.0):
                         border_overlap += 1
-                for g in placed_groups:
-                    tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
-                    ht_rect = Rect(g.header_rect.x + 6.0, g.header_rect.y, min(g.header_rect.w - 12.0, tw + 6.0), g.header_rect.h)
-                    if _seg_intersects_rect(a, b, ht_rect):
-                        header_hits += 1
+            for g in placed_groups:
+                avail = group_hdr_avail.get(g.spec.id) or {"start", "end", "middle"}
+                cands_g = [rect_h for al, rect_h in group_hdr_cands[g.spec.id] if al in avail]
+                if not cands_g:
+                    cands_g = [rect_h for _, rect_h in group_hdr_cands[g.spec.id]]
+                # Only penalize if EVERY surviving header alignment for this group would be crossed (P5/D45)
+                if all(any(_seg_intersects_rect(a, b, rect_h) for a, b in segs) for rect_h in cands_g):
+                    header_hits += 1
             unrelated_grp_hits = sum(
                 1 for gr in unrelated_group_rects if any(_seg_intersects_rect(a, b, gr) for a, b in segs)
             )
@@ -2051,7 +2352,7 @@ def _route_edges(
                 + short_lead * 2500.0
                 + unrelated_grp_hits * 1600.0
                 + border_overlap * 700.0
-                + crossings * 140.0
+                + crossings * 260.0
                 + mid_cross_pen
                 + bends * 14.0
                 + length * 0.08
@@ -2079,8 +2380,19 @@ def _route_edges(
                             best_pts = pts
 
         chosen = best_pts or [p_start, p_end]
-        for seg in zip(chosen[:-1], chosen[1:]):
+        chosen_segs = list(zip(chosen[:-1], chosen[1:]))
+        for seg in chosen_segs:
             routed_segments.append(seg)
+        # Narrow surviving unobstructed header alignments for each group so _align_group_headers achieves 0 hits
+        for g in placed_groups:
+            gid_cur = g.spec.id
+            surv = {
+                al for al, rect_h in group_hdr_cands[gid_cur]
+                if al in group_hdr_avail[gid_cur]
+                and not any(_seg_intersects_rect(a, b, rect_h) for a, b in chosen_segs)
+            }
+            if surv:
+                group_hdr_avail[gid_cur] = surv
 
         # Style & label text
         estyle = EDGE_STYLES.get(e.op, EDGE_STYLES["->"])
@@ -2111,15 +2423,16 @@ def _route_edges(
 
 
 def _align_group_headers(placed_groups: list[PlacedGroup], placed_edges: list[PlacedEdge]) -> None:
-    """Choose start/end/middle alignment for each group header so no edge crosses header text (P5)."""
+    """Choose start/end/middle alignment for each group header with generous +-7pt lateral clearance from arrows (P5)."""
     all_segs = [seg for pe in placed_edges for seg in zip(pe.points[:-1], pe.points[1:])]
     for g in placed_groups:
         hr = g.header_rect
         tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
+        w_buf = min(hr.w - 4.0, tw + 18.0)
         cands = [
-            ("start", Rect(hr.x + 6.0, hr.y, min(hr.w - 12.0, tw + 4.0), hr.h)),
-            ("end", Rect(max(hr.x + 6.0, hr.x2 - tw - 10.0), hr.y, min(hr.w - 12.0, tw + 4.0), hr.h)),
-            ("middle", Rect(max(hr.x + 6.0, hr.cx - tw * 0.5 - 2.0), hr.y, min(hr.w - 12.0, tw + 4.0), hr.h)),
+            ("start", Rect(hr.x + 2.0, hr.y, w_buf, hr.h)),
+            ("end", Rect(max(hr.x + 2.0, hr.x2 - w_buf - 2.0), hr.y, w_buf, hr.h)),
+            ("middle", Rect(max(hr.x + 2.0, hr.cx - w_buf * 0.5), hr.y, w_buf, hr.h)),
         ]
         best_align = "start"
         best_hits = 10**9
@@ -2274,6 +2587,11 @@ def _place_edge_labels(
     placed_label_rects: list[Rect] = []
     edge_seg_lists = [list(zip(pe.points[:-1], pe.points[1:])) for pe in placed_edges]
     group_border_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    motif_band_rects: list[Rect] = []
+    grp_node_cys: dict[str, list[float]] = {}
+    for pn in placed_nodes:
+        if pn.spec.group:
+            grp_node_cys.setdefault(pn.spec.group, []).append(pn.rect.cy)
     for g in placed_groups:
         gr = g.rect
         group_border_segs.extend([
@@ -2282,6 +2600,19 @@ def _place_edge_labels(
             ((gr.x, gr.y), (gr.x, gr.y2)),
             ((gr.x2, gr.y), (gr.x2, gr.y2)),
         ])
+        g_motif = getattr(g, "motif", "")
+        if g_motif == "membrane":
+            cys = grp_node_cys.get(g.spec.id)
+            y_mid = (sum(cys) / len(cys)) if cys else (gr.y + g.header_rect.h + (gr.h - g.header_rect.h) * 0.52)
+            min_mid = gr.y + g.header_rect.h + 9.5
+            max_mid = gr.y2 - 9.5
+            if min_mid < max_mid:
+                y_mid = max(min_mid, min(max_mid, y_mid))
+            # Exact hydrophilic head-bead band [y_mid - 9.2, y_mid + 9.2] so edge labels float cleanly above/below the bilayer
+            motif_band_rects.append(Rect(gr.x + 2.0, y_mid - 9.2, max(4.0, gr.w - 4.0), 18.4))
+        elif g_motif == "catalyst":
+            # Keep edge labels clear of the 2-row metallic atomic-lattice substrate band along the bottom
+            motif_band_rects.append(Rect(gr.x + 2.0, gr.y2 - 12.2, max(4.0, gr.w - 4.0), 12.2))
 
     for pe_idx, pe in enumerate(placed_edges):
         if not pe.label_text:
@@ -2359,10 +2690,16 @@ def _place_edge_labels(
                         (0.0, lh * 0.5 + 5.2),
                         (0.0, -lh * 0.5 - 8.2),
                         (0.0, lh * 0.5 + 8.2),
-                        (0.0, -lh * 0.5 - 11.5),
-                        (0.0, lh * 0.5 + 11.5),
+                        (0.0, -lh * 0.5 - 10.2),
+                        (0.0, lh * 0.5 + 10.2),
+                        (0.0, -lh * 0.5 - 12.2),
+                        (0.0, lh * 0.5 + 12.2),
                         (0.0, -lh * 0.5 - 15.5),
                         (0.0, lh * 0.5 + 15.5),
+                        (4.5, 0.0),
+                        (-4.5, 0.0),
+                        (4.5, -lh * 0.5 - 2.6),
+                        (-4.5, -lh * 0.5 - 2.6),
                         (10.0, -lh * 0.5 - 2.6),
                         (-10.0, -lh * 0.5 - 2.6),
                         (10.0, lh * 0.5 + 2.6),
@@ -2416,6 +2753,7 @@ def _place_edge_labels(
                                     crowded_other_wires += 1
                             hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
                             hits_gborder_pad = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand_pad))
+                            hits_motif = sum(1 for mr in motif_band_rects if cand.intersects(mr))
                             d_own, anchor_pt = _rect_to_seg_dist_and_anchor(cand, a, b)
                             hits_self_bend = sum(
                                 1 for sa, sb in segs
@@ -2447,6 +2785,7 @@ def _place_edge_labels(
                                 + hits_hdr * 2000.0
                                 + hits_head * 1500.0
                                 + hits_gborder * 1800.0
+                                + hits_motif * 720.0
                                 + hits_gborder_pad * 450.0
                                 + hits_self_bend * 120.0
                                 + ambig_pen
@@ -2473,6 +2812,7 @@ def _place_edge_labels(
                                 and hits_lbl == 0
                                 and hits_other_edge == 0
                                 and hits_gborder == 0
+                                and hits_motif == 0
                                 and hits_gborder_pad == 0
                                 and hits_self_bend == 0
                                 and ambig_pen == 0.0
@@ -2504,6 +2844,11 @@ def _place_edge_labels(
                 d_start = math.hypot(best_anchor[0] - pe.points[0][0], best_anchor[1] - pe.points[0][1])
                 anchor_clear = (d_end >= 11.5) and (d_start >= 8.0)
             pe.label_needs_leader = bool(best_drift > 10.5 and best_min_other < 16.0 and anchor_clear)
+            # CNS borderless minimalism: show hairline colored/dashed pill border ONLY when crowded or hedged
+            pe.label_needs_border = bool(pe.dash) or (best_min_other < 10.0) or pe.label_needs_leader
+            # Track whether label actually straddles its own wire (needs white knockout halo) vs floats cleanly in open space (transparent fill!)
+            own_segs_check = list(zip(pe.points[:-1], pe.points[1:]))
+            pe.label_on_wire = any(_seg_intersects_rect(sa, sb, best_rect) for sa, sb in own_segs_check)
             placed_label_rects.append(best_rect)
 
 
@@ -2671,23 +3016,23 @@ def _compute_metrics(
                 if st_seg < 11.5:
                     m.squished_arrowheads += 1
 
-    # LY2: text overflow inside node boxes
+    # LY2: text overflow inside node boxes (honoring left vector icon clearance)
     for n in nodes:
         max_w = max(
             (measure_text_pt(ln, n.font_size if idx == 0 else n.detail_font_size, bold=(idx == 0)) for idx, ln in enumerate(n.lines)),
             default=0.0,
         )
         total_h = len(n.lines) * n.line_height
-        if max_w > n.rect.w - 2.0 or total_h > n.rect.h - 2.0:
+        if max_w > (n.rect.w - n.icon_pad_l - 2.0) or total_h > n.rect.h - 2.0:
             m.text_overflows += 1
 
-    # LY3: edges passing through any node interior (non-endpoint or stabbing own src/dst)
+    # LY3: edges passing through any node interior (shape-aware for diamond/ellipse/hexagon/pill, P23)
     for pe in edges:
         segs = list(zip(pe.points[:-1], pe.points[1:]))
         for n in nodes:
-            pad = -2.0 if n.spec.id in (pe.spec.src, pe.spec.dst) else -1.0
-            inner = n.rect.inflated(pad)
-            if inner.w > 0 and inner.h > 0 and any(_seg_intersects_rect(a, b, inner) for a, b in segs):
+            margin = 2.0 if n.spec.id in (pe.spec.src, pe.spec.dst) else 1.0
+            n_sh = _resolve_shape_kind(n.spec)
+            if any(_seg_intersects_shape_interior(a, b, n.rect, n_sh, margin) for a, b in segs):
                 m.edges_through_nodes += 1
                 break
 
@@ -2739,9 +3084,10 @@ def _compute_metrics(
     fonts.extend(pe.label_font_size for pe in edges if pe.label_lines)
     m.min_font_pt = min((f for f in fonts if f < 90.0), default=0.0)
 
-    strokes = [0.95]  # node border stroke
+    strokes = [0.80]  # CNS editorial node border stroke
     if groups:
-        strokes.append(0.90)
+        has_mem = any(getattr(g.spec, "style", "") in ("membrane", "bilayer") for g in groups)
+        strokes.append(0.62 if has_mem else 0.68)
     strokes.extend(pe.stroke_width for pe in edges)
     m.min_stroke_pt = min(strokes, default=0.0)
 

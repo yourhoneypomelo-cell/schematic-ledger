@@ -98,6 +98,7 @@ class ExportItem:
 class ExportBundle:
     items: dict[str, ExportItem] = field(default_factory=dict)
     run_failures: list[dict[str, Any]] = field(default_factory=list)
+    dom_audit: Optional[dict[str, Any]] = None
 
     def path_of(self, fmt: str) -> Optional[Path]:
         it = self.items.get(fmt)
@@ -244,99 +245,30 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
     return html, vw, vh, scale, w_in, h_in
 
 
-def _export_chromium(
-    svg_path: Path,
-    png_path: Optional[Path],
-    pdf_path: Optional[Path],
-    w_mm: float,
-    h_mm: float,
-    dpi: int,
-) -> tuple[bool, bool, str, str]:
-    """Return (png_ok, pdf_ok, version_str, err_msg)."""
-    last_err = ""
-    for attempt in range(2):
-        try:
-            import playwright  # type: ignore
-            from playwright.sync_api import sync_playwright  # type: ignore
-
-            ver = getattr(playwright, "__version__", "unknown")
-            html, vw, vh, scale, w_in, h_in = _build_svg_html_wrapper(svg_path, w_mm, h_mm, dpi)
-
-            png_ok = False
-            pdf_ok = False
-            with sync_playwright() as p:
-                browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
-                try:
-                    page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
-                    page.set_content(html, wait_until="load", timeout=45000)
-                    if png_path is not None:
-                        png_path.parent.mkdir(parents=True, exist_ok=True)
-                        page.screenshot(path=str(png_path), full_page=False, timeout=45000)
-                        inject_png_phys(png_path, dpi)
-                        png_ok = png_path.is_file() and png_path.stat().st_size > 0
-                    if pdf_path is not None:
-                        pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                        page.pdf(
-                            path=str(pdf_path),
-                            width=f"{w_in:.4f}in",
-                            height=f"{h_in:.4f}in",
-                            print_background=True,
-                            margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
-                        )
-                        pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
-                finally:
-                    browser.close()
-            return png_ok, pdf_ok, f"playwright-{ver}", ""
-        except Exception as exc:
-            last_err = f"chromium_error: {exc}"
-            if attempt == 0 and "timeout" in str(exc).lower():
-                continue
-            break
-    return False, False, "", last_err
+_DOM_TEXT_BBOX_JS = """() => {
+    const out = [];
+    for (const el of document.querySelectorAll('svg text')) {
+        const txt = (el.textContent || '').trim();
+        if (!txt) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        out.push({
+            id: el.getAttribute('id') || '',
+            text: txt.slice(0, 40),
+            x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
+            w: r.width, h: r.height
+        });
+    }
+    return out;
+}"""
 
 
-def audit_rendered_svg_dom(
-    svg_path: Path,
-    *,
-    w_mm: Optional[float] = None,
-    h_mm: Optional[float] = None,
-    dpi: int = 150,
+def _summarize_dom_boxes(
+    boxes: list[dict[str, Any]],
+    vw: int,
+    vh: int,
     edited_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Inspect rendered Chromium DOM text bounding boxes for collisions and canvas clipping (VE5)."""
-    try:
-        from playwright.sync_api import sync_playwright  # type: ignore
-
-        nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
-        use_w = float(w_mm) if (w_mm and w_mm > 10.0) else nat_w
-        use_h = float(h_mm) if (h_mm and h_mm > 10.0) else (use_w * (nat_h / nat_w) if nat_w > 0 else nat_h)
-        html, vw, vh, _, _, _ = _build_svg_html_wrapper(svg_path, use_w, use_h, dpi)
-        with sync_playwright() as p:
-            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=30000)
-            try:
-                page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
-                page.set_content(html, wait_until="load", timeout=30000)
-                boxes = page.evaluate("""() => {
-                    const out = [];
-                    for (const el of document.querySelectorAll('svg text')) {
-                        const txt = (el.textContent || '').trim();
-                        if (!txt) continue;
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 1 || r.height < 1) continue;
-                        out.push({
-                            id: el.getAttribute('id') || '',
-                            text: txt.slice(0, 40),
-                            x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
-                            w: r.width, h: r.height
-                        });
-                    }
-                    return out;
-                }""")
-            finally:
-                browser.close()
-    except Exception as exc:
-        return {"ran": False, "error": str(exc), "clipped": [], "overlaps": [], "edited_issues": []}
-
     ed_set = edited_ids or set()
     clipped: list[dict[str, Any]] = []
     overlaps: list[dict[str, Any]] = []
@@ -373,6 +305,154 @@ def audit_rendered_svg_dom(
         "overlaps": overlaps,
         "edited_issues": edited_issues,
     }
+
+
+def _export_chromium(
+    svg_path: Path,
+    png_path: Optional[Path],
+    pdf_path: Optional[Path],
+    w_mm: float,
+    h_mm: float,
+    dpi: int,
+    *,
+    collect_dom: bool = True,
+    edited_ids: Optional[set[str]] = None,
+) -> tuple[bool, bool, str, str, Optional[dict[str, Any]]]:
+    """Return (png_ok, pdf_ok, version_str, err_msg, dom_audit) in ONE single Chromium launch."""
+    last_err = ""
+    for attempt in range(2):
+        try:
+            import playwright  # type: ignore
+            from playwright.sync_api import sync_playwright  # type: ignore
+
+            ver = getattr(playwright, "__version__", "unknown")
+            html, vw, vh, scale, w_in, h_in = _build_svg_html_wrapper(svg_path, w_mm, h_mm, dpi)
+
+            png_ok = False
+            pdf_ok = False
+            dom_audit: Optional[dict[str, Any]] = None
+            with sync_playwright() as p:
+                browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
+                try:
+                    page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
+                    page.set_content(html, wait_until="load", timeout=45000)
+                    if collect_dom:
+                        try:
+                            boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
+                            dom_audit = _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
+                        except Exception:
+                            dom_audit = None
+                    if png_path is not None:
+                        png_path.parent.mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(png_path), full_page=False, timeout=45000)
+                        inject_png_phys(png_path, dpi)
+                        png_ok = png_path.is_file() and png_path.stat().st_size > 0
+                    if pdf_path is not None:
+                        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                        page.pdf(
+                            path=str(pdf_path),
+                            width=f"{w_in:.4f}in",
+                            height=f"{h_in:.4f}in",
+                            print_background=True,
+                            margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
+                        )
+                        pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+                finally:
+                    browser.close()
+            return png_ok, pdf_ok, f"playwright-{ver}", "", dom_audit
+        except Exception as exc:
+            last_err = f"chromium_error: {exc}"
+            if attempt == 0 and "timeout" in str(exc).lower():
+                continue
+            break
+    return False, False, "", last_err, None
+
+
+def _export_chromium_pair_png(
+    before_svg: Path,
+    before_png: Path,
+    after_svg: Optional[Path],
+    after_png: Optional[Path],
+    w_mm_b: float,
+    h_mm_b: float,
+    w_mm_a: float,
+    h_mm_a: float,
+    dpi: int,
+    *,
+    collect_before_dom: bool = False,
+    edited_ids: Optional[set[str]] = None,
+) -> tuple[bool, bool, Optional[dict[str, Any]]]:
+    """Render BEFORE (and optional AFTER) preview PNG + optional BEFORE DOM audit in ONE Chromium launch."""
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+
+        html_b, vw_b, vh_b, scale_b, _, _ = _build_svg_html_wrapper(before_svg, w_mm_b, h_mm_b, dpi)
+        b_ok = False
+        a_ok = False
+        b_dom: Optional[dict[str, Any]] = None
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
+            try:
+                page_b = browser.new_page(viewport={"width": vw_b, "height": vh_b}, device_scale_factor=scale_b)
+                page_b.set_content(html_b, wait_until="load", timeout=45000)
+                if collect_before_dom:
+                    try:
+                        b_dom = _summarize_dom_boxes(page_b.evaluate(_DOM_TEXT_BBOX_JS), vw_b, vh_b, edited_ids=edited_ids)
+                    except Exception:
+                        b_dom = None
+                before_png.parent.mkdir(parents=True, exist_ok=True)
+                page_b.screenshot(path=str(before_png), full_page=False, timeout=45000)
+                inject_png_phys(before_png, dpi)
+                b_ok = before_png.is_file() and before_png.stat().st_size > 0
+                page_b.close()
+
+                if after_svg is not None and after_png is not None:
+                    html_a, vw_a, vh_a, scale_a, _, _ = _build_svg_html_wrapper(after_svg, w_mm_a, h_mm_a, dpi)
+                    page_a = browser.new_page(viewport={"width": vw_a, "height": vh_a}, device_scale_factor=scale_a)
+                    page_a.set_content(html_a, wait_until="load", timeout=45000)
+                    after_png.parent.mkdir(parents=True, exist_ok=True)
+                    page_a.screenshot(path=str(after_png), full_page=False, timeout=45000)
+                    inject_png_phys(after_png, dpi)
+                    a_ok = after_png.is_file() and after_png.stat().st_size > 0
+                    page_a.close()
+            finally:
+                browser.close()
+        return b_ok, a_ok, b_dom
+    except Exception:
+        return False, False, None
+
+
+def audit_rendered_svg_dom(
+    svg_path: Path,
+    *,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+    dpi: int = 150,
+    edited_ids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Inspect rendered Chromium DOM text bounding boxes for collisions and canvas clipping (VE5)."""
+    disabled_env = {tok.strip().lower() for tok in os.environ.get("FIG_DISABLE_ROUTES", "").split(",") if tok.strip()}
+    if "chromium" in disabled_env:
+        return {"ran": False, "error": "chromium_disabled", "clipped": [], "overlaps": [], "edited_issues": []}
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+
+        nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
+        use_w = float(w_mm) if (w_mm and w_mm > 10.0) else nat_w
+        use_h = float(h_mm) if (h_mm and h_mm > 10.0) else (use_w * (nat_h / nat_w) if nat_w > 0 else nat_h)
+        html, vw, vh, _, _, _ = _build_svg_html_wrapper(svg_path, use_w, use_h, dpi)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=30000)
+            try:
+                page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
+                page.set_content(html, wait_until="load", timeout=30000)
+                boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {"ran": False, "error": str(exc), "clipped": [], "overlaps": [], "edited_issues": []}
+
+    return _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
 
 
 def _find_chromium_cli() -> Optional[str]:
@@ -557,39 +637,99 @@ def _export_matplotlib(
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
-        # 1. Groups (including double-border bilayer membranes)
-        for g in layout.groups:
+        # 1. Groups (sculpted phospholipid bilayers, nuclear-pore envelopes, catalytic lattice slabs, workflow stages)
+        from . import MEMBRANE_STYLE
+        from .icons import catalyst_palette_for_group
+        grp_node_cys: dict[str, list[float]] = {}
+        for pn in layout.nodes:
+            if pn.spec.group:
+                grp_node_cys.setdefault(pn.spec.group, []).append(pn.rect.cy)
+        wf_stage_num = 0
+        for g_idx, g in enumerate(layout.groups):
             r = g.rect
-            is_mem = getattr(g.spec, "style", "") in ("membrane", "bilayer")
-            ax.add_patch(FancyBboxPatch(
-                (r.x, r.y), r.w, r.h,
-                boxstyle="round,pad=0,rounding_size=8",
-                facecolor=g.fill, edgecolor=g.stroke,
-                linewidth=(1.35 if is_mem else 1.2) * fs,
-                linestyle="-" if is_mem else "--", zorder=1,
-            ))
-            if is_mem and r.w > 8.0 and r.h > 8.0:
-                ax.add_patch(FancyBboxPatch(
-                    (r.x + 2.6, r.y + 2.6), r.w - 5.2, r.h - 5.2,
-                    boxstyle="round,pad=0,rounding_size=5",
-                    facecolor="none", edgecolor=g.stroke, linewidth=0.85 * fs, linestyle="-", zorder=2,
-                ))
             hr = g.header_rect
-            ax.add_patch(FancyBboxPatch(
-                (hr.x + (2.6 if is_mem else 1), hr.y + (2.6 if is_mem else 1)),
-                max(1.0, hr.w - (5.2 if is_mem else 2)), max(1.0, hr.h - (2.6 if is_mem else 1)),
-                boxstyle="round,pad=0,rounding_size=4",
-                facecolor=g.header_bg, edgecolor="none", zorder=2,
-            ))
+            g_motif = getattr(g, "motif", "compartment")
+            pad_tx = 9.0
+            if g_motif == "membrane":
+                cys = grp_node_cys.get(g.spec.id)
+                y_mid = (sum(cys) / len(cys)) if cys else (r.y + hr.h + (r.h - hr.h) * 0.52)
+                min_m, max_m = r.y + hr.h + 9.5, r.y2 - 9.5
+                if min_m < max_m:
+                    y_mid = max(min_m, min(max_m, y_mid))
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h, boxstyle="round,pad=0,rounding_size=6",
+                    facecolor="#FCFBF7", alpha=0.34, edgecolor="none", zorder=1,
+                ))
+                ax.add_patch(FancyBboxPatch(
+                    (r.x + 2.0, y_mid - 6.8), max(4.0, r.w - 4.0), 13.6,
+                    boxstyle="round,pad=0,rounding_size=3.0",
+                    facecolor=MEMBRANE_STYLE["outer_fill"], alpha=0.72, edgecolor="none", zorder=1,
+                ))
+                cx_m = r.x + 5.4
+                while cx_m <= r.x2 - 5.0:
+                    ax.plot([cx_m - 0.6, cx_m - 0.6], [y_mid - 5.0, y_mid + 5.0], color="#A8967E", linewidth=0.45 * fs, zorder=2)
+                    ax.plot([cx_m + 0.6, cx_m + 0.6], [y_mid - 5.0, y_mid + 5.0], color="#A8967E", linewidth=0.45 * fs, zorder=2)
+                    ax.add_patch(Circle((cx_m, y_mid - 6.8), radius=1.8, facecolor="#E4D5BE", edgecolor=MEMBRANE_STYLE["stroke"], linewidth=0.52 * fs, zorder=2))
+                    ax.add_patch(Circle((cx_m, y_mid + 6.8), radius=1.8, facecolor="#E4D5BE", edgecolor=MEMBRANE_STYLE["stroke"], linewidth=0.52 * fs, zorder=2))
+                    cx_m += 5.4
+                hdr_col = MEMBRANE_STYLE["header_text"]
+                pad_tx = 6.0
+            elif g_motif == "nucleus":
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h, boxstyle="round,pad=0,rounding_size=11",
+                    facecolor="#F8F6FC", alpha=0.82, edgecolor="#7B6B99",
+                    linewidth=0.72 * fs, linestyle="--", zorder=1,
+                ))
+                if r.w > 12.0 and r.h > 12.0:
+                    ax.add_patch(FancyBboxPatch(
+                        (r.x + 2.8, r.y + 2.8), r.w - 5.6, r.h - 5.6, boxstyle="round,pad=0,rounding_size=8.6",
+                        facecolor="none", edgecolor="#7B6B99", linewidth=0.60 * fs, linestyle="--", zorder=2,
+                    ))
+                hdr_col = "#433362"
+                pad_tx = 11.0
+            elif g_motif == "catalyst":
+                cpal = catalyst_palette_for_group(g.spec.label, g_idx)
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h, boxstyle="round,pad=0,rounding_size=6.5",
+                    facecolor=cpal["bg"], alpha=0.78, edgecolor=cpal["line"],
+                    linewidth=0.68 * fs, linestyle="--", zorder=1,
+                ))
+                y_surf = r.y2 - 11.2
+                ax.plot([r.x + 2.5, r.x2 - 2.5], [y_surf, y_surf], color=cpal["line"], linewidth=0.72 * fs, zorder=2)
+                cx_a = r.x + 5.0
+                while cx_a <= r.x2 - 5.0:
+                    ax.add_patch(Circle((cx_a, y_surf + 3.2), radius=2.1, facecolor=cpal["mid"], edgecolor=cpal["stroke"], linewidth=0.50 * fs, zorder=2))
+                    if cx_a + 2.8 <= r.x2 - 6.5:
+                        ax.add_patch(Circle((cx_a + 2.8, y_surf + 7.6), radius=2.1, facecolor=cpal["mid"], edgecolor=cpal["stroke"], linewidth=0.50 * fs, alpha=0.88, zorder=2))
+                    cx_a += 5.6
+                hdr_col = cpal["hdr"]
+            else:
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), r.w, r.h,
+                    boxstyle="round,pad=0,rounding_size=6.5",
+                    facecolor=g.fill, alpha=0.62, edgecolor=g.stroke,
+                    linewidth=0.68 * fs, linestyle="--", zorder=1,
+                ))
+                ax.add_patch(FancyBboxPatch(
+                    (hr.x + 0.5, hr.y + 0.5), max(1.0, hr.w - 1.0), max(1.0, hr.h - 0.5),
+                    boxstyle="round,pad=0,rounding_size=4",
+                    facecolor=g.header_bg, alpha=0.32, edgecolor="none", zorder=2,
+                ))
+                if g_motif == "workflow_stage" and g.header_align == "start":
+                    wf_stage_num += 1
+                    ax.add_patch(Circle((hr.x + 12.5, hr.cy), radius=5.2, facecolor=g.header_bg, edgecolor=g.stroke, linewidth=0.65 * fs, zorder=3))
+                    ax.text(hr.x + 12.5, hr.cy, str(wf_stage_num), fontsize=max(4.8, 5.8 * fs), fontweight="bold", color=g.header_text, ha="center", va="center", zorder=4)
+                    pad_tx = 22.0
+                hdr_col = g.header_text
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
-            tx = hr.x + 10.0 if ha == "left" else (hr.x2 - 10.0 if ha == "right" else hr.cx)
+            tx = hr.x + pad_tx if ha == "left" else (hr.x2 - pad_tx if ha == "right" else hr.cx)
             ax.text(
                 tx, hr.cy, "\n".join(g.label_lines),
-                fontsize=max(5.0, g.font_size * fs), fontweight="bold", color=g.header_text,
+                fontsize=max(5.0, g.font_size * fs), fontweight="bold", color=hdr_col,
                 ha=ha, va="center", zorder=3,
             )
 
-        # 2. Nodes (semantic shapes + PTM badges)
+        # 2. Nodes (semantic shapes + refined 0.80 pt strokes + PTM badges)
         from .svgout import _PTM_BADGE_STYLES, _resolve_node_shape
         for n in layout.nodes:
             r = n.rect
@@ -598,22 +738,22 @@ def _export_matplotlib(
                 ax.add_patch(FancyBboxPatch(
                     (r.x, r.y), r.w, r.h,
                     boxstyle=f"round,pad=0,rounding_size={min(r.h * 0.48, r.w * 0.45):.1f}",
-                    facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
+                    facecolor=n.fill, edgecolor=n.stroke, linewidth=0.80 * fs, zorder=4,
                 ))
             elif sh == "ellipse":
-                ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+                ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=0.80 * fs, zorder=4))
             elif sh == "hexagon":
-                ch = min(9.5, r.w * 0.16, r.h * 0.46)
+                ch = min(9.0, r.w * 0.16, r.h * 0.46)
                 poly = [(r.x + ch, r.y), (r.x2 - ch, r.y), (r.x2, r.cy), (r.x2 - ch, r.y2), (r.x + ch, r.y2), (r.x, r.cy)]
-                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=0.80 * fs, zorder=4))
             elif sh == "diamond":
                 poly = [(r.cx, r.y), (r.x2, r.cy), (r.cx, r.y2), (r.x, r.cy)]
-                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4))
+                ax.add_patch(Polygon(poly, closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=0.80 * fs, zorder=4))
             else:
                 ax.add_patch(FancyBboxPatch(
                     (r.x, r.y), r.w, r.h,
                     boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
-                    facecolor=n.fill, edgecolor=n.stroke, linewidth=1.35 * fs, zorder=4,
+                    facecolor=n.fill, edgecolor=n.stroke, linewidth=0.80 * fs, zorder=4,
                 ))
             label_str = "\n".join(n.lines)
             ax.text(
@@ -623,27 +763,27 @@ def _export_matplotlib(
             )
             ptm_raw = getattr(n.spec, "ptm", "")
             if ptm_raw:
-                bx_r = r.x2 - 2.0
+                bx_r = r.x2 - 2.5
                 for b_txt in [b.strip() for b in ptm_raw.split(",") if b.strip()]:
-                    bf, bs, bc = _PTM_BADGE_STYLES.get(b_txt.lower(), ("#F1F5F9", "#475569", "#1E293B"))
-                    bw = max(11.0, len(b_txt) * 3.8 + 6.0)
+                    bf, bs, bc = _PTM_BADGE_STYLES.get(b_txt.lower(), ("#F1F5F9", "#526071", "#1E293B"))
+                    bw = max(9.6, len(b_txt) * 3.5 + 5.4)
                     bx = bx_r - bw
                     ax.add_patch(FancyBboxPatch(
-                        (bx, r.y - 5.5), bw, 10.6, boxstyle="round,pad=0,rounding_size=5.0",
-                        facecolor=bf, edgecolor=bs, linewidth=0.8 * fs, zorder=7,
+                        (bx, r.y - 4.9), bw, 9.4, boxstyle="round,pad=0,rounding_size=4.7",
+                        facecolor=bf, edgecolor=bs, linewidth=0.60 * fs, zorder=7,
                     ))
-                    ax.text(bx + bw * 0.5, r.y - 0.2, b_txt, fontsize=max(4.8, 5.5 * fs),
+                    ax.text(bx + bw * 0.5, r.y - 0.2, b_txt, fontsize=max(4.8, 5.4 * fs),
                             fontweight="bold", color=bc, ha="center", va="center", zorder=8)
-                    bx_r = bx - 2.5
+                    bx_r = bx - 2.4
 
-        # 3. Edges + explicit heads + label pills
+        # 3. Edges + sleek solid heads + CNS borderless/hairline labels
         for e in layout.edges:
             if len(e.points) < 2:
                 continue
             xs = [pt[0] for pt in e.points]
             ys = [pt[1] for pt in e.points]
             ls = "--" if e.dash else "-"
-            ax.plot(xs, ys, color=e.stroke, linewidth=e.stroke_width, linestyle=ls, zorder=6)
+            ax.plot(xs, ys, color=e.stroke, linewidth=e.stroke_width * fs, linestyle=ls, zorder=6)
             x1, y1 = e.points[-2]
             x2, y2 = e.points[-1]
             dx, dy = x2 - x1, y2 - y1
@@ -651,44 +791,46 @@ def _export_matplotlib(
             ux, uy = dx / seg, dy / seg
             px, py = -uy, ux
             if e.spec.op in ("->", "=>", "..>", "<->"):
-                h_len, h_w = 7.5, 4.2
+                h_len, h_w = 6.0, 2.6
                 bx, by = x2 - ux * h_len, y2 - uy * h_len
                 tri = [(x2, y2), (bx + px * h_w, by + py * h_w), (bx - px * h_w, by - py * h_w)]
                 fc = "#FFFFFF" if e.spec.op == "..>" else e.stroke
-                ax.add_patch(Polygon(tri, closed=True, facecolor=fc, edgecolor=e.stroke, linewidth=1.2, zorder=7))
+                ax.add_patch(Polygon(tri, closed=True, facecolor=fc, edgecolor=e.stroke, linewidth=0.9 * fs, zorder=7))
             elif e.spec.op == "-|":
                 bx, by = x2 - ux * 1.2, y2 - uy * 1.2
-                ax.plot([bx + px * 5.2, bx - px * 5.2], [by + py * 5.2, by - py * 5.2],
-                        color=e.stroke, linewidth=max(2.0, e.stroke_width * 1.3), zorder=7)
+                ax.plot([bx + px * 4.0, bx - px * 4.0], [by + py * 4.0, by - py * 4.0],
+                        color=e.stroke, linewidth=1.75 * fs, zorder=7)
             elif e.spec.op == "--":
-                ax.add_patch(Circle((x2, y2), radius=2.6, facecolor=e.stroke, edgecolor="none", zorder=7))
-                ax.add_patch(Circle(e.points[0], radius=2.6, facecolor=e.stroke, edgecolor="none", zorder=7))
+                ax.add_patch(Circle((x2, y2), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
+                ax.add_patch(Circle(e.points[0], radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
             if e.label_rect and e.label_text:
                 lr = e.label_rect
-                ax.add_patch(FancyBboxPatch(
-                    (lr.x, lr.y), lr.w, lr.h,
-                    boxstyle="round,pad=0,rounding_size=2.6",
-                    facecolor="#FFFFFF", edgecolor=e.stroke,
-                    linestyle="--" if e.dash else "-", linewidth=0.75, zorder=8,
-                ))
+                show_b = bool(e.dash) or bool(getattr(e, "label_needs_border", False))
+                on_w = bool(getattr(e, "label_on_wire", False))
+                if show_b or on_w:
+                    ax.add_patch(FancyBboxPatch(
+                        (lr.x, lr.y), lr.w, lr.h,
+                        boxstyle="round,pad=0,rounding_size=2.0",
+                        facecolor="#FFFFFF", alpha=0.93,
+                        edgecolor=(e.stroke if show_b else "none"),
+                        linestyle="--" if e.dash else "-", linewidth=(0.55 * fs if show_b else 0.0), zorder=8,
+                    ))
                 ax.text(
                     lr.cx, lr.cy, "\n".join(e.label_lines),
                     fontsize=max(5.0, e.label_font_size * 0.92 * fs), color="#1F2937",
                     ha="center", va="center", rotation=-90 if e.label_vertical else 0, zorder=9,
                 )
 
-        # 4. Data panels (bar, line, hbar, scatter+OLS, heatmap, box + log scale parity)
+        # 4. Data panels (open-canvas CNS styling across all 6 chart types)
         if bound_panels:
             from .data import _heatmap_color, _linear_ols, _quantile
+            _mpl_markers = ("o", "s", "D", "^")
             for bp in bound_panels:
                 pr = bp.panel.rect
-                ax.add_patch(FancyBboxPatch(
-                    (pr.x, pr.y), pr.w, pr.h,
-                    boxstyle="round,pad=0,rounding_size=6",
-                    facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.9 * fs, zorder=3,
-                ))
-                ax.text(pr.x + 12, pr.y + 15, f"{bp.panel.letter}  {bp.panel.title}",
-                        fontsize=max(5.5, 8.5 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
+                ax.text(pr.x + 2, pr.y + 12, f"{bp.panel.letter}",
+                        fontsize=max(6.0, 10.5 * fs), fontweight="bold", color="#000000", ha="left", va="center", zorder=4)
+                ax.text(pr.x + 16, pr.y + 12, f"{bp.panel.title}",
+                        fontsize=max(5.5, 8.2 * fs), fontweight="bold", color="#111827", ha="left", va="center", zorder=4)
                 pl = bp.plot_rect
                 x0, x1 = pl.x, pl.x2
                 y0, y1 = pl.y, pl.y2
@@ -734,7 +876,7 @@ def _export_matplotlib(
                                 color="#1E293B", ha="center", va="top", zorder=6)
                     continue
 
-                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=1.0 * fs, zorder=5)
+                ax.plot([x0, x0, x1], [y0, y1, y1], color="#111827", linewidth=0.65 * fs, zorder=5)
                 if chart_kind == "hbar":
                     xmin_v, xmax_v = bp.x_min, bp.x_max
                     def _xpt(val: float) -> float:
@@ -745,11 +887,11 @@ def _export_matplotlib(
                     zero_x = _xpt(xmin_v if is_log_x else max(xmin_v, 0.0))
                     n_s = max(1, len(y_cols))
                     slot_h = (y1 - y0) / max(1, len(rows))
-                    bh = min(22.0, (slot_h * 0.66) / n_s)
+                    bh = min(22.0, (slot_h * 0.64) / n_s)
                     for r_i, rw in enumerate(rows):
                         klbl = str(rw.get(x_col, ""))
                         cy = y0 + (r_i + 0.5) * slot_h
-                        ax.text(x0 - 4, cy, klbl, fontsize=max(5.0, 6.1 * fs), color="#1E293B", ha="right", va="center", zorder=6)
+                        ax.text(x0 - 4, cy, klbl, fontsize=max(5.0, 6.6 * fs), color="#111827", ha="right", va="center", zorder=6)
                         for s_i, yc in enumerate(y_cols):
                             try:
                                 fv = float(str(rw.get(yc, "")).replace(",", ""))
@@ -758,9 +900,9 @@ def _export_matplotlib(
                             vx = _xpt(fv)
                             bx, bw = min(vx, zero_x), max(0.8, abs(vx - zero_x))
                             by = cy - (bh * n_s) * 0.5 + s_i * bh
-                            col = bp.color_map.get(klbl if n_s == 1 else yc, "#0072B2")
-                            ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=1.2",
-                                                        facecolor=col, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5))
+                            col = bp.color_map.get(klbl if n_s == 1 else yc, "#2E6DA4")
+                            ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.8",
+                                                        facecolor=col, edgecolor="#1E293B", linewidth=0.55 * fs, zorder=5))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                             if use_ec:
                                 try:
@@ -770,21 +912,32 @@ def _export_matplotlib(
                                 if ev > 0:
                                     ex1, ex2 = _xpt(max(xmin_v, fv - ev)), _xpt(min(xmax_v, fv + ev))
                                     eyc = by + bh * 0.5
-                                    ax.plot([ex1, ex2], [eyc, eyc], color="#1E293B", linewidth=0.9 * fs, zorder=6)
-                                    ax.plot([ex1, ex1], [eyc - 3.0, eyc + 3.0], color="#1E293B", linewidth=0.9 * fs, zorder=6)
-                                    ax.plot([ex2, ex2], [eyc - 3.0, eyc + 3.0], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex1, ex2], [eyc, eyc], color="#1E293B", linewidth=0.65 * fs, zorder=6)
+                                    ax.plot([ex1, ex1], [eyc - 2.4, eyc + 2.4], color="#1E293B", linewidth=0.65 * fs, zorder=6)
+                                    ax.plot([ex2, ex2], [eyc - 2.4, eyc + 2.4], color="#1E293B", linewidth=0.65 * fs, zorder=6)
                     continue
 
                 if not is_log_y and ymin_v < 0 < ymax_v:
                     zy = _ypt(0.0)
-                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.9 * fs, zorder=5)
+                    ax.plot([x0, x1], [zy, zy], color="#64748B", linewidth=0.60 * fs, linestyle="--", zorder=5)
+
+                if is_log_y and ymin_v > 0 and ymax_v > ymin_v:
+                    d_lo = int(math.floor(math.log10(ymin_v)))
+                    d_hi = int(math.ceil(math.log10(ymax_v)))
+                    for dec in range(d_lo, d_hi):
+                        for mult in range(2, 10):
+                            mv = mult * (10.0 ** dec)
+                            if ymin_v < mv < ymax_v:
+                                my = _ypt(mv)
+                                ax.plot([x0 - 1.5, x0], [my, my], color="#111827", linewidth=0.45 * fs, zorder=5)
 
                 n_m = max(1, len(rows))
                 slot = (x1 - x0) / n_m
                 if chart_kind == "line":
                     for s_i, yc in enumerate(y_cols):
-                        col = bp.color_map.get(yc, "#0072B2")
+                        col = bp.color_map.get(yc, "#2E6DA4")
                         lxs, lys = [], []
+                        hi_pts, lo_pts = [], []
                         use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                         for idx_m, rw in enumerate(rows):
                             try:
@@ -802,13 +955,18 @@ def _export_matplotlib(
                                     ev = 0.0
                                 if ev > 0:
                                     ey1, ey2 = _ypt(min(ymax_v, yv + ev)), _ypt(max(ymin_v, yv - ev))
-                                    ax.plot([cx, cx], [ey1, ey2], color=col, linewidth=0.8 * fs, zorder=5)
-                                    ax.plot([cx - 2.8, cx + 2.8], [ey1, ey1], color=col, linewidth=0.8 * fs, zorder=5)
-                                    ax.plot([cx - 2.8, cx + 2.8], [ey2, ey2], color=col, linewidth=0.8 * fs, zorder=5)
+                                    hi_pts.append((cx, ey1))
+                                    lo_pts.append((cx, ey2))
+                                    ax.plot([cx, cx], [ey1, ey2], color=col, linewidth=0.65 * fs, zorder=5)
+                                    ax.plot([cx - 2.4, cx + 2.4], [ey1, ey1], color=col, linewidth=0.65 * fs, zorder=5)
+                                    ax.plot([cx - 2.4, cx + 2.4], [ey2, ey2], color=col, linewidth=0.65 * fs, zorder=5)
                             if s_i == 0:
-                                ax.text(cx, y1 + 8, str(rw.get(x_col, "")), fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
+                                ax.text(cx, y1 + 8, str(rw.get(x_col, "")), fontsize=max(5.0, 6.6 * fs), color="#1F2937", ha="center", va="top", zorder=6)
+                        if len(hi_pts) >= 2 and not is_log_y:
+                            ax.add_patch(Polygon(hi_pts + list(reversed(lo_pts)), closed=True, facecolor=col, alpha=0.10, edgecolor="none", zorder=4))
                         if lxs:
-                            ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker="o", markersize=3.5 * fs, zorder=6)
+                            ax.plot(lxs, lys, color=col, linewidth=1.15 * fs, marker=_mpl_markers[s_i % 4],
+                                    markersize=3.2 * fs, markeredgewidth=0.0, zorder=6)
                 elif chart_kind == "scatter":
                     raw_xs = []
                     for rw in rows:
@@ -821,7 +979,7 @@ def _export_matplotlib(
                         xlo, xhi = min(vxs), max(vxs)
                         xsp = (xhi - xlo) or 1.0
                         for s_i, yc in enumerate(y_cols):
-                            col = bp.color_map.get(yc, "#0072B2")
+                            col = bp.color_map.get(yc, "#2E6DA4")
                             sxs, sys_v = [], []
                             for r_i, rw in enumerate(rows):
                                 xv = raw_xs[r_i]
@@ -835,13 +993,13 @@ def _export_matplotlib(
                                 py = _ypt(yv)
                                 sxs.append(xv)
                                 sys_v.append(yv)
-                                ax.add_patch(Circle((px, py), radius=2.8, facecolor=col, edgecolor="#FFFFFF", linewidth=0.6 * fs, zorder=6))
+                                ax.add_patch(Circle((px, py), radius=2.3, facecolor=col, edgecolor="none", zorder=6))
                             if bp.panel.spec.fit == "linear" and not is_log_y and len(sxs) >= 2:
                                 ols = _linear_ols(sxs, sys_v)
                                 if ols:
                                     sl, ic, _ = ols
                                     ax.plot([x0, x1], [_ypt(sl * xlo + ic), _ypt(sl * xhi + ic)],
-                                            color=col, linewidth=1.1 * fs, linestyle="--", zorder=5)
+                                            color=col, linewidth=0.95 * fs, linestyle="--", zorder=5)
                 elif chart_kind == "box":
                     keys_u = []
                     for rw in rows:
@@ -851,12 +1009,12 @@ def _export_matplotlib(
                     is_rep = len(keys_u) < len(rows)
                     slot_b = (x1 - x0) / max(1, len(keys_u))
                     n_s = max(1, len(y_cols))
-                    bw = min(24.0, (slot_b * 0.56) / n_s)
+                    bw = min(24.0, (slot_b * 0.52) / n_s)
                     for g_i, gk in enumerate(keys_u):
                         cx0 = x0 + (g_i + 0.5) * slot_b
-                        ax.text(cx0, y1 + 8, gk, fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
+                        ax.text(cx0, y1 + 8, gk, fontsize=max(5.0, 6.6 * fs), color="#111827", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
-                            col = bp.color_map.get(gk if n_s == 1 else yc, "#0072B2")
+                            col = bp.color_map.get(gk if n_s == 1 else yc, "#2E6DA4")
                             bx = cx0 - (bw * n_s) * 0.5 + s_i * bw
                             cx = bx + bw * 0.5
                             if is_rep:
@@ -864,25 +1022,28 @@ def _export_matplotlib(
                                 if not vals:
                                     continue
                                 yq1, yq3, ymed = _ypt(_quantile(vals, 0.25)), _ypt(_quantile(vals, 0.75)), _ypt(_quantile(vals, 0.5))
-                                ax.plot([cx, cx], [_ypt(vals[-1]), _ypt(vals[0])], color="#334155", linewidth=0.9 * fs, zorder=5)
+                                ax.plot([cx, cx], [_ypt(vals[-1]), _ypt(vals[0])], color="#1E293B", linewidth=0.65 * fs, zorder=5)
                                 ax.add_patch(FancyBboxPatch((bx, min(yq1, yq3)), bw, max(1.5, abs(yq1 - yq3)),
-                                                            boxstyle="round,pad=0,rounding_size=1.2", facecolor=col, alpha=0.35, edgecolor=col, linewidth=1.0 * fs, zorder=6))
-                                ax.plot([bx, bx + bw], [ymed, ymed], color="#0F172A", linewidth=1.5 * fs, zorder=7)
+                                                            boxstyle="round,pad=0,rounding_size=0.8", facecolor=col, alpha=0.22, edgecolor=col, linewidth=0.75 * fs, zorder=6))
+                                ax.plot([bx, bx + bw], [ymed, ymed], color="#0F172A", linewidth=1.20 * fs, zorder=7)
+                                for d_i, dv in enumerate(vals):
+                                    jit = 0.0 if len(vals) <= 1 else (((d_i / (len(vals) - 1)) - 0.5) * bw * 0.54)
+                                    ax.add_patch(Circle((cx + jit, _ypt(dv)), radius=1.75, facecolor=col, edgecolor="none", zorder=8))
                             else:
                                 rw = rows[g_i]
                                 try:
                                     yv = float(str(rw.get(yc, "")).replace(",", ""))
                                 except ValueError:
                                     continue
-                                ax.add_patch(Circle((cx, _ypt(yv)), radius=2.7, facecolor=col, edgecolor="#FFFFFF", linewidth=0.7 * fs, zorder=7))
+                                ax.add_patch(Circle((cx, _ypt(yv)), radius=2.2, facecolor=col, edgecolor="none", zorder=7))
                 else:
                     n_s = max(1, len(y_cols))
-                    bw = min(32.0, (slot * 0.62) / n_s)
+                    bw = min(32.0, (slot * 0.60) / n_s)
                     zero_y = _ypt(ymin_v if is_log_y else max(ymin_v, 0.0))
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
-                        ax.text(cx, y1 + 8, xlbl, fontsize=max(5.0, 6.2 * fs), color="#334155", ha="center", va="top", zorder=6)
+                        ax.text(cx, y1 + 8, xlbl, fontsize=max(5.0, 6.6 * fs), color="#111827", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
                             try:
                                 yv = float(str(rw.get(yc, "")).replace(",", ""))
@@ -893,11 +1054,11 @@ def _export_matplotlib(
                             bh = max(0.8, abs(zero_y - vy))
                             bx = cx - (bw * n_s) * 0.5 + s_i * bw
                             cat = xlbl if n_s == 1 else yc
-                            col = bp.color_map.get(cat, "#0072B2")
+                            col = bp.color_map.get(cat, "#2E6DA4")
                             ax.add_patch(FancyBboxPatch(
                                 (bx, by), bw, bh,
-                                boxstyle="round,pad=0,rounding_size=1.2",
-                                facecolor=col, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5,
+                                boxstyle="round,pad=0,rounding_size=0.8",
+                                facecolor=col, edgecolor="#1E293B", linewidth=0.55 * fs, zorder=5,
                             ))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else (err_cols_mp[0] if len(err_cols_mp) == 1 and n_s == 1 else "")
                             if use_ec:
@@ -908,29 +1069,25 @@ def _export_matplotlib(
                                 if ev > 0:
                                     ex = bx + bw * 0.5
                                     ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
-                                    ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.9 * fs, zorder=6)
-                                    ax.plot([ex - 3.5, ex + 3.5], [ey_hi, ey_hi], color="#1E293B", linewidth=0.9 * fs, zorder=6)
-                                    ax.plot([ex - 3.5, ex + 3.5], [ey_lo, ey_lo], color="#1E293B", linewidth=0.9 * fs, zorder=6)
+                                    ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.65 * fs, zorder=6)
+                                    ax.plot([ex - 2.8, ex + 2.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.65 * fs, zorder=6)
+                                    ax.plot([ex - 2.8, ex + 2.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.65 * fs, zorder=6)
 
-        # 5. Title, legend, caption
+        # 5. Title, open legend strip, caption
         if layout.title_rect and layout.title_lines:
             ax.text(
                 layout.title_rect.x, layout.title_rect.cy, "\n".join(layout.title_lines),
-                fontsize=max(6.0, layout.title_font_size * fs), fontweight="bold", color="#0F172A",
+                fontsize=max(6.0, layout.title_font_size * fs), fontweight="bold", color="#000000",
                 ha="left", va="center", zorder=10,
             )
         if layout.legend_rect and layout.legend_items:
             lr = layout.legend_rect
-            ax.add_patch(FancyBboxPatch(
-                (lr.x, lr.y), lr.w, lr.h,
-                boxstyle="round,pad=0,rounding_size=5",
-                facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8 * fs, zorder=8,
-            ))
+            ax.plot([lr.x, lr.x2], [lr.y + 1.0, lr.y + 1.0], color="#E2E8F0", linewidth=0.55 * fs, zorder=8)
             for li in layout.legend_items:
-                ax.plot([li.rect.x, li.rect.x + 18], [li.rect.cy, li.rect.cy],
-                        color=li.stroke, linewidth=1.6 * fs, linestyle="--" if li.dash else "-", zorder=9)
-                ax.text(li.rect.x + 24, li.rect.cy, li.label,
-                        fontsize=max(5.0, 7.2 * fs), color="#334155", ha="left", va="center", zorder=9)
+                ax.plot([li.rect.x, li.rect.x + 17], [li.rect.cy, li.rect.cy],
+                        color=li.stroke, linewidth=1.15 * fs, linestyle="--" if li.dash else "-", zorder=9)
+                ax.text(li.rect.x + 23, li.rect.cy, li.label,
+                        fontsize=max(5.0, 7.0 * fs), color="#334155", ha="left", va="center", zorder=9)
         if layout.caption_rect and layout.caption_lines:
             ax.text(
                 layout.caption_rect.x, layout.caption_rect.y + 4, "\n".join(layout.caption_lines),
@@ -1160,6 +1317,8 @@ def export_figure(
     target_width_mm: Optional[float] = None,
     stem: str = "figure",
     disabled_routes: Optional[set[str]] = None,
+    collect_dom: bool = True,
+    edited_ids: Optional[set[str]] = None,
 ) -> ExportBundle:
     """Export requested raster/vector formats through tested routes, validating each output before accepting."""
     disabled = _disabled_set(disabled_routes)
@@ -1190,9 +1349,16 @@ def export_figure(
             return False
         return True
 
-    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF in one browser launch
+    # Route 1: Chromium (Playwright) - handles PNG, vector PDF, AND VE5 DOM audit in ONE browser launch
     if "chromium" not in disabled and (png_target or pdf_target):
-        p_ok, d_ok, ver, err = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi)
+        res_chr = _export_chromium(
+            svg_path, png_target, pdf_target, w_mm, h_mm, dpi,
+            collect_dom=collect_dom, edited_ids=edited_ids,
+        )
+        p_ok, d_ok, ver, err = res_chr[:4]
+        dom_aud = res_chr[4] if len(res_chr) >= 5 else None
+        if dom_aud is not None:
+            bundle.dom_audit = dom_aud
         if png_target:
             if p_ok and _validate_png(png_target):
                 attempts_png.append(f"chromium({ver}):ok")
@@ -1428,6 +1594,8 @@ def export_verified_before_after(
     before_stem: str = "before_preview",
     after_stem: str = "after_preview",
     disable_routes: Optional[set[str]] = None,
+    collect_before_dom: bool = False,
+    edited_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Render BEFORE and AFTER previews using the SAME renderer, white background, and viewport,
     compare unedited canvas regions, and auto re-export previews if distortion/darkening occurs
@@ -1435,9 +1603,41 @@ def export_verified_before_after(
     from .measure import compare_before_after_halves, measure_before_after_png
 
     versions_dir.mkdir(parents=True, exist_ok=True)
-    dis_base = set(disable_routes or set())
+    dis_base = _disabled_set(disable_routes)
+    captured_before_dom: list[Optional[dict[str, Any]]] = [None]
+
+    def _dims_for(svg_p: Path, lay: Optional[FigureLayout]) -> tuple[float, float]:
+        nw, nh = _svg_dimensions_mm(svg_p, lay)
+        if target_width_mm is not None and target_width_mm > 10.0 and nw > 0 and abs(nw - target_width_mm) > 2.0:
+            return float(target_width_mm), round(float(target_width_mm) * (nh / nw), 2)
+        return nw, nh
 
     def _render_pair(forced_disable: set[str], use_existing_after: bool) -> tuple[Optional[Path], str, Optional[Path], str]:
+        eff_dis = _disabled_set(forced_disable)
+        # Fast fused Chromium path: render BEFORE (and AFTER if needed) + optional BEFORE DOM audit in ONE browser launch!
+        if "chromium" not in eff_dis:
+            reuse_after = bool(
+                use_existing_after
+                and after_png_existing
+                and after_png_existing.is_file()
+                and after_route_existing == "chromium"
+            )
+            wb, hb = _dims_for(before_svg, layout_before)
+            wa, ha = _dims_for(after_svg, layout_after)
+            b_target = versions_dir / f"{before_stem}.png"
+            a_target = None if reuse_after else (versions_dir / f"{after_stem}.png")
+            b_ok, a_ok, b_dom = _export_chromium_pair_png(
+                before_svg, b_target,
+                None if reuse_after else after_svg, a_target,
+                wb, hb, wa, ha, dpi,
+                collect_before_dom=collect_before_dom,
+                edited_ids=edited_ids,
+            )
+            if b_dom is not None and captured_before_dom[0] is None:
+                captured_before_dom[0] = b_dom
+            if b_ok and (reuse_after or a_ok):
+                return b_target, "chromium", (after_png_existing if reuse_after else a_target), "chromium"
+
         b_bundle = export_figure(
             before_svg,
             versions_dir,
@@ -1447,8 +1647,12 @@ def export_verified_before_after(
             dpi=dpi,
             target_width_mm=target_width_mm,
             stem=before_stem,
-            disabled_routes=forced_disable,
+            disabled_routes=eff_dis,
+            collect_dom=collect_before_dom,
+            edited_ids=edited_ids,
         )
+        if b_bundle.dom_audit is not None and captured_before_dom[0] is None:
+            captured_before_dom[0] = b_bundle.dom_audit
         b_item = b_bundle.items.get("png")
         b_path = b_item.path if (b_item and b_item.ok) else None
         b_route = b_item.route if (b_item and b_item.ok) else "none"
@@ -1466,7 +1670,8 @@ def export_verified_before_after(
             dpi=dpi,
             target_width_mm=target_width_mm,
             stem=after_stem,
-            disabled_routes=forced_disable,
+            disabled_routes=eff_dis,
+            collect_dom=False,
         )
         a_item = a_bundle.items.get("png")
         a_path = a_item.path if (a_item and a_item.ok) else None
@@ -1525,16 +1730,17 @@ def export_verified_before_after(
     # Attempt 2 (auto preview re-export on distortion / renderer mismatch — NEVER modifies verified SVGs!)
     if not audit["ok"]:
         reexported = True
-        for retry_dis in (
-            dis_base | {"pymupdf"},
-            dis_base,
-            dis_base | {"chromium"},
-        ):
+        retry_plans = [dis_base | {"pymupdf"}, dis_base | {"chromium"}] if "chromium" not in dis_base else [dis_base]
+        for retry_dis in retry_plans:
             b2, br2, a2, ar2 = _render_pair(retry_dis, use_existing_after=False)
             cand = _audit_pair(b2, br2, a2, ar2)
             if cand["ok"]:
+                if collect_before_dom and captured_before_dom[0] is not None:
+                    cand["_before_dom_audit"] = captured_before_dom[0]
                 return cand
             if cand["same_renderer"] and not audit["same_renderer"]:
                 audit = cand
         audit["reexported"] = True
+    if collect_before_dom and captured_before_dom[0] is not None:
+        audit["_before_dom_audit"] = captured_before_dom[0]
     return audit

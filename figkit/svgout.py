@@ -1,11 +1,15 @@
-"""Deterministic layered SVG writer for figkit (W1, AC3, P2, P3, D3/jgwy explicit geometry).
+"""Deterministic layered SVG writer for figkit (W1, AC3, P2, P3, P20/P21 CNS editorial standard).
 
 Guarantees:
 - Byte-identical SVG output across runs (no timestamps, fixed formatting, stable order).
 - Explicit layers: background, groups, nodes, edges, panels, annotations.
-- Group borders drawn ON TOP of header fills so all four rounded corners stay crisp (P3).
-- Real typographic subscripts & superscripts for chemical formulas, physical symbols,
-  unit exponents, and explicit `_{...}`/`^{...}` markup while preserving verbatim itertext (P2).
+- Open-canvas multi-panel presentation (no web-dashboard card frames around panels).
+- Group borders drawn ON TOP of subtle whisper-tint headers so rounded corners stay crisp (P3).
+- Editorial warm-stone phospholipid bilayer rendering for `style=membrane` / `bilayer`.
+- Real typographic subscripts & superscripts for chemical formulas (including parenthesized
+  stoichiometry like Ni(OH)x / Ni(OH)2 / (NH4)2S2O8 and ion charges like NO3- / NO2- / Ca2+ / SO42-),
+  italic stoichiometric variables (x, y, z, n), solid typographic arrows (-> -> →),
+  physical symbols, unit exponents, and explicit `_{...}`/`^{...}` markup.
 - One live `<text>` element per label (multi-line via `<tspan>`).
 - Unique element IDs across the document.
 - One `<g id="rel-...">` group per relation holding line, explicit head geometry, and label.
@@ -19,7 +23,19 @@ from pathlib import Path
 from typing import Optional
 from xml.sax.saxutils import escape
 
-from .layout import FigureLayout, LegendItem, PlacedEdge, PlacedGroup, PlacedNode, PlacedPanel
+from . import MEMBRANE_STYLE
+from .icons import (
+    catalyst_palette_for_group,
+    lighten_hex,
+    mix_hex,
+    render_catalyst_lattice_motif,
+    render_membrane_bilayer_motif,
+    render_mitochondria_motif,
+    render_node_icon_svg,
+    render_nucleus_motif,
+    render_workflow_stage_badge,
+)
+from .layout import FigureLayout, LegendItem, PlacedEdge, PlacedGroup, PlacedNode, PlacedPanel, Rect
 
 # Valid IUPAC element symbols (two-letter first so greedy matching prefers e.g. Sn, Ti, Pb over S, T, P)
 _ELEMENTS_2 = (
@@ -27,18 +43,29 @@ _ELEMENTS_2 = (
     "Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|"
     "Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu"
 )
-_ELEMENTS_1 = "H|B|C|N|O|F|P|S|K|V|Y|I|W|U"
-_CHEM_UNIT_RE = re.compile(rf"(?:{_ELEMENTS_2}|{_ELEMENTS_1})(\d{{1,2}}|x)?")
+_ELEMENTS_1 = "H|D|B|C|N|O|F|P|S|K|V|Y|I|W|U"
+_ELEM_ATOM = rf"(?:{_ELEMENTS_2}|{_ELEMENTS_1})"
+_CHEM_UNIT_RE = re.compile(
+    rf"(?:\((?:{_ELEM_ATOM}(?:\d{{1,2}})?)+?\)|{_ELEM_ATOM})(\d{{1,2}}|[xyzn])?"
+)
 
 # Common unambiguous 1-digit-group inorganic/organic formulas (excludes gene acronyms like CDH1, PHF2, STAT3)
 _KNOWN_CHEM_FORMULAS = {
-    "H2", "O2", "N2", "F2", "Cl2", "Br2", "I2",
-    "CO2", "H2O", "NH3", "CH4", "NO2", "SO2", "SO3", "NO3", "PO4",
-    "SnO2", "TiO2", "SiO2", "ZnO2", "ZrO2", "MnO2", "RuO2", "IrO2",
+    "H2", "D2", "O2", "N2", "F2", "Cl2", "Br2", "I2",
+    "CO2", "H2O", "D2O", "NH3", "ND3", "CH4", "NO2", "SO2", "SO3", "NO3", "PO4", "CO3", "SO4",
+    "NOx", "SOx", "NHx", "CHx", "CH2", "CH3", "NH2", "NH4", "OH2", "HCO3", "H2PO4", "HPO4", "HSO4",
+    "SnO2", "TiO2", "SiO2", "ZnO2", "ZrO2", "MnO2", "RuO2", "IrO2", "CeO2", "WO3", "MoO3", "V2O5",
     "PbI2", "PbI3", "MAPbI3", "FAPbI3", "CsPbI3", "CsPbBr3",
-    "Cu2O", "Ag2O", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2",
-    "CaCO3", "NaHCO3", "KHCO3", "Na2CO3", "K2CO3", "Na2SO4", "H2SO4", "HNO3", "H3PO4",
-    "CHx", "CH2", "CH3", "NH2", "NH4", "OH2",
+    "Cu2O", "Ag2O", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2", "Fe2O3", "Fe3O4", "Al2O3", "Co3O4",
+    "CaCO3", "NaHCO3", "KHCO3", "Na2CO3", "K2CO3", "Na2SO4", "H2SO4", "HNO3", "H3PO4", "H2O2",
+    "BaH2", "NH4Cl", "NiCl2", "CuCl2", "FeCl3", "MgCl2", "CaCl2",
+}
+
+# Element/simple-radical bases valid directly before an ionic charge (e.g. H+, OH-, Ca2+, Fe3+, Cl-, N3-)
+_ION_SIMPLE_BASES = {
+    "H", "D", "Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba", "Al",
+    "Fe", "Co", "Ni", "Cu", "Zn", "Ag", "Au", "Pt", "Pd", "Mn", "Cr", "Ti", "Sn", "Pb", "Hg", "Cd",
+    "F", "Cl", "Br", "I", "O", "S", "N", "P", "OH", "OD", "CN", "SH", "CO", "NO", "e", "h",
 }
 
 _UNIT_EXP_RE = re.compile(
@@ -64,6 +91,16 @@ def _font_stack(primary: str) -> str:
     return f"{p}, Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif"
 
 
+def _normalize_inline_arrows(text: str) -> str:
+    """Convert raw ASCII inline arrows (->, -->, <->, =>) into crisp solid typographic Unicode arrows."""
+    if not text or ("-" not in text and "=" not in text):
+        return text
+    s = re.sub(r"(?:^|(?<=[\s(\[]))<->(?=$|[\s)\],;:])", "↔", text)
+    s = re.sub(r"(?:^|(?<=[\s(\[]))(?:-->|->)(?=$|[\s)\],;:])", "→", s)
+    s = re.sub(r"(?:^|(?<=[\s(\[]))=>(?=$|[\s)\],;:])", "⇒", s)
+    return s
+
+
 def _is_chemical_formula_part(part: str) -> bool:
     """Return True only when `part` is a real chemical formula, never a gene/protein ID."""
     if not part or len(part) < 2:
@@ -72,32 +109,38 @@ def _is_chemical_formula_part(part: str) -> bool:
     core = part.strip("*")
     if not core:
         return False
-    # Reject all-caps 3+ letter acronyms with trailing digits (CDH1, PHF2, STAT3, PI3K, DUSP3, AMPK, LUAD)
+    # Reject all-caps 3+ letter acronyms with trailing digits (CDH1, PHF2, STAT3, PI3K, DUSP3, AMPK, LUAD, GPX4)
     if re.match(r"^[A-Z]{3,}\d+[A-Z]?$", core):
         return False
-    # Reject site codes like S655, T172, K9
+    # Reject site codes like S655, T172, K9, Cys66
     if re.match(r"^[A-Z]\d{2,}$", core):
         return False
 
-    # Check exact coverage by IUPAC element+count tokens
     pos = 0
     elem_count = 0
     sub_count = 0
+    has_paren_group = False
     while pos < len(core):
         m = _CHEM_UNIT_RE.match(core, pos)
         if not m or m.end() == pos:
             return False
+        token_full = m.group(0)
+        if token_full.startswith("("):
+            has_paren_group = True
         elem_count += 1
-        if m.group(1):
-            # Reject numbers > 20 as chemical stoichiometry in short labels (e.g., 30Ag)
-            if m.group(1).isdigit() and int(m.group(1)) > 20:
+        sub = m.group(1)
+        if sub:
+            if sub.isdigit() and int(sub) > 20:
                 return False
             sub_count += 1
         pos = m.end()
 
     if sub_count == 0:
         return False
-    # Multi-stoichiometry formulas (CH3NH3PbI3, Ti3C2, C2H4, H2O2, Fe2O3, Al2O3, H2SO4)
+    # Parenthesized stoichiometric compounds like Ni(OH)x, Ni(OH)2, Co(OH)2, Ba(NH2)2, (NH4)2S2O8
+    if has_paren_group and elem_count >= 2:
+        return True
+    # Multi-stoichiometry formulas (CH3NH3PbI3, Ti3C2, C2H4, H2O2, Fe2O3, Al2O3, H2SO4, NOxHy)
     if sub_count >= 2:
         return True
     # Single-stoichiometry formulas must be in the curated chemical whitelist
@@ -105,7 +148,7 @@ def _is_chemical_formula_part(part: str) -> bool:
 
 
 def _split_chemical_part(part: str) -> list[tuple[str, str]]:
-    """Split a verified chemical formula (with optional * adsorption site) into styled runs."""
+    """Split a verified chemical formula (with optional * adsorption site & parenthesized groups) into styled runs."""
     runs: list[tuple[str, str]] = []
     if part.startswith("*"):
         runs.append(("*", "sup"))
@@ -122,9 +165,15 @@ def _split_chemical_part(part: str) -> list[tuple[str, str]]:
             break
         full = m.group(0)
         sub = m.group(1) or ""
-        elem = full[: len(full) - len(sub)] if sub else full
-        if elem:
-            runs.append((elem, ""))
+        unit_body = full[: len(full) - len(sub)] if sub else full
+        if unit_body.startswith("(") and unit_body.endswith(")"):
+            # Recursively format stoichiometric subscripts inside parentheses, e.g. (NH4)2 -> (NH₄)₂
+            inner = unit_body[1:-1]
+            runs.append(("(", ""))
+            runs.extend(_split_chemical_part(inner))
+            runs.append((")", ""))
+        elif unit_body:
+            runs.append((unit_body, ""))
         if sub:
             runs.append((sub, "sub"))
         pos = m.end()
@@ -134,36 +183,125 @@ def _split_chemical_part(part: str) -> list[tuple[str, str]]:
     return runs
 
 
+def _split_ion_token(body: str) -> Optional[list[tuple[str, str]]]:
+    """Recognize ionic species (NO3-, NO2-, NOx-, NH4+, OH-, H+, Ca2+, Fe3+, SO42-, e-, h+) cleanly."""
+    if not body or body[-1] not in ("+", "-", "−"):
+        return None
+    sign_disp = "−" if body[-1] in ("-", "−") else "+"
+    prefix = body[:-1]
+    if not prefix:
+        return None
+    # 1) Single-charge verified chemical formula or ion base: NO3-, NO2-, O2-, NH4+, NOx-, OH-, H+, Cl-, e-, h+
+    if prefix in _ION_SIMPLE_BASES:
+        return [(prefix, ""), (sign_disp, "sup")]
+    if _is_chemical_formula_part(prefix):
+        return _split_chemical_part(prefix) + [(sign_disp, "sup")]
+    # 2) Multi-charge ion (2+, 3+, 2-, 3-, 4+): Ca2+, Fe3+, Cu2+, SO42-, CO32-, PO43-, N3-
+    m_mc = re.match(r"^(.+?)([2-4])$", prefix)
+    if m_mc:
+        base, mag = m_mc.group(1), m_mc.group(2)
+        if base in _ION_SIMPLE_BASES:
+            return [(base, ""), (f"{mag}{sign_disp}", "sup")]
+        if _is_chemical_formula_part(base):
+            return _split_chemical_part(base) + [(f"{mag}{sign_disp}", "sup")]
+    return None
+
+
+def _strip_outer_punctuation(chunk: str) -> tuple[str, str, str]:
+    """Strip outer punctuation while preserving balanced chemical parentheses like (NH4)2SO4 or Ni(OH)2."""
+    lead = ""
+    trail = ""
+    s = chunk
+    while s and s[0] in "[{":
+        lead += s[0]
+        s = s[1:]
+    while s and s[-1] in "]};:,.":
+        trail = s[-1] + trail
+        s = s[:-1]
+    # Strip outer '(' / ')' only when unbalanced or wrapping the entire token symmetrically (not (NH4)2SO4)
+    while s.startswith("(") and (s.count("(") > s.count(")")):
+        lead += "("
+        s = s[1:]
+    while s.endswith(")") and (s.count(")") > s.count("(")):
+        trail = ")" + trail
+        s = s[:-1]
+    # Also peel symmetric outer (...) if the inner text is NOT a parenthesized group with trailing stoichiometry
+    while s.startswith("(") and s.endswith(")") and len(s) >= 3:
+        # Check whether the leading '(' closes ONLY at the final ')'
+        depth = 0
+        closes_at_end = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    closes_at_end = False
+                    break
+        if closes_at_end:
+            lead += "("
+            trail = ")" + trail
+            s = s[1:-1]
+        else:
+            break
+    return lead, s, trail
+
+
 def _tokenize_sci_scripts(text: str) -> list[tuple[str, str]]:
     """Split a line of text into (substring, script) runs ('', 'sub', or 'sup').
 
-    Preserves all characters verbatim for plain-text inputs (so itertext() equals the
-    original label) while rendering chemical formulas, physical symbols (Eg), unit
-    exponents (cm-2, min-1), adsorption stars (COH*, *CHx), carrier charges (e-, h+),
-    and explicit `_{...}`/`^{...}` markup as real typographic sub/superscripts.
+    Converts inline ASCII arrows (->, <->, =>) to solid typographic arrows and renders
+    chemical formulas (incl. Ni(OH)x, Ni(OH)2, (NH4)2S2O8), ion charges (NO3-, NO2-, Ca2+, SO42-),
+    physical symbols (Eg), unit exponents (cm-2, min-1), adsorption stars (COH*, *CHx),
+    carrier charges (e-, h+), and explicit `_{...}`/`^{...}` markup cleanly.
     """
     if not text:
         return [("", "")]
 
+    norm = _normalize_inline_arrows(text)
+
     # 1. Handle explicit _{...} / ^{...} segments first
-    if "_{" in text or "^{" in text:
+    if "_{" in norm or "^{" in norm:
         out: list[tuple[str, str]] = []
         last = 0
-        for m in _EXPLICIT_SCRIPT_RE.finditer(text):
+        for m in _EXPLICIT_SCRIPT_RE.finditer(norm):
             if m.start() > last:
-                out.extend(_tokenize_plain_sci(text[last : m.start()]))
+                out.extend(_tokenize_plain_sci(norm[last : m.start()]))
             out.append((m.group(2), "sub" if m.group(1) == "_" else "sup"))
             last = m.end()
-        if last < len(text):
-            out.extend(_tokenize_plain_sci(text[last:]))
+        if last < len(norm):
+            out.extend(_tokenize_plain_sci(norm[last:]))
         return _merge_runs(out)
 
-    return _merge_runs(_tokenize_plain_sci(text))
+    return _merge_runs(_tokenize_plain_sci(norm))
+
+
+def _tokenize_single_chem_or_plain(tok: str) -> list[tuple[str, str]]:
+    """Tokenize one slash/hyphen-free scientific atom (ion, formula, adsorption star, or plain)."""
+    if not tok:
+        return []
+    m_unit = _UNIT_EXP_RE.match(tok)
+    if m_unit:
+        return [(m_unit.group(1), ""), (m_unit.group(2), "sup")]
+    ion = _split_ion_token(tok)
+    if ion is not None:
+        return ion
+    if re.match(r"^Eg(=.*)?$", tok):
+        out = [("E", ""), ("g", "sub")]
+        if len(tok) > 2:
+            out.append((tok[2:], ""))
+        return out
+    if tok.endswith("*") and len(tok) >= 2 and tok[:-1].isalpha():
+        return [(tok[:-1], ""), ("*", "sup")]
+    if tok.startswith("*") and len(tok) >= 2 and _is_chemical_formula_part(tok):
+        return _split_chemical_part(tok)
+    if _is_chemical_formula_part(tok):
+        return _split_chemical_part(tok)
+    return [(tok, "")]
 
 
 def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
     runs: list[tuple[str, str]] = []
-    # Split preserving exact whitespace so joining runs recovers `text` identically
     for chunk in re.split(r"(\s+)", text):
         if not chunk:
             continue
@@ -171,54 +309,66 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
             runs.append((chunk, ""))
             continue
 
-        # Strip outer punctuation while preserving it verbatim
-        m_wrap = re.match(r"^([(\[{]*)(.*?)([)\]},;:.]*)$", chunk)
-        assert m_wrap is not None
-        lead, body, trail = m_wrap.group(1), m_wrap.group(2), m_wrap.group(3)
+        lead, body, trail = _strip_outer_punctuation(chunk)
         if lead:
             runs.append((lead, ""))
-
         if not body:
             if trail:
                 runs.append((trail, ""))
             continue
 
-        # Unit exponent e.g. cm-2, cm−2, min-1, s-1, cm-3, m2
+        # 1) Whole-token match first (unit exponent, ion like NO3-/Ca2+/e-/h+, bandgap Eg, formula like Ni(OH)x)
         m_unit = _UNIT_EXP_RE.match(body)
         if m_unit:
             runs.append((m_unit.group(1), ""))
             runs.append((m_unit.group(2), "sup"))
-        # Carrier charge e- / h+
         elif body in ("e-", "e−"):
             runs.append(("e", ""))
             runs.append((body[1:], "sup"))
         elif body == "h+":
             runs.append(("h", ""))
             runs.append(("+", "sup"))
-        # Bandgap Eg=2.7 or Eg
+        elif _split_ion_token(body) is not None:
+            runs.extend(_split_ion_token(body) or [])
         elif re.match(r"^Eg(=.*)?$", body):
             runs.append(("E", ""))
             runs.append(("g", "sub"))
             if len(body) > 2:
                 runs.append((body[2:], ""))
-        # Adsorbed intermediate ending with '*' (e.g. COH*, *CO)
         elif body.endswith("*") and len(body) >= 2 and body[:-1].isalpha():
             runs.append((body[:-1], ""))
             runs.append(("*", "sup"))
         elif body.startswith("*") and len(body) >= 2 and _is_chemical_formula_part(body):
             runs.extend(_split_chemical_part(body))
-        # Hyphenated or slash-separated chemical composites e.g. SnO2-Ti3C2, ITO/SnO2-Ti3C2/CH3NH3PbI3/...
-        elif any(sep in body for sep in ("-", "/", "–")):
-            subparts = re.split(r"([-–/])", body)
-            for sp in subparts:
+        elif "/" in body:
+            # Slash-separated chemical composites/couples e.g. Ni(OH)x/Cu, NO3-/NO2-, ITO/SnO2-Ti3C2/CH3NH3PbI3
+            for sp in re.split(r"(/)", body):
                 if not sp:
                     continue
-                if sp in ("-", "–", "/"):
-                    runs.append((sp, ""))
-                elif _is_chemical_formula_part(sp):
-                    runs.extend(_split_chemical_part(sp))
+                if sp == "/":
+                    runs.append(("/", ""))
+                elif _split_ion_token(sp) is not None:
+                    runs.extend(_split_ion_token(sp) or [])
+                elif any(sep in sp for sep in ("-", "–")) and not sp.endswith(("-", "–")):
+                    for subp in re.split(r"([-–])", sp):
+                        if not subp:
+                            continue
+                        if subp in ("-", "–"):
+                            runs.append((subp, ""))
+                        else:
+                            runs.extend(_tokenize_single_chem_or_plain(subp))
                 else:
+                    runs.extend(_tokenize_single_chem_or_plain(sp))
+        elif any(sep in body for sep in ("-", "–")):
+            # Hyphenated chemical composites e.g. SnO2-Ti3C2, NO3-to-NH3, eNO3-RR
+            subparts = re.split(r"([-–])", body)
+            for idx_s, sp in enumerate(subparts):
+                if not sp:
+                    continue
+                if sp in ("-", "–"):
                     runs.append((sp, ""))
+                else:
+                    runs.extend(_tokenize_single_chem_or_plain(sp))
         elif _is_chemical_formula_part(body):
             runs.extend(_split_chemical_part(body))
         else:
@@ -253,10 +403,10 @@ def _unit_vec(p_from: tuple[float, float], p_to: tuple[float, float]) -> tuple[f
 def _arrow_polygon_points(
     tip: tuple[float, float],
     direction: tuple[float, float],
-    length: float = 6.8,
-    half_width: float = 3.1,
+    length: float = 6.0,
+    half_width: float = 2.55,
 ) -> str:
-    """Compute triangle points for an arrowhead whose apex sits exactly at `tip`."""
+    """Compute sleek CNS filled-triangle arrowhead points whose apex sits exactly at `tip`."""
     ux, uy = direction
     px, py = -uy, ux
     bx = tip[0] - ux * length
@@ -269,8 +419,8 @@ def _arrow_polygon_points(
 def _tbar_endpoints(
     tip: tuple[float, float],
     direction: tuple[float, float],
-    offset: float = 1.6,
-    half_width: float = 4.6,
+    offset: float = 1.4,
+    half_width: float = 4.0,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     ux, uy = direction
     px, py = -uy, ux
@@ -344,7 +494,7 @@ def _render_multiline_text(
         txt = ln + (" " if idx < len(lines) - 1 else "")
         runs = _tokenize_sci_scripts(txt)
         sub_sz = max(4.4, line_sz * 0.72)
-        sub_dy = line_sz * 0.27
+        sub_dy = line_sz * 0.26
         sup_dy = line_sz * 0.34
 
         cur_shift = 0.0
@@ -352,8 +502,6 @@ def _render_multiline_text(
             target_shift = sub_dy if script == "sub" else (-sup_dy if script == "sup" else 0.0)
             t_attrs: list[str] = []
             if r_idx == 0:
-                # Only the first tspan of a line sets absolute x/y so the entire line stays ONE
-                # SVG text chunk (required for text-anchor="middle" to center sub/superscripts cleanly).
                 t_attrs.append(f'x="{_f(x)}"')
                 t_attrs.append(f'y="{_f(ly + target_shift)}"')
             else:
@@ -364,8 +512,16 @@ def _render_multiline_text(
 
             if script in ("sub", "sup"):
                 t_attrs.append(f'font-size="{_f(sub_sz)}"')
-            elif line_sz != font_size:
-                t_attrs.append(f'font-size="{_f(line_sz)}"')
+                # Italicize stoichiometric variable subscripts (Ni(OH)x, NOxHy) per IUPAC/CNS typography
+                if script == "sub" and seg in ("x", "y", "z", "n"):
+                    t_attrs.append('font-style="italic"')
+            else:
+                if line_sz != font_size:
+                    t_attrs.append(f'font-size="{_f(line_sz)}"')
+                # Italicize R in R^2 correlation labels per Nature/Science math typography
+                if seg.endswith("R") and (r_idx + 1 < len(runs)) and runs[r_idx + 1] == ("2", "sup") and (len(seg) == 1 or seg[-2] in " (:"):
+                    if len(seg) == 1:
+                        t_attrs.append('font-style="italic"')
             if first_bold and not all_bold:
                 t_attrs.append(f'font-weight="{line_weight}"')
                 if line_fill != fill:
@@ -393,47 +549,233 @@ def _top_rounded_rect_path(x: float, y: float, w: float, h: float, r: float) -> 
     )
 
 
-def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
+def _polyline_to_rounded_path(pts: list[tuple[float, float]], radius: float = 6.5) -> str:
+    """Convert an orthogonal polyline into a sleek Nature Reviews smooth-cornered SVG path (Q fillets)."""
+    if not pts:
+        return ""
+    if len(pts) == 1:
+        return f"M {_f(pts[0][0])},{_f(pts[0][1])}"
+    if len(pts) == 2 or radius <= 0.1:
+        parts = [f"M {_f(pts[0][0])},{_f(pts[0][1])}"]
+        for x, y in pts[1:]:
+            parts.append(f"L {_f(x)},{_f(y)}")
+        return " ".join(parts)
+
+    parts = [f"M {_f(pts[0][0])},{_f(pts[0][1])}"]
+    for i in range(1, len(pts) - 1):
+        p_prev, p_cur, p_next = pts[i - 1], pts[i], pts[i + 1]
+        d1 = math.hypot(p_cur[0] - p_prev[0], p_cur[1] - p_prev[1])
+        d2 = math.hypot(p_next[0] - p_cur[0], p_next[1] - p_cur[1])
+        r = min(radius, d1 * 0.42, d2 * 0.42)
+        if r < 1.2:
+            parts.append(f"L {_f(p_cur[0])},{_f(p_cur[1])}")
+            continue
+        ux1, uy1 = (p_prev[0] - p_cur[0]) / d1, (p_prev[1] - p_cur[1]) / d1
+        ux2, uy2 = (p_next[0] - p_cur[0]) / d2, (p_next[1] - p_cur[1]) / d2
+        b1 = (p_cur[0] + ux1 * r, p_cur[1] + uy1 * r)
+        b2 = (p_cur[0] + ux2 * r, p_cur[1] + uy2 * r)
+        parts.append(f"L {_f(b1[0])},{_f(b1[1])}")
+        parts.append(f"Q {_f(p_cur[0])},{_f(p_cur[1])} {_f(b2[0])},{_f(b2[1])}")
+    parts.append(f"L {_f(pts[-1][0])},{_f(pts[-1][1])}")
+    return " ".join(parts)
+
+
+def _render_defs(layout: FigureLayout) -> list[str]:
+    """Emit deterministic unique <linearGradient>/<radialGradient> definitions for Nature Reviews depth."""
+    if not layout.nodes and not layout.groups:
+        return []
+    out = ["  <defs>"]
+    for idx_g, g in enumerate(layout.groups):
+        gid = g.spec.id
+        motif = getattr(g, "motif", "compartment")
+        if motif == "catalyst":
+            cpal = catalyst_palette_for_group(g.spec.label, idx_g)
+            top_c = lighten_hex(cpal["base"], 0.68)
+            bot_c = lighten_hex(cpal["base"], 0.24)
+            out.append(
+                f'    <linearGradient id="grad-grp-{_esc(gid)}" x1="0%" y1="0%" x2="0%" y2="100%">'
+                f'<stop offset="0%" stop-color="{_esc(top_c)}" stop-opacity="0.78"/>'
+                f'<stop offset="100%" stop-color="{_esc(bot_c)}" stop-opacity="0.90"/>'
+                f'</linearGradient>'
+            )
+            out.append(
+                f'    <radialGradient id="grad-atom-{_esc(gid)}" cx="35%" cy="30%" r="68%">'
+                f'<stop offset="0%" stop-color="{_esc(cpal["hi"])}"/>'
+                f'<stop offset="65%" stop-color="{_esc(cpal["mid"])}"/>'
+                f'<stop offset="100%" stop-color="{_esc(cpal["stroke"])}"/>'
+                f'</radialGradient>'
+            )
+        elif motif == "nucleus":
+            out.append(
+                f'    <linearGradient id="grad-grp-{_esc(gid)}" x1="0%" y1="0%" x2="0%" y2="100%">'
+                f'<stop offset="0%" stop-color="#F7F5FB" stop-opacity="0.82"/>'
+                f'<stop offset="100%" stop-color="#ECE7F5" stop-opacity="0.88"/>'
+                f'</linearGradient>'
+            )
+        else:
+            top_c = lighten_hex(g.fill, 0.42)
+            out.append(
+                f'    <linearGradient id="grad-grp-{_esc(gid)}" x1="0%" y1="0%" x2="0%" y2="100%">'
+                f'<stop offset="0%" stop-color="{_esc(top_c)}" stop-opacity="0.70"/>'
+                f'<stop offset="100%" stop-color="{_esc(g.fill)}" stop-opacity="0.88"/>'
+                f'</linearGradient>'
+            )
+    for n in layout.nodes:
+        nid = n.spec.id
+        top_c = lighten_hex(n.fill, 0.46)
+        bot_c = mix_hex(n.fill, n.stroke, 0.08)
+        out.append(
+            f'    <linearGradient id="grad-node-{_esc(nid)}" x1="0%" y1="0%" x2="0%" y2="100%">'
+            f'<stop offset="0%" stop-color="{_esc(top_c)}"/>'
+            f'<stop offset="56%" stop-color="{_esc(n.fill)}"/>'
+            f'<stop offset="100%" stop-color="{_esc(bot_c)}"/>'
+            f'</linearGradient>'
+        )
+    out.append("  </defs>")
+    return out
+
+
+def _render_group(
+    g: PlacedGroup,
+    font_stack: str,
+    group_index: int = 0,
+    band_cy: Optional[float] = None,
+    stage_num: int = 0,
+) -> list[str]:
     gid = g.spec.id
     r = g.rect
     hr = g.header_rect
     src_attr = ",".join(g.spec.sources)
     parent_attr = g.spec.parent or ""
-    is_membrane = g.spec.style in ("membrane", "bilayer")
-    dash_attr = "" if is_membrane else (' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else "")
-    # Inset header fill by 0.5 pt inside outer box and draw dashed/solid border LAST so
-    # top-left and top-right rounded corners are completely crisp and never covered (P3).
-    inset = 2.60 if is_membrane else 0.55
-    hdr_path = _top_rounded_rect_path(hr.x + inset, hr.y + inset, max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset), 5.0 if is_membrane else 6.5)
+    motif = getattr(g, "motif", "compartment")
     style_attr = f' data-style="{_esc(g.spec.style)}"' if g.spec.style else ""
+    motif_attr = f' data-motif="{_esc(motif)}"'
+
     out = [
         f'    <g id="group-{_esc(gid)}" class="group" data-kind="group" '
         f'data-group-id="{_esc(gid)}" data-parent="{_esc(parent_attr)}" '
-        f'data-label="{_esc(g.spec.label)}" data-sources="{_esc(src_attr)}"{style_attr}>',
-        f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-        f'fill="{_esc(g.fill)}" fill-opacity="0.72" stroke="none"/>',
-        f'      <path id="header-group-{_esc(gid)}" d="{hdr_path}" '
-        f'fill="{_esc(g.header_bg)}" stroke="none"/>',
-        f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-        f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="{"1.15" if is_membrane else "1.00"}"{dash_attr}/>',
+        f'data-label="{_esc(g.spec.label)}" data-sources="{_esc(src_attr)}"{style_attr}{motif_attr}>',
     ]
-    if is_membrane and r.w > 8.0 and r.h > 8.0:
+
+    pad_txt_x = 9.0
+    if motif == "membrane":
+        # Authentic Nature Reviews / Science repeating phospholipid bilayer ribbon directly behind membrane proteins!
         out.append(
-            f'      <rect id="bilayer-group-{_esc(gid)}" class="membrane-inner" '
-            f'x="{_f(r.x + 2.6)}" y="{_f(r.y + 2.6)}" '
-            f'width="{_f(r.w - 5.2)}" height="{_f(r.h - 5.2)}" rx="4.80" ry="4.80" '
-            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.80" stroke-opacity="0.85"/>'
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="6.00" ry="6.00" '
+            f'fill="#FCFBF7" fill-opacity="0.34" stroke="none"/>'
         )
+        out.extend(render_membrane_bilayer_motif(gid, r.x, r.y, r.w, r.h, hr.h, band_cy=band_cy))
+        hdr_text_col = MEMBRANE_STYLE["header_text"]
+        pad_txt_x = 6.0
+    elif motif == "nucleus":
+        # Soft lavender chromatin atmosphere + paired double-walled dashed nuclear-pore envelope + DNA motif
+        nuc_stroke = "#7B6B99"
+        out.append(
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="11.00" ry="11.00" '
+            f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
+        )
+        out.extend(render_nucleus_motif(gid, r.x, r.y, r.w, r.h, hr.h, g.header_align, nuc_stroke))
+        out.append(
+            f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="11.00" ry="11.00" '
+            f'fill="none" stroke="{_esc(nuc_stroke)}" stroke-width="0.72" stroke-dasharray="9.0,4.2"/>'
+        )
+        hdr_text_col = "#433362"
+        pad_txt_x = 11.0
+    elif motif == "catalyst":
+        # Open reaction zone resting atop a sculpted 2-row metallic atomic-lattice catalytic surface slab
+        cpal = catalyst_palette_for_group(g.spec.label, group_index)
+        out.append(
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="6.50" ry="6.50" '
+            f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
+        )
+        out.extend(render_catalyst_lattice_motif(gid, r.x, r.y, r.w, r.h, cpal))
+        out.append(
+            f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="6.50" ry="6.50" '
+            f'fill="none" stroke="{_esc(cpal["line"])}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
+        )
+        hdr_text_col = cpal["hdr"]
+        pad_txt_x = 9.0
+    elif motif == "mitochondria":
+        mito_stroke = "#A66A53"
+        out.append(
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="12.50" ry="12.50" '
+            f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
+        )
+        out.extend(render_mitochondria_motif(gid, r.x, r.y, r.w, r.h, mito_stroke))
+        out.append(
+            f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="12.50" ry="12.50" '
+            f'fill="none" stroke="{_esc(mito_stroke)}" stroke-width="0.72"/>'
+        )
+        hdr_text_col = "#6E3A28"
+        pad_txt_x = 11.0
+    elif motif == "workflow_stage":
+        inset = 0.45
+        hdr_path = _top_rounded_rect_path(
+            hr.x + inset, hr.y + inset,
+            max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset),
+            6.5,
+        )
+        out.append(
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
+            f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
+        )
+        out.append(
+            f'      <path id="header-group-{_esc(gid)}" d="{hdr_path}" '
+            f'fill="{_esc(g.header_bg)}" fill-opacity="0.34" stroke="none"/>'
+        )
+        out.append(
+            f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
+            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
+        )
+        if stage_num > 0 and g.header_align == "start":
+            out.extend(
+                render_workflow_stage_badge(
+                    gid, hr.x + 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                )
+            )
+            pad_txt_x = 22.0
+        hdr_text_col = g.header_text
+    else:
+        dash_attr = ' stroke-dasharray="3.5,2.5"' if g.spec.gtype == "compartment" else ""
+        inset = 0.45
+        hdr_path = _top_rounded_rect_path(
+            hr.x + inset, hr.y + inset,
+            max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset),
+            6.5,
+        )
+        out.append(
+            f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
+            f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
+        )
+        out.append(
+            f'      <path id="header-group-{_esc(gid)}" d="{hdr_path}" '
+            f'fill="{_esc(g.header_bg)}" fill-opacity="0.28" stroke="none"/>'
+        )
+        out.append(
+            f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
+            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68"{dash_attr}/>'
+        )
+        hdr_text_col = g.header_text
+
     lh = g.font_size * 1.25
     y0 = hr.y + (hr.h - len(g.label_lines) * lh) * 0.5 + g.font_size * 0.85
     if g.header_align == "end":
-        hx, h_anchor = hr.x2 - 8.0, "end"
+        hx, h_anchor = hr.x2 - pad_txt_x, "end"
     elif g.header_align == "middle":
         hx, h_anchor = hr.cx, "middle"
     else:
-        hx, h_anchor = hr.x + 8.0, "start"
+        hx, h_anchor = hr.x + pad_txt_x, "start"
     out.append(
         "      "
         + _render_multiline_text(
@@ -444,7 +786,7 @@ def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
             lh,
             font_stack,
             g.font_size,
-            g.header_text,
+            hdr_text_col,
             anchor=h_anchor,
             all_bold=True,
             css_class="group-label",
@@ -455,15 +797,15 @@ def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
 
 
 _PTM_BADGE_STYLES: dict[str, tuple[str, str, str]] = {
-    "p": ("#FEF3C7", "#D97706", "#92400E"),
-    "phos": ("#FEF3C7", "#D97706", "#92400E"),
-    "palm": ("#CCFBF1", "#0D9488", "#115E59"),
-    "s-palm": ("#CCFBF1", "#0D9488", "#115E59"),
-    "ub": ("#EDE9FE", "#7C3AED", "#5B21B6"),
-    "ac": ("#DBEAFE", "#2563EB", "#1E40AF"),
-    "me": ("#D1FAE5", "#059669", "#065F46"),
-    "sumo": ("#FCE7F3", "#DB2777", "#9D174D"),
-    "oh": ("#E0F2FE", "#0284C7", "#075985"),
+    "p":      ("#FEF5D9", "#B8821D", "#6E4A08"),
+    "phos":   ("#FEF5D9", "#B8821D", "#6E4A08"),
+    "palm":   ("#E4F5F0", "#22856D", "#124E40"),
+    "s-palm": ("#E4F5F0", "#22856D", "#124E40"),
+    "ub":     ("#EFEBF7", "#6F5A8A", "#46355E"),
+    "ac":     ("#E8F1FA", "#2E6DA4", "#1C456B"),
+    "me":     ("#E6F4EC", "#2E8555", "#1A5233"),
+    "sumo":   ("#F9ECF2", "#A84972", "#6E2847"),
+    "oh":     ("#EBF5F9", "#387596", "#1F4D66"),
 }
 
 
@@ -497,21 +839,24 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
         f'data-sources="{_esc(src_attr)}"{qty_attr}{shape_attr}{ptm_attr}>',
     ]
 
+    sw = "0.72" if n.is_slab else "0.82"
+    fill_ref = f"url(#grad-node-{_esc(nid)})"
+    dfill_attr = f' data-fill="{_esc(n.fill)}"'
     if shape_kind in ("pill", "capsule"):
         pill_r = min(r.h * 0.5, r.w * 0.45)
         out.append(
             f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(pill_r)}" ry="{_f(pill_r)}" '
-            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+            f'fill="{fill_ref}"{dfill_attr} stroke="{_esc(n.stroke)}" stroke-width="{sw}"/>'
         )
     elif shape_kind == "ellipse":
         out.append(
             f'      <ellipse id="shape-node-{_esc(nid)}" cx="{_f(r.cx)}" cy="{_f(r.cy)}" '
             f'rx="{_f(r.w * 0.5)}" ry="{_f(r.h * 0.5)}" '
-            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+            f'fill="{fill_ref}"{dfill_attr} stroke="{_esc(n.stroke)}" stroke-width="{sw}"/>'
         )
     elif shape_kind == "hexagon":
-        ch = min(9.5, r.w * 0.16, r.h * 0.46)
+        ch = min(9.0, r.w * 0.16, r.h * 0.46)
         pts_hex = (
             f"{_f(r.x + ch)},{_f(r.y)} {_f(r.x2 - ch)},{_f(r.y)} "
             f"{_f(r.x2)},{_f(r.cy)} {_f(r.x2 - ch)},{_f(r.y2)} "
@@ -519,7 +864,7 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
         )
         out.append(
             f'      <polygon id="shape-node-{_esc(nid)}" points="{pts_hex}" '
-            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05" stroke-linejoin="round"/>'
+            f'fill="{fill_ref}"{dfill_attr} stroke="{_esc(n.stroke)}" stroke-width="{sw}" stroke-linejoin="round"/>'
         )
     elif shape_kind == "diamond":
         pts_dia = (
@@ -528,24 +873,45 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
         )
         out.append(
             f'      <polygon id="shape-node-{_esc(nid)}" points="{pts_dia}" '
-            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05" stroke-linejoin="round"/>'
+            f'fill="{fill_ref}"{dfill_attr} stroke="{_esc(n.stroke)}" stroke-width="{sw}" stroke-linejoin="round"/>'
         )
     else:
+        card_rx = 0.0 if n.is_slab else n.rx
         out.append(
             f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(n.rx)}" ry="{_f(n.rx)}" '
-            f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>'
+            f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(card_rx)}" ry="{_f(card_rx)}" '
+            f'fill="{fill_ref}"{dfill_attr} stroke="{_esc(n.stroke)}" stroke-width="{sw}"/>'
         )
 
-    show_bar = n.show_accent_bar and shape_kind == "rect"
+    show_bar = n.show_accent_bar and shape_kind == "rect" and not n.is_slab
     if show_bar:
         out.append(
             f'      <rect id="accent-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-            f'width="3.20" height="{_f(r.h)}" rx="1.50" ry="1.50" fill="{_esc(n.accent)}" stroke="none"/>'
+            f'width="2.40" height="{_f(r.h)}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>'
+        )
+    # Render crisp scientific vector icon on left when icon_pad_l was reserved by layout
+    has_ic = bool(getattr(n, "icon", "") and getattr(n, "icon_pad_l", 0.0) > 0.0)
+    if has_ic:
+        ic_size = min(11.6, max(8.8, r.h * 0.44))
+        ic_x_inset = 10.5 if shape_kind in ("pill", "capsule", "hexagon") else (10.8 if show_bar else 9.6)
+        out.extend(
+            render_node_icon_svg(
+                n.icon,
+                r.x + ic_x_inset,
+                r.cy,
+                ic_size,
+                n.stroke,
+                n.accent,
+                n.fill,
+                nid,
+            )
         )
     total_text_h = len(n.lines) * n.line_height
     y0 = r.y + (r.h - total_text_h) * 0.5 + n.font_size * 0.85
-    cx = r.cx + (1.4 if show_bar else 0.0)
+    if has_ic:
+        cx = r.x + n.icon_pad_l + (r.w - n.icon_pad_l - 4.0) * 0.5
+    else:
+        cx = r.cx + (1.0 if show_bar else 0.0)
     out.append(
         "      "
         + _render_multiline_text(
@@ -564,23 +930,23 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
         )
     )
 
-    # Optional PTM badges anchored cleanly along the top-right corner of the node
+    # Refined editorial PTM badges anchored cleanly along the top-right edge of the node
     if n.spec.ptm:
         badges = [b.strip() for b in n.spec.ptm.split(",") if b.strip()]
-        bx_right = r.x2 - 2.0
-        by_top = r.y - 5.5
-        bh = 10.6
+        bx_right = r.x2 - 2.5
+        bh = 9.4
+        by_top = r.y - bh * 0.52
         for b_i, b_txt in enumerate(badges):
             key_l = b_txt.lower()
-            b_fill, b_stroke, b_col = _PTM_BADGE_STYLES.get(key_l, ("#F1F5F9", "#475569", "#1E293B"))
-            bw = max(11.0, len(b_txt) * 3.8 + 6.0)
+            b_fill, b_stroke, b_col = _PTM_BADGE_STYLES.get(key_l, ("#F1F5F9", "#526071", "#1E293B"))
+            bw = max(9.6, len(b_txt) * 3.5 + 5.4)
             bx = bx_right - bw
             out.append(
                 f'      <g id="ptm-badge-{_esc(nid)}-{b_i}" class="ptm-badge" data-ptm="{_esc(b_txt)}">'
             )
             out.append(
                 f'        <rect x="{_f(bx)}" y="{_f(by_top)}" width="{_f(bw)}" height="{_f(bh)}" '
-                f'rx="5.30" ry="5.30" fill="{_esc(b_fill)}" stroke="{_esc(b_stroke)}" stroke-width="0.80"/>'
+                f'rx="{_f(bh * 0.5)}" ry="{_f(bh * 0.5)}" fill="{_esc(b_fill)}" stroke="{_esc(b_stroke)}" stroke-width="0.60"/>'
             )
             out.append(
                 "        "
@@ -588,10 +954,10 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
                     f"ptm-lbl-{nid}-{b_i}",
                     [b_txt],
                     bx + bw * 0.5,
-                    by_top + bh * 0.5 + 1.9,
-                    7.0,
+                    by_top + bh * 0.5 + 1.8,
+                    6.8,
                     font_stack,
-                    5.6,
+                    5.4,
                     b_col,
                     anchor="middle",
                     all_bold=True,
@@ -599,7 +965,7 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
                 )
             )
             out.append("      </g>")
-            bx_right = bx - 2.5
+            bx_right = bx - 2.4
 
     out.append("    </g>")
     return out
@@ -613,11 +979,11 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
     p_start = pts[0]
     p_end = pts[-1]
 
-    # Trim polyline ends so stroke doesn't bleed past sharp arrowhead tips
-    trim_start = 5.2 if op == "<->" else (2.2 if op == "--" else 0.0)
-    trim_end = 5.2 if op in ("->", "=>", "..>", "<->") else (1.8 if op == "-|" else (2.2 if op == "--" else 0.0))
+    # Trim polyline ends cleanly so stroke meets sharp filled arrowhead apex cleanly
+    trim_start = 4.6 if op == "<->" else (2.0 if op == "--" else 0.0)
+    trim_end = 4.6 if op in ("->", "=>", "..>", "<->") else (1.5 if op == "-|" else (2.0 if op == "--" else 0.0))
     line_pts = _shorten_polyline_ends(pts, trim_start, trim_end)
-    pts_str = " ".join(f"{_f(x)},{_f(y)}" for x, y in line_pts)
+    path_d = _polyline_to_rounded_path(line_pts, radius=6.5)
     dash_attr = f' stroke-dasharray="{_esc(e.dash)}"' if e.dash else ""
 
     out = [
@@ -627,50 +993,49 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
         f'data-basis="{_esc(e.spec.basis)}" data-verb="{_esc(e.spec.verb)}" '
         f'data-start="{_f(p_start[0])},{_f(p_start[1])}" data-end="{_f(p_end[0])},{_f(p_end[1])}" '
         f'data-sources="{_esc(src_attr)}">',
-        f'      <polyline id="line-rel-{_esc(eid)}" class="edge-line" points="{pts_str}" '
+        f'      <path id="line-rel-{_esc(eid)}" class="edge-line" d="{path_d}" '
         f'fill="none" stroke="{_esc(e.stroke)}" stroke-width="{_f(e.stroke_width)}"'
         f'{dash_attr} stroke-linecap="round" stroke-linejoin="round"/>',
     ]
 
-    # Explicit head geometry (zero <marker>)
     end_dir = _unit_vec(pts[-2], pts[-1])
     start_dir = _unit_vec(pts[1], pts[0])
 
     if op in ("->", "=>"):
         head_cls = "head-flow" if op == "=>" else "head-arrow"
         head_type = "flow" if op == "=>" else "arrow"
-        poly = _arrow_polygon_points(p_end, end_dir, length=6.8 if op == "->" else 7.2, half_width=3.0 if op == "->" else 3.3)
+        poly = _arrow_polygon_points(p_end, end_dir, length=6.0 if op == "->" else 6.3, half_width=2.55 if op == "->" else 2.75)
         out.append(
             f'      <polygon id="head-rel-{_esc(eid)}" class="edge-head {head_cls}" '
             f'data-head="{head_type}" points="{poly}" fill="{_esc(e.stroke)}" stroke="none"/>'
         )
     elif op == "-|":
-        t1, t2 = _tbar_endpoints(p_end, end_dir, offset=1.6, half_width=4.6)
+        t1, t2 = _tbar_endpoints(p_end, end_dir, offset=1.4, half_width=4.0)
         out.append(
             f'      <line id="head-rel-{_esc(eid)}" class="edge-head head-tbar" '
             f'data-head="tbar" x1="{_f(t1[0])}" y1="{_f(t1[1])}" x2="{_f(t2[0])}" y2="{_f(t2[1])}" '
-            f'stroke="{_esc(e.stroke)}" stroke-width="2.10" stroke-linecap="round"/>'
+            f'stroke="{_esc(e.stroke)}" stroke-width="1.75" stroke-linecap="round"/>'
         )
     elif op == "--":
         out.append(
             f'      <circle id="head-rel-{_esc(eid)}-a" class="edge-head head-bind" '
-            f'data-head="bind" cx="{_f(p_start[0])}" cy="{_f(p_start[1])}" r="2.20" '
+            f'data-head="bind" cx="{_f(p_start[0])}" cy="{_f(p_start[1])}" r="2.00" '
             f'fill="{_esc(e.stroke)}" stroke="none"/>'
         )
         out.append(
             f'      <circle id="head-rel-{_esc(eid)}-b" class="edge-head head-bind" '
-            f'data-head="bind" cx="{_f(p_end[0])}" cy="{_f(p_end[1])}" r="2.20" '
+            f'data-head="bind" cx="{_f(p_end[0])}" cy="{_f(p_end[1])}" r="2.00" '
             f'fill="{_esc(e.stroke)}" stroke="none"/>'
         )
     elif op == "..>":
-        poly = _arrow_polygon_points(p_end, end_dir, length=6.8, half_width=3.1)
+        poly = _arrow_polygon_points(p_end, end_dir, length=6.0, half_width=2.65)
         out.append(
             f'      <polygon id="head-rel-{_esc(eid)}" class="edge-head head-hedged" '
-            f'data-head="hedged" points="{poly}" fill="#FFFFFF" stroke="{_esc(e.stroke)}" stroke-width="1.15"/>'
+            f'data-head="hedged" points="{poly}" fill="#FFFFFF" stroke="{_esc(e.stroke)}" stroke-width="0.95"/>'
         )
     elif op == "<->":
-        poly_s = _arrow_polygon_points(p_start, start_dir, length=6.5, half_width=2.9)
-        poly_e = _arrow_polygon_points(p_end, end_dir, length=6.5, half_width=2.9)
+        poly_s = _arrow_polygon_points(p_start, start_dir, length=5.8, half_width=2.50)
+        poly_e = _arrow_polygon_points(p_end, end_dir, length=5.8, half_width=2.50)
         out.append(
             f'      <polygon id="head-rel-{_esc(eid)}-start" class="edge-head head-mutual" '
             f'data-head="mutual" points="{poly_s}" fill="{_esc(e.stroke)}" stroke="none"/>'
@@ -684,12 +1049,11 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
     return out
 
 
-def _nearest_rect_border_pt(lr: "Rect", target: tuple[float, float]) -> tuple[float, float]:
+def _nearest_rect_border_pt(lr: Rect, target: tuple[float, float]) -> tuple[float, float]:
     """Return the point on rectangle `lr`'s perimeter closest to `target`."""
     tx, ty = target
     px = min(max(tx, lr.x), lr.x2)
     py = min(max(ty, lr.y), lr.y2)
-    # If inside rect (shouldn't happen when drift > 0), snap to closest side
     if lr.x < tx < lr.x2 and lr.y < ty < lr.y2:
         dists = [(abs(tx - lr.x), (lr.x, ty)), (abs(lr.x2 - tx), (lr.x2, ty)),
                  (abs(ty - lr.y), (tx, lr.y)), (abs(lr.y2 - ty), (tx, lr.y2))]
@@ -698,17 +1062,25 @@ def _nearest_rect_border_pt(lr: "Rect", target: tuple[float, float]) -> tuple[fl
 
 
 def _render_edge_label(e: PlacedEdge, font_stack: str) -> list[str]:
-    """Render one color/dash-coded edge-label pill above all edge wires with optional micro-leader (P13)."""
+    """Render CNS editorial edge label: borderless white-haloed text when clean/open,
+    delicate 0.55 pt color/dash-coded hairline pill when hedged/dashed or in dense multi-wire zones (P13/P20)."""
     if not e.label_lines or e.label_rect is None:
         return []
     eid = e.spec.id
     lr = e.label_rect
+    show_border = bool(e.dash) or bool(getattr(e, "label_needs_border", False))
+    on_wire = bool(getattr(e, "label_on_wire", False))
     pill_dash = ' stroke-dasharray="2.6,1.8"' if e.dash else ""
+    if show_border:
+        bg_fill_stroke = f'fill="#FFFFFF" fill-opacity="0.95" stroke="{_esc(e.stroke)}" stroke-opacity="0.58" stroke-width="0.55"{pill_dash}'
+    elif on_wire:
+        bg_fill_stroke = 'fill="#FFFFFF" fill-opacity="0.92" stroke="none"'
+    else:
+        bg_fill_stroke = 'fill="none" stroke="none"'
     out = [
         f'      <g id="labelwrap-rel-{_esc(eid)}" class="edge-label-group" '
         f'data-for-edge="{_esc(eid)}" data-op="{_esc(e.spec.op)}">',
     ]
-    # Draw a subtle leader ONLY when layout flagged true offset ambiguity (never on clean adjacent labels — P14)
     if e.label_needs_leader and e.label_anchor is not None and e.label_drift_pt > 10.5:
         ax, ay = e.label_anchor
         bx, by = _nearest_rect_border_pt(lr, (ax, ay))
@@ -716,26 +1088,22 @@ def _render_edge_label(e: PlacedEdge, font_stack: str) -> list[str]:
             out.append(
                 f'        <line id="leader-rel-{_esc(eid)}" class="edge-label-leader" '
                 f'x1="{_f(bx)}" y1="{_f(by)}" x2="{_f(ax)}" y2="{_f(ay)}" '
-                f'stroke="{_esc(e.stroke)}" stroke-width="0.65" stroke-opacity="0.68"{pill_dash} '
+                f'stroke="{_esc(e.stroke)}" stroke-width="0.55" stroke-opacity="0.62"{pill_dash} '
                 f'stroke-linecap="round"/>'
             )
             out.append(
                 f'        <circle id="anchor-rel-{_esc(eid)}" class="edge-label-anchor" '
-                f'cx="{_f(ax)}" cy="{_f(ay)}" r="1.30" fill="{_esc(e.stroke)}" '
-                f'stroke="#FFFFFF" stroke-width="0.40"/>'
+                f'cx="{_f(ax)}" cy="{_f(ay)}" r="1.20" fill="{_esc(e.stroke)}" stroke="none"/>'
             )
     lh = e.label_font_size * 1.22
     if e.label_vertical:
-        # Rotate pill +90 deg clockwise around (lr.cx, lr.cy) so vertical text reads top-to-bottom (P15/P16)
         rx0 = lr.cx - lr.h * 0.5
         ry0 = lr.cy - lr.w * 0.5
         y0 = ry0 + (lr.w - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
         out.append(f'        <g transform="rotate(90 {_f(lr.cx)} {_f(lr.cy)})">')
         out.append(
             f'          <rect id="labelbg-rel-{_esc(eid)}" x="{_f(rx0)}" y="{_f(ry0)}" '
-            f'width="{_f(lr.h)}" height="{_f(lr.w)}" rx="2.60" ry="2.60" '
-            f'fill="#FFFFFF" fill-opacity="0.97" stroke="{_esc(e.stroke)}" '
-            f'stroke-opacity="0.68" stroke-width="0.78"{pill_dash}/>'
+            f'width="{_f(lr.h)}" height="{_f(lr.w)}" rx="2.00" ry="2.00" {bg_fill_stroke}/>'
         )
         out.append(
             "          "
@@ -756,9 +1124,7 @@ def _render_edge_label(e: PlacedEdge, font_stack: str) -> list[str]:
     else:
         out.append(
             f'        <rect id="labelbg-rel-{_esc(eid)}" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.60" ry="2.60" '
-            f'fill="#FFFFFF" fill-opacity="0.97" stroke="{_esc(e.stroke)}" '
-            f'stroke-opacity="0.68" stroke-width="0.78"{pill_dash}/>'
+            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.00" ry="2.00" {bg_fill_stroke}/>'
         )
         y0 = lr.y + (lr.h - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
         out.append(
@@ -785,51 +1151,53 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
         return []
     lr = layout.legend_rect
     font_sz = 6.6 if layout.width_mm <= 105.0 else 7.2
+    # Open CNS editorial legend strip with hairline top divider (no boxed dashboard card!)
     out = [
         '    <g id="legend-grammar" class="legend" data-kind="legend">',
         f'      <rect id="box-legend-grammar" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-        f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="4.00" ry="4.00" '
-        f'fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.75"/>',
+        f'width="{_f(lr.w)}" height="{_f(lr.h)}" fill="none" stroke="none"/>',
+        f'      <line id="rule-legend-grammar" x1="{_f(lr.x)}" y1="{_f(lr.y + 1.0)}" '
+        f'x2="{_f(lr.x2)}" y2="{_f(lr.y + 1.0)}" stroke="#E2E8F0" stroke-width="0.55"/>',
     ]
     for idx, item in enumerate(layout.legend_items):
         r = item.rect
         ym = r.cy
         if item.kind == "edge":
             x1 = r.x + 2.0
-            x2 = r.x + 20.0
+            x2 = r.x + 19.0
             dash_attr = f' stroke-dasharray="{_esc(item.dash)}"' if item.dash else ""
             out.append(
                 f'      <line id="legend-line-{idx}" data-op="{_esc(item.op)}" '
                 f'data-dashed="{"1" if item.dash else "0"}" x1="{_f(x1)}" y1="{_f(ym)}" '
                 f'x2="{_f(x2 - 2.0)}" y2="{_f(ym)}" stroke="{_esc(item.stroke)}" '
-                f'stroke-width="1.30"{dash_attr} stroke-linecap="round"/>'
+                f'stroke-width="1.15"{dash_attr} stroke-linecap="round"/>'
             )
             if item.op in ("->", "=>"):
-                poly = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=5.2, half_width=2.5)
+                poly = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=4.8, half_width=2.15)
                 out.append(f'      <polygon id="legend-head-{idx}" points="{poly}" fill="{_esc(item.stroke)}"/>')
             elif item.op == "-|":
-                t1, t2 = _tbar_endpoints((x2, ym), (1.0, 0.0), offset=1.2, half_width=3.6)
+                t1, t2 = _tbar_endpoints((x2, ym), (1.0, 0.0), offset=1.1, half_width=3.2)
                 out.append(
                     f'      <line id="legend-head-{idx}" x1="{_f(t1[0])}" y1="{_f(t1[1])}" '
-                    f'x2="{_f(t2[0])}" y2="{_f(t2[1])}" stroke="{_esc(item.stroke)}" stroke-width="1.90" stroke-linecap="round"/>'
+                    f'x2="{_f(t2[0])}" y2="{_f(t2[1])}" stroke="{_esc(item.stroke)}" stroke-width="1.60" stroke-linecap="round"/>'
                 )
             elif item.op == "--":
-                out.append(f'      <circle id="legend-head-{idx}a" cx="{_f(x1)}" cy="{_f(ym)}" r="1.80" fill="{_esc(item.stroke)}"/>')
-                out.append(f'      <circle id="legend-head-{idx}b" cx="{_f(x2 - 2.0)}" cy="{_f(ym)}" r="1.80" fill="{_esc(item.stroke)}"/>')
+                out.append(f'      <circle id="legend-head-{idx}a" cx="{_f(x1)}" cy="{_f(ym)}" r="1.65" fill="{_esc(item.stroke)}"/>')
+                out.append(f'      <circle id="legend-head-{idx}b" cx="{_f(x2 - 2.0)}" cy="{_f(ym)}" r="1.65" fill="{_esc(item.stroke)}"/>')
             elif item.op == "..>":
-                poly = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=5.2, half_width=2.5)
+                poly = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=4.8, half_width=2.15)
                 out.append(
-                    f'      <polygon id="legend-head-{idx}" points="{poly}" fill="#FFFFFF" stroke="{_esc(item.stroke)}" stroke-width="1.05"/>'
+                    f'      <polygon id="legend-head-{idx}" points="{poly}" fill="#FFFFFF" stroke="{_esc(item.stroke)}" stroke-width="0.90"/>'
                 )
             elif item.op == "<->":
-                p_l = _arrow_polygon_points((x1, ym), (-1.0, 0.0), length=4.6, half_width=2.2)
-                p_r = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=4.6, half_width=2.2)
+                p_l = _arrow_polygon_points((x1, ym), (-1.0, 0.0), length=4.4, half_width=2.0)
+                p_r = _arrow_polygon_points((x2, ym), (1.0, 0.0), length=4.4, half_width=2.0)
                 out.append(f'      <polygon id="legend-head-{idx}a" points="{p_l}" fill="{_esc(item.stroke)}"/>')
                 out.append(f'      <polygon id="legend-head-{idx}b" points="{p_r}" fill="{_esc(item.stroke)}"/>')
-            tx = r.x + 24.0
+            tx = r.x + 23.0
         else:
             out.append(
-                f'      <circle id="legend-dot-{idx}" cx="{_f(r.x + 4.0)}" cy="{_f(ym)}" r="2.20" fill="{_esc(item.stroke)}"/>'
+                f'      <circle id="legend-dot-{idx}" cx="{_f(r.x + 4.0)}" cy="{_f(ym)}" r="2.00" fill="{_esc(item.stroke)}"/>'
             )
             tx = r.x + 10.0
 
@@ -857,18 +1225,17 @@ def _render_panel_placeholder(p: PlacedPanel, font_stack: str) -> list[str]:
     return [
         f'    <g id="panel-{_esc(p.letter)}" class="data-panel" data-kind="panel" data-panel-id="{_esc(p.spec.id)}">',
         f'      <rect id="box-panel-{_esc(p.letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FAFAFA" stroke="#CBD5E1" stroke-width="0.80"/>',
+        f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
             f"letter-panel-{p.letter}",
             [p.letter],
-            r.x + 8.0,
-            r.y + 13.0,
+            r.x + 2.0,
+            r.y + 12.0,
             12.0,
             font_stack,
             10.5,
-            "#0F172A",
+            "#000000",
             anchor="start",
             all_bold=True,
             css_class="panel-letter",
@@ -877,12 +1244,12 @@ def _render_panel_placeholder(p: PlacedPanel, font_stack: str) -> list[str]:
         + _render_multiline_text(
             f"title-panel-{p.letter}",
             [p.title],
-            r.x + 22.0,
-            r.y + 12.5,
+            r.x + 16.0,
+            r.y + 11.5,
             10.0,
             font_stack,
-            7.8,
-            "#1E293B",
+            8.2,
+            "#111827",
             anchor="start",
             all_bold=True,
             css_class="panel-title",
@@ -911,7 +1278,10 @@ def render_svg(
         f'data-scale="{_esc(layout.ledger.figure.scale)}">',
     ]
 
-    # Layer 1: Background
+    # Editorial <defs> linear/radial gradients for Nature Reviews sculptural depth
+    lines.extend(_render_defs(layout))
+
+    # Layer 1: Background (pure open CNS white canvas — no dashboard card border around panel a)
     lines.append('  <g id="layer-background">')
     lines.append(
         f'    <rect id="canvas-bg" x="0.00" y="0.00" width="{_f(w_pt)}" height="{_f(h_pt)}" fill="#FFFFFF" stroke="none"/>'
@@ -920,24 +1290,34 @@ def render_svg(
         sr = layout.schematic_rect
         lines.append(
             f'    <rect id="box-panel-a" x="{_f(sr.x)}" y="{_f(sr.y)}" '
-            f'width="{_f(sr.w)}" height="{_f(sr.h)}" rx="4.00" ry="4.00" '
-            f'fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.75"/>'
+            f'width="{_f(sr.w)}" height="{_f(sr.h)}" fill="none" stroke="none"/>'
         )
     lines.append("  </g>")
 
-    # Layer 2: Groups (compartments / stages)
+    # Layer 2: Groups (sculpted phospholipid bilayers, nuclear-pore envelopes, catalytic lattice slabs, workflow stages)
+    grp_node_cys: dict[str, list[float]] = {}
+    for n in layout.nodes:
+        if n.spec.group:
+            grp_node_cys.setdefault(n.spec.group, []).append(n.rect.cy)
     lines.append('  <g id="layer-groups">')
-    for g in layout.groups:
-        lines.extend(_render_group(g, font_stack))
+    wf_stage_counter = 0
+    for idx_g, g in enumerate(layout.groups):
+        cys = grp_node_cys.get(g.spec.id)
+        band_cy = (sum(cys) / len(cys)) if cys else None
+        stage_n = 0
+        if getattr(g, "motif", "") == "workflow_stage":
+            wf_stage_counter += 1
+            stage_n = wf_stage_counter
+        lines.extend(_render_group(g, font_stack, group_index=idx_g, band_cy=band_cy, stage_num=stage_n))
     lines.append("  </g>")
 
-    # Layer 3: Nodes (drawn before edges so arrowheads and edge labels stay crisp on top)
+    # Layer 3: Nodes
     lines.append('  <g id="layer-nodes">')
     for n in layout.nodes:
         lines.extend(_render_node(n, font_stack))
     lines.append("  </g>")
 
-    # Layer 4: Edges (one group per relation holding line + explicit head; labels drawn above all wires in overlay)
+    # Layer 4: Edges (one group per relation + clean overlay labels)
     lines.append('  <g id="layer-edges">')
     for e in layout.edges:
         lines.extend(_render_edge(e, font_stack))
@@ -972,7 +1352,7 @@ def render_svg(
                 lh,
                 font_stack,
                 layout.title_font_size,
-                "#0F172A",
+                "#000000",
                 anchor="start",
                 all_bold=True,
                 css_class="figure-title",
@@ -985,12 +1365,12 @@ def render_svg(
             + _render_multiline_text(
                 "letter-panel-a",
                 [layout.schematic_letter],
-                sr.x + 8.0,
-                sr.y + 13.0,
+                sr.x + 2.0,
+                sr.y + 12.0,
                 12.0,
                 font_stack,
                 10.5,
-                "#0F172A",
+                "#000000",
                 anchor="start",
                 all_bold=True,
                 css_class="panel-letter",

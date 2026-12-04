@@ -82,7 +82,12 @@ def evaluate_completeness_checks(
         prose_parts.extend(layout.title_lines)
     if ledger is not None:
         drawn_parts.extend(f"{g.kind} {g.about} {g.note}" for g in ledger.gaps)
-        drawn_parts.extend(f"{p.title} {p.x} {p.y} {p.unit}" for p in ledger.panels)
+        for d in ledger.data:
+            err_tok = " sd error bar" if d.err else ""
+            drawn_parts.append(f"{d.id} {d.file} {d.sheet} {d.block} {d.key} {d.value} {d.err} {d.unit} {d.legend}{err_tok}")
+        for p in ledger.panels:
+            err_tok = " sd error bar" if p.err else ""
+            drawn_parts.append(f"{p.title} {p.x} {p.y} {p.err} {p.unit} {p.xlabel} {p.ylabel}{err_tok}")
     if bound_panels:
         for bp in bound_panels:
             tbl = getattr(bp, "table", None)

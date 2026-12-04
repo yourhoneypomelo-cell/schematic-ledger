@@ -101,6 +101,7 @@ class NodeSpec:
     subtitle: str = ""
     shape: str = ""
     ptm: str = ""
+    icon: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -395,6 +396,10 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
     seen_groups = {g.id for g in ledger.groups}
     seen_data = {d.id for d in ledger.data}
     seen_panels = {p.id for p in ledger.panels}
+    seen_nodes_local: set[str] = set()
+    seen_groups_local: set[str] = set()
+    seen_data_local: set[str] = set()
+    seen_panels_local: set[str] = set()
     edge_counter = len(ledger.edges)
 
     for line_no, raw in enumerate(text.splitlines(), 1):
@@ -501,7 +506,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            if gid in seen_groups or gid in seen_nodes:
+            if gid in seen_groups_local or gid in seen_nodes:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -526,23 +531,29 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                         )
                     )
             known = {"at", "in", "type", "style", "color"}
-            seen_groups.add(gid)
-            ledger.groups.append(
-                GroupSpec(
-                    id=gid,
-                    label=label,
-                    parent=kv.get("in") or None,
-                    at=at_hint,
-                    gtype=kv.get("type", "compartment"),
-                    style=kv.get("style", "").lower(),
-                    color=kv.get("color") or None,
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            gspec = GroupSpec(
+                id=gid,
+                label=label,
+                parent=kv.get("in") or None,
+                at=at_hint,
+                gtype=kv.get("type", "compartment"),
+                style=kv.get("style", "").lower(),
+                color=kv.get("color") or None,
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_groups_local.add(gid)
+            if gid in seen_groups:
+                for gi, prev_g in enumerate(ledger.groups):
+                    if prev_g.id == gid:
+                        ledger.groups[gi] = gspec
+                        break
+            else:
+                seen_groups.add(gid)
+                ledger.groups.append(gspec)
 
         elif cmd == "node":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -569,7 +580,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            if nid in seen_nodes or nid in seen_groups:
+            if nid in seen_nodes_local or nid in seen_groups:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -607,29 +618,36 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle", "shape", "ptm"}
-            seen_nodes.add(nid)
-            ledger.nodes.append(
-                NodeSpec(
-                    id=nid,
-                    label=label,
-                    ntype=kv.get("type", "default").lower(),
-                    group=kv.get("in") or None,
-                    at=at_hint,
-                    qty=qty_val,
-                    unit=kv.get("unit", ""),
-                    aka=kv.get("aka", ""),
-                    color=kv.get("color") or None,
-                    subtitle=kv.get("subtitle", ""),
-                    shape=kv.get("shape", "").lower(),
-                    ptm=kv.get("ptm", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle", "shape", "ptm", "icon"}
+            nspec = NodeSpec(
+                id=nid,
+                label=label,
+                ntype=kv.get("type", "default").lower(),
+                group=kv.get("in") or None,
+                at=at_hint,
+                qty=qty_val,
+                unit=kv.get("unit", ""),
+                aka=kv.get("aka", ""),
+                color=kv.get("color") or None,
+                subtitle=kv.get("subtitle", ""),
+                shape=kv.get("shape", "").lower(),
+                ptm=kv.get("ptm", ""),
+                icon=kv.get("icon", "").lower(),
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_nodes_local.add(nid)
+            if nid in seen_nodes:
+                for ni, prev_n in enumerate(ledger.nodes):
+                    if prev_n.id == nid:
+                        ledger.nodes[ni] = nspec
+                        break
+            else:
+                seen_nodes.add(nid)
+                ledger.nodes.append(nspec)
 
         elif cmd == "edge":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -706,7 +724,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             did = pos[0][0]
-            if did in seen_data:
+            if did in seen_data_local:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -717,30 +735,36 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            seen_data.add(did)
             known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend", "xlabel", "ylabel"}
-            ledger.data.append(
-                DataSpec(
-                    id=did,
-                    file=kv.get("file", ""),
-                    sheet=kv.get("sheet", ""),
-                    cols=kv.get("cols", kv.get("range", "")),
-                    block=kv.get("block", ""),
-                    key=kv.get("key", ""),
-                    value=kv.get("value", ""),
-                    err=kv.get("err", ""),
-                    unit=kv.get("unit", ""),
-                    map_target=kv.get("map", "fill"),
-                    legend=kv.get("legend", ""),
-                    xlabel=kv.get("xlabel", ""),
-                    ylabel=kv.get("ylabel", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            dspec = DataSpec(
+                id=did,
+                file=kv.get("file", ""),
+                sheet=kv.get("sheet", ""),
+                cols=kv.get("cols", kv.get("range", "")),
+                block=kv.get("block", ""),
+                key=kv.get("key", ""),
+                value=kv.get("value", ""),
+                err=kv.get("err", ""),
+                unit=kv.get("unit", ""),
+                map_target=kv.get("map", "fill"),
+                legend=kv.get("legend", ""),
+                xlabel=kv.get("xlabel", ""),
+                ylabel=kv.get("ylabel", ""),
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_data_local.add(did)
+            if did in seen_data:
+                for di, prev_d in enumerate(ledger.data):
+                    if prev_d.id == did:
+                        ledger.data[di] = dspec
+                        break
+            else:
+                seen_data.add(did)
+                ledger.data.append(dspec)
 
         elif cmd == "calc":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -813,7 +837,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             pid = pos[0][0]
-            if pid in seen_panels:
+            if pid in seen_panels_local:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -825,30 +849,36 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
-            seen_panels.add(pid)
             known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "at"}
-            ledger.panels.append(
-                PanelSpec(
-                    id=pid,
-                    chart=kv.get("chart", "bar").lower(),
-                    data_id=kv.get("data", ""),
-                    x=kv.get("x", ""),
-                    y=kv.get("y", ""),
-                    err=kv.get("err", ""),
-                    unit=kv.get("unit", ""),
-                    title=kv.get("title", ""),
-                    xlabel=kv.get("xlabel", ""),
-                    ylabel=kv.get("ylabel", ""),
-                    scale=kv.get("scale", "linear").lower(),
-                    fit=kv.get("fit", "").lower(),
-                    at=at_hint,
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            pspec = PanelSpec(
+                id=pid,
+                chart=kv.get("chart", "bar").lower(),
+                data_id=kv.get("data", ""),
+                x=kv.get("x", ""),
+                y=kv.get("y", ""),
+                err=kv.get("err", ""),
+                unit=kv.get("unit", ""),
+                title=kv.get("title", ""),
+                xlabel=kv.get("xlabel", ""),
+                ylabel=kv.get("ylabel", ""),
+                scale=kv.get("scale", "linear").lower(),
+                fit=kv.get("fit", "").lower(),
+                at=at_hint,
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_panels_local.add(pid)
+            if pid in seen_panels:
+                for pi, prev_p in enumerate(ledger.panels):
+                    if prev_p.id == pid:
+                        ledger.panels[pi] = pspec
+                        break
+            else:
+                seen_panels.add(pid)
+                ledger.panels.append(pspec)
 
         elif cmd == "caption":
             pos, _, sources = _extract_sources_and_kv(rest)

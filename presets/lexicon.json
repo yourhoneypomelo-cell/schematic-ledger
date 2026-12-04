@@ -7,8 +7,8 @@
       "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
       "potenti", "facilitat", "restor", "accelerat", "amplif", "stabiliz", "recruits", "recruit",
       "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to",
-      "sensitiz", "confer",
-      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化", "赋予"
+      "sensitiz",
+      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化"
     ],
     "neutral_modification": [
       "phosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
@@ -20,8 +20,8 @@
       "abolish", "abrogat", "demethylat", "dephosphorylat", "downregulat", "down-regulat",
       "degrad", "cleav", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
-      "scaveng",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭"
+      "scaveng", "detoxif", "sanitiz", "confers resistance", "conferring resistance", "resistance to", "resistant to",
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
@@ -81,10 +81,11 @@
   ],
   "perturbation_loss_cues": [
     "knockout", "knock-out", "knockdown", "knock-down", "deletion", "deleted", "deficiency",
-    "deficient", "loss of", "inhibitor", "antagonist",
-    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "null", "ablation", "ablated",
+    "deficient", "depletion", "depleted", "genetic silencing", "gene silencing",
+    "loss of", "inhibitor", "inhibition of", "inactivation", "impaired", "antagonist",
+    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "null", "dko", "ablation", "ablated",
     "blockade", "pharmacological inhibition", "genetic deletion", "absence of", "lack of",
-    "敲除", "敲低", "缺失", "缺陷", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
+    "敲除", "敲低", "缺失", "缺陷", "耗竭", "基因沉默", "失活", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
   ],
   "perturbation_gain_cues": [
     "overexpression", "overexpressed", "overexpressing", "agonist", "mimic", "mimics",

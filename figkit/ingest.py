@@ -1112,13 +1112,34 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     for idx_r, req in enumerate(wo.get("required_elements") or [], 1):
         brief_lines.append(f"{idx_r}. {req}")
     if wo.get("edit_request"):
-        brief_lines.append(f"- Edit request (`W:/edit_request`): {json.dumps(wo['edit_request'], ensure_ascii=False)}")
+        er_raw = wo["edit_request"]
+        brief_lines.append(f"- Edit request (`W:/edit_request`): {json.dumps(er_raw, ensure_ascii=False)}")
+        er_str = json.dumps(er_raw, ensure_ascii=False).lower()
+        is_node_locked = (
+            (isinstance(er_raw, dict) and str(er_raw.get("mode", "")).lower() == "locked_edit_v2")
+            or any(k in er_str for k in ("rename node", "recolor node", "relabel node", "retype node", "locked_edit_v2"))
+        )
+        if is_node_locked:
+            brief_lines.append(
+                "  - **How `fig.py build` handles this**: add `edit rename|recolor|retype|relabel <node_id> \"<new_value>\" @W:/edit_request` "
+                "at the end of your ledger; `fig.py build` automatically locks v1 coordinates and writes `output/versions/v2_locked_edit.svg` + `output/before_after.png`."
+            )
+        elif table_metas:
+            brief_lines.append(
+                "  - **How `fig.py build` handles this**: numeric data-table v2 value updates in `W:/edit_request` are applied **AUTOMATICALLY** "
+                "by `fig.py build` (via `work/edit_request_parse.json`, writing `output/versions/v2_data_update.svg` + `output/before_after.png`). "
+                "Do NOT add an `edit` line for numeric table updates and NEVER modify `/input` tables."
+            )
     if wo.get("required_edits"):
         brief_lines.append(f"- Provided SVG edits (`W:/required_edits`): {json.dumps(wo['required_edits'], ensure_ascii=False)}")
         brief_lines.append(f"- Protected SVG IDs: {wo.get('protected_ids', [])}")
     if table_metas:
         brief_lines.append("")
         brief_lines.append("## Data Tables (for `data` / `panel` / `calc` binding)")
+        brief_lines.append(
+            "- Binding syntax: `data B file=\"<rel_path>\" [sheet=\"<name>\"] [cols=\"A:C\"] key=\"<x_col>\" value=\"<y_col>\" [err=\"<paired_err_col>\"] unit=\"<unit>\" map=fill legend=\"<title>\"` "
+            "| `panel b chart=bar|line data=B x=\"<x_col>\" y=\"<y_col>\" [err=\"<paired_err_col>\"] unit=\"<unit>\" ylabel=\"<label>\" title=\"<title>\" @<prefix>:r1-rN`"
+        )
         brief_fig_re = _compile_fig_ref_regex(wo, contract)
         brief_qterms = _tokenize_query(
             " ".join(_workorder_items(wo, contract.task_text))

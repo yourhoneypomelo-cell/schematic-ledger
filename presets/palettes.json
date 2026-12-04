@@ -1,40 +1,47 @@
 {
-  "version": "1.0",
-  "description": "Colorblind-safe publication palettes for categorical data panels, semantic node roles, relation edges, and compartment containers.",
-  "data_okabe_ito": [
-    "#0072B2",
-    "#E69F00",
-    "#009E73",
-    "#D55E00",
-    "#CC79A7",
-    "#56B4E9",
-    "#F0E442",
-    "#332288"
+  "version": "2.0",
+  "description": "Restrained CNS / Nature-Portfolio colorblind-aware publication palettes for data panels, semantic nodes, relation edges, compartments, and lipid bilayer membranes.",
+  "data_cns_editorial": [
+    "#2E6DA4",
+    "#D15B47",
+    "#268975",
+    "#D49A2A",
+    "#6F5A8A",
+    "#548CA8",
+    "#8C564B",
+    "#6B7280"
   ],
   "edges": {
-    "activation": {"op": "->", "stroke": "#0F766E", "dash": ""},
-    "inhibition": {"op": "-|", "stroke": "#C0392B", "dash": ""},
-    "binding": {"op": "--", "stroke": "#475569", "dash": ""},
-    "conversion": {"op": "=>", "stroke": "#1D4ED8", "dash": ""},
-    "hedged": {"op": "..>", "stroke": "#6B7280", "dash": "4,3"},
-    "mutual": {"op": "<->", "stroke": "#0369A1", "dash": ""}
+    "activation": {"op": "->", "stroke": "#1F7A68", "dash": ""},
+    "inhibition": {"op": "-|", "stroke": "#B83B35", "dash": ""},
+    "binding": {"op": "--", "stroke": "#4B5563", "dash": ""},
+    "conversion": {"op": "=>", "stroke": "#2B5C8F", "dash": ""},
+    "hedged": {"op": "..>", "stroke": "#64748B", "dash": "3.5,2.5"},
+    "mutual": {"op": "<->", "stroke": "#2E759E", "dash": ""}
   },
   "groups": [
-    {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
-    {"fill": "#F0F9FF", "stroke": "#0284C7", "header_bg": "#E0F2FE", "header_text": "#075985"},
-    {"fill": "#F0FDF4", "stroke": "#059669", "header_bg": "#DCFCE7", "header_text": "#065F46"},
-    {"fill": "#FFFBEB", "stroke": "#D97706", "header_bg": "#FEF3C7", "header_text": "#92400E"}
+    {"fill": "#F7F9FC", "stroke": "#8A9BB0", "header_bg": "#EDF2F7", "header_text": "#1E3A5F"},
+    {"fill": "#FBF9F5", "stroke": "#B09A7E", "header_bg": "#F3EDE2", "header_text": "#543D24"},
+    {"fill": "#F5FAF8", "stroke": "#7EA396", "header_bg": "#E7F3EE", "header_text": "#1C4A3C"},
+    {"fill": "#F9F7FB", "stroke": "#9C8EAD", "header_bg": "#EFEBF5", "header_text": "#46355E"}
   ],
+  "membrane_bilayer": {
+    "outer_fill": "#EAE2D6",
+    "inner_fill": "#FDFBF7",
+    "stroke": "#8C7B65",
+    "header_bg": "#F3ECE1",
+    "header_text": "#4A3B28"
+  },
   "structure_slabs": [
-    {"fill": "#E2E8F0", "stroke": "#334155"},
-    {"fill": "#F3E8FF", "stroke": "#7E22CE"},
-    {"fill": "#FEF3C7", "stroke": "#B45309"},
-    {"fill": "#DBEAFE", "stroke": "#1D4ED8"},
-    {"fill": "#E0F2FE", "stroke": "#0369A1"}
+    {"fill": "#EAEFF4", "stroke": "#475569"},
+    {"fill": "#EFEBF5", "stroke": "#6F5A8A"},
+    {"fill": "#FAF2DE", "stroke": "#A6762C"},
+    {"fill": "#E8F0F8", "stroke": "#3A6A9B"},
+    {"fill": "#EAF4F8", "stroke": "#387596"}
   ],
   "contrast_policy": {
     "canvas_bg": "#FFFFFF",
-    "primary_text": "#0F172A",
+    "primary_text": "#111827",
     "secondary_text": "#334155",
     "caption_text": "#475569",
     "min_stroke_pt": 0.5

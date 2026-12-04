@@ -256,6 +256,15 @@ def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
 # 2. Geometry-based Read-back Safeguard for generated SVGs (DF8, RL3-RL5)
 # ---------------------------------------------------------------------------
 
+def _point_to_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    vx, vy = bx - ax, by - ay
+    l2 = vx * vx + vy * vy
+    if l2 < 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
 def _point_to_rect_perimeter_dist(px: float, py: float, rx: float, ry: float, rw: float, rh: float) -> float:
     """Minimum Euclidean distance from point (px, py) to the perimeter of rectangle (rx, ry, rw, rh)."""
     x2, y2 = rx + rw, ry + rh
@@ -265,6 +274,67 @@ def _point_to_rect_perimeter_dist(px: float, py: float, rx: float, ry: float, rw
     d_left = math.hypot(px - rx, py - max(ry, min(y2, py)))
     d_right = math.hypot(px - x2, py - max(ry, min(y2, py)))
     return min(d_top, d_bot, d_left, d_right)
+
+
+def _point_to_shape_perimeter_dist(px: float, py: float, geom: dict[str, Any]) -> float:
+    """Exact minimum Euclidean distance from (px, py) to true rendered SVG shape boundary (P23)."""
+    kind = geom.get("kind", "rect")
+    if kind == "polygon":
+        pts = geom.get("pts") or []
+        if len(pts) >= 3:
+            best = float("inf")
+            n = len(pts)
+            for i in range(n):
+                ax, ay = pts[i]
+                bx, by = pts[(i + 1) % n]
+                d = _point_to_segment_dist(px, py, ax, ay, bx, by)
+                if d < best:
+                    best = d
+            return best
+    elif kind == "ellipse":
+        cx, cy = float(geom["cx"]), float(geom["cy"])
+        rx, ry = max(0.5, float(geom["rx"])), max(0.5, float(geom["ry"]))
+        best = float("inf")
+        steps = 64
+        prev = (cx + rx, cy)
+        for k in range(1, steps + 1):
+            ang = (2.0 * math.pi * k) / steps
+            cur = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+            d = _point_to_segment_dist(px, py, prev[0], prev[1], cur[0], cur[1])
+            if d < best:
+                best = d
+            prev = cur
+        return best
+    elif kind == "rounded_rect":
+        x, y, w, h = float(geom["x"]), float(geom["y"]), float(geom["w"]), float(geom["h"])
+        rad = min(float(geom.get("rx", 0.0)), w * 0.5, h * 0.5)
+        if rad >= 4.0:
+            x2, y2 = x + w, y + h
+            cands = [
+                _point_to_segment_dist(px, py, x + rad, y, x2 - rad, y),
+                _point_to_segment_dist(px, py, x + rad, y2, x2 - rad, y2),
+                _point_to_segment_dist(px, py, x, y + rad, x, y2 - rad),
+                _point_to_segment_dist(px, py, x2, y + rad, x2, y2 - rad),
+            ]
+            # 4 rounded corner quarter-arcs
+            corners = (
+                (x + rad, y + rad, math.pi, 1.5 * math.pi),
+                (x2 - rad, y + rad, 1.5 * math.pi, 2.0 * math.pi),
+                (x2 - rad, y2 - rad, 0.0, 0.5 * math.pi),
+                (x + rad, y2 - rad, 0.5 * math.pi, math.pi),
+            )
+            for ccx, ccy, a0, a1 in corners:
+                ang = math.atan2(py - ccy, px - ccx)
+                if ang < 0.0:
+                    ang += 2.0 * math.pi
+                if a0 <= ang <= a1 or (a1 >= 2.0 * math.pi and ang == 0.0):
+                    cands.append(abs(math.hypot(px - ccx, py - ccy) - rad))
+                else:
+                    cands.append(math.hypot(px - (ccx + rad * math.cos(a0)), py - (ccy + rad * math.sin(a0))))
+                    cands.append(math.hypot(px - (ccx + rad * math.cos(a1)), py - (ccy + rad * math.sin(a1))))
+            return min(cands)
+        return _point_to_rect_perimeter_dist(px, py, x, y, w, h)
+    return _point_to_rect_perimeter_dist(px, py, float(geom["x"]), float(geom["y"]), float(geom["w"]), float(geom["h"]))
 
 
 def _parse_polyline_points(points_str: str) -> list[tuple[float, float]]:
@@ -310,8 +380,8 @@ def _infer_head_from_rel_group(rel_g: ET.Element) -> str:
         fill = (polygons[0].attrib.get("fill") or "").upper()
         if fill in ("#FFFFFF", "WHITE", "NONE"):
             return "..>"
-        # Distinguish conversion (=>, blue #1D4ED8 / #2563EB) vs activation (->, teal/green #0F766E)
-        if path_stroke in ("#1D4ED8", "#2563EB"):
+        # Distinguish conversion (=>, blue #2B5C8F / #1D4ED8 / #2563EB) vs activation (->, teal/green)
+        if path_stroke in ("#2B5C8F", "#1D4ED8", "#2563EB"):
             return "=>"
         return "->"
     return "unknown"
@@ -322,9 +392,10 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
     tree = ET.parse(svg_path)
     root = tree.getroot()
 
-    # Read group outer rects & node box rects strictly from SVG XML
+    # Read group outer rects & exact node shape geometries strictly from SVG XML
     group_rects: dict[str, tuple[float, float, float, float]] = {}
     node_rects: dict[str, tuple[float, float, float, float]] = {}
+    shape_geoms: dict[str, dict[str, Any]] = {}
     node_texts: dict[str, str] = {}
     rel_groups: dict[str, ET.Element] = {}
 
@@ -339,12 +410,9 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
                     w = _parse_float(ch.attrib.get("width"))
                     h = _parse_float(ch.attrib.get("height"))
                     if w > 0 and h > 0:
-                        group_rects[gid] = (
-                            _parse_float(ch.attrib.get("x")),
-                            _parse_float(ch.attrib.get("y")),
-                            w,
-                            h,
-                        )
+                        gx, gy = _parse_float(ch.attrib.get("x")), _parse_float(ch.attrib.get("y"))
+                        group_rects[gid] = (gx, gy, w, h)
+                        shape_geoms[gid] = {"kind": "rect", "x": gx, "y": gy, "w": w, "h": h}
                         break
         elif eid.startswith("node-"):
             nid = eid[len("node-") :]
@@ -352,12 +420,30 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
             if rects:
                 # Choose largest rect in node group (main card box, not narrow accent bar)
                 main_r = max(rects, key=lambda r: _parse_float(r.attrib.get("width")) * _parse_float(r.attrib.get("height")))
-                node_rects[nid] = (
-                    _parse_float(main_r.attrib.get("x")),
-                    _parse_float(main_r.attrib.get("y")),
-                    _parse_float(main_r.attrib.get("width")),
-                    _parse_float(main_r.attrib.get("height")),
-                )
+                nx = _parse_float(main_r.attrib.get("x"))
+                ny = _parse_float(main_r.attrib.get("y"))
+                nw = _parse_float(main_r.attrib.get("width"))
+                nh = _parse_float(main_r.attrib.get("height"))
+                nrx = _parse_float(main_r.attrib.get("rx"))
+                node_rects[nid] = (nx, ny, nw, nh)
+                shape_geoms[nid] = {"kind": "rounded_rect" if nrx >= 4.0 else "rect", "x": nx, "y": ny, "w": nw, "h": nh, "rx": nrx}
+            else:
+                ell = next((ch for ch in list(el) if _ltag(ch.tag) == "ellipse"), None)
+                poly = next((ch for ch in list(el) if _ltag(ch.tag) == "polygon"), None)
+                if ell is not None:
+                    cx = _parse_float(ell.attrib.get("cx"))
+                    cy = _parse_float(ell.attrib.get("cy"))
+                    rx = _parse_float(ell.attrib.get("rx"))
+                    ry = _parse_float(ell.attrib.get("ry"))
+                    node_rects[nid] = (cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+                    shape_geoms[nid] = {"kind": "ellipse", "cx": cx, "cy": cy, "rx": rx, "ry": ry}
+                elif poly is not None:
+                    pts_p = _parse_polyline_points(poly.attrib.get("points", ""))
+                    if pts_p:
+                        xs = [p[0] for p in pts_p]
+                        ys = [p[1] for p in pts_p]
+                        node_rects[nid] = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+                        shape_geoms[nid] = {"kind": "polygon", "pts": pts_p}
             txts = ["".join(ch.itertext()).strip() for ch in list(el) if _ltag(ch.tag) == "text"]
             node_texts[nid] = " ".join(txts).strip()
         elif eid.startswith("rel-"):
@@ -401,29 +487,29 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
             continue
 
         start_pt, end_pt = pts[0], pts[-1]
-        src_box = all_boxes.get(edge.src)
-        dst_box = all_boxes.get(edge.dst)
-        # Account for explicit head trim (polyline shortened by <=5.5pt so arrow tip sits flush on perimeter)
-        d_src = _point_to_rect_perimeter_dist(start_pt[0], start_pt[1], *src_box) if src_box else 999.0
-        d_dst = _point_to_rect_perimeter_dist(end_pt[0], end_pt[1], *dst_box) if dst_box else 999.0
+        src_geom = shape_geoms.get(edge.src)
+        dst_geom = shape_geoms.get(edge.dst)
+        # Account for explicit head trim (polyline shortened by <=5.5pt so arrow tip sits flush on true shape perimeter, P23)
+        d_src = _point_to_shape_perimeter_dist(start_pt[0], start_pt[1], src_geom) if src_geom else 999.0
+        d_dst = _point_to_shape_perimeter_dist(end_pt[0], end_pt[1], dst_geom) if dst_geom else 999.0
 
-        # Check explicit head geometry anchor against dst_box when present
+        # Check explicit head geometry anchor against true dst shape perimeter when present
         polys = [ch for ch in list(rg) if _ltag(ch.tag) == "polygon"]
         head_lines = [ch for ch in list(rg) if _ltag(ch.tag) == "line"]
-        if len(polys) == 1 and dst_box and src_box:
+        if len(polys) == 1 and dst_geom and src_geom:
             pcoords = _parse_polyline_points(polys[0].attrib.get("points", ""))
             if pcoords:
                 tip = pcoords[0]
-                tip_to_dst = _point_to_rect_perimeter_dist(tip[0], tip[1], *dst_box)
-                tip_to_src = _point_to_rect_perimeter_dist(tip[0], tip[1], *src_box)
+                tip_to_dst = _point_to_shape_perimeter_dist(tip[0], tip[1], dst_geom)
+                tip_to_src = _point_to_shape_perimeter_dist(tip[0], tip[1], src_geom)
                 if tip_to_dst > 6.5 and tip_to_src < tip_to_dst:
                     rl3_fails.append(f"{edge.id}: arrowhead tip sits on source '{edge.src}' instead of target '{edge.dst}' (reversed)")
                 elif tip_to_dst <= 4.0 and d_dst <= 8.0:
                     d_dst = tip_to_dst
-        elif len(head_lines) == 1 and dst_box:
+        elif len(head_lines) == 1 and dst_geom:
             mx = (_parse_float(head_lines[0].attrib.get("x1")) + _parse_float(head_lines[0].attrib.get("x2"))) * 0.5
             my = (_parse_float(head_lines[0].attrib.get("y1")) + _parse_float(head_lines[0].attrib.get("y2"))) * 0.5
-            d_bar = _point_to_rect_perimeter_dist(mx, my, *dst_box)
+            d_bar = _point_to_shape_perimeter_dist(mx, my, dst_geom)
             if d_bar <= 4.5 and d_dst <= 8.0:
                 d_dst = d_bar
 

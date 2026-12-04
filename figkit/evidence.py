@@ -427,12 +427,51 @@ _LOSS_PERT_NODE_RE = re.compile(
 )
 
 
-def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec]) -> bool:
-    """Return True when the edge source node ITSELF represents a loss-of-function or chemical/genetic inhibition."""
+_INTRINSIC_WT_ACTION_RE = re.compile(
+    r"(?:\b(?:scaveng\w*|detoxif\w*|neutraliz\w*|sanitiz\w*|degrad\w*|cleav\w*|consum\w*|catalyz\w*|eliminat\w*|sequester\w*|buffer\w*)\b"
+    r"|清除|淬灭|降解|中和|解毒)",
+    re.IGNORECASE,
+)
+
+_DIRECT_MECH_VERB_RE = re.compile(
+    r"(?:\b(?:phosphorylat\w*|palmitoylat\w*|depalmitoylat\w*|ubiquitinat\w*|acetylat\w*|methylat\w*|demethylat\w*|"
+    r"inhibit\w*|repress\w*|restrict\w*|silenc\w*|activat\w*|bind\w*|bound|scaveng\w*|detoxif\w*|catalyz\w*|cleav\w*|consum\w*)\b"
+    r"|磷酸化|棕榈酰化|泛素化|抑制|激活|结合|清除|催化)",
+    re.IGNORECASE,
+)
+
+_STRONG_GENETIC_LOF_RE = re.compile(
+    r"(?:\b(?:knockout|knock-?out|knockdown|knock-?down|deplet\w*|delet\w*|deficien\w*|genetic\s+silenc\w*|gene\s+silenc\w*|ablat\w*|"
+    r"loss\s+of|absence\s+of|lack\s+of|shrna|sirna|crispr|dko|ko|kd|null|dominant-negative)\b|敲除|敲低|缺失|耗竭|基因沉默)",
+    re.IGNORECASE,
+)
+
+
+def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec], cited_norm: str = "") -> bool:
+    """Return True when the edge source node ITSELF represents a loss-of-function or chemical/genetic inhibitor."""
     if src_node is None:
         return False
+    if (src_node.ntype or "").strip().lower() in ("drug", "inhibitor"):
+        return True
     blob = f"{src_node.label} {src_node.aka}"
-    return bool(_LOSS_PERT_NODE_RE.search(blob))
+    if _LOSS_PERT_NODE_RE.search(blob):
+        return True
+    if cited_norm:
+        primary_label = re.sub(r"\([^)]*\)", " ", src_node.label).strip() or src_node.label
+        toks = _extract_label_entities(primary_label, src_node.aka)[:2]
+        for tok in toks:
+            if len(tok) < 2:
+                continue
+            esc = re.escape(tok)
+            if re.search(
+                rf"(?:\b{esc}\b\s*,?\s+(?:an?\s+)?(?:[a-z]+\s+){{0,2}}(?:inhibitor|antagonist|blocker)\b"
+                rf"|\b(?:inhibitor|antagonist|blocker)\s+{esc}\b"
+                rf"|\b(?:inhibition|blockade|impairment)\s+of\b[^.;]{{1,55}}\b(?:with|by)\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){{0,2}}{esc}\b"
+                rf"|\b(?:pre-?treatment|treated)\b[^.;]{{0,45}}\bwith\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){{0,2}}{esc}\b)",
+                cited_norm,
+            ):
+                return True
+    return False
 
 
 def _why_contradicts_op(why_text: str, op: str) -> str:
@@ -473,6 +512,15 @@ def _detect_perturbation_kind(
             start = idx + max(1, len(tok))
 
     def _cue_near_src(cue_norm: str) -> bool:
+        if not cue_norm:
+            return False
+        if cue_norm.isascii() and len(cue_norm) <= 4 and " " not in cue_norm:
+            hits = [m.start() for m in re.finditer(rf"(?<![a-z0-9]){re.escape(cue_norm)}(?![a-z0-9])", sentence_norm)]
+            if not hits:
+                return False
+            if not src_positions:
+                return True
+            return any(abs(pos - sp) <= 85 for pos in hits for sp in src_positions)
         pos = sentence_norm.find(cue_norm)
         if pos < 0:
             return False
@@ -589,9 +637,13 @@ def _detect_direction_conflict(
                         continue
                     if re.search(r"\b(?:by|from)\b", after_v):
                         continue
-                    # Ensure active verb form (not bare past participle preceded by preposition)
+                    # Ensure active finite verb form (skip past participles preceded by prepositions AND nominalized nouns like 'protonation'/'synthesis')
                     v_word = vm.group(0)
-                    if not re.search(r"(?:of|for|in|at|with)\s+$", before_v):
+                    if re.search(r"(?:tion|sion|ment|sis|ity|ance|ence)$", v_word):
+                        continue
+                    if re.match(r"^\s*of\b", after_v):
+                        continue
+                    if not re.search(r"(?:of|for|in|at|with|via|by)\s+$", before_v):
                         return (
                             f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"
                         )
@@ -742,6 +794,29 @@ def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
     for m in re.finditer(r"(?:敲除|敲低|缺失|删除|过表达|回补|抑制)\s*([a-z0-9αβγδ\-_/]{2,20}|[\u4e00-\u9fff]{2,8})", sentence_norm):
         _add_span(m.group(1))
     for m in re.finditer(r"([a-z0-9αβγδ\-_/]{2,20})\s*(?:敲除|敲低|缺失|删除|过表达|回补)", sentence_norm):
+        _add_span(m.group(1))
+
+    # 5. Pharmacological / chemical perturbation agents ("inhibition of ... with/by <DRUG>", "treatment ... with <DRUG>", "<DRUG>, an inhibitor of ...")
+    for m in re.finditer(
+        r"\b(?:inhibition|blockade|impairment|suppression|ablation|silencing)\s+of\b[^.;]{1,65}?\b(?:with|by|using)\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})\b",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+    for m in re.finditer(
+        r"\b(?:pre-?treatment|treated|treating)\b[^.;]{0,55}?\bwith\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})\b",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+    for m in re.finditer(
+        r"\b([a-z0-9αβγδ\-_/]{2,24})\s*,?\s+(?:an?\s+)?(?:specific\s+|selective\s+|potent\s+)?(?:inhibitor|antagonist|blocker|agonist)\s+of\b",
+        sentence_norm,
+    ):
+        _add_span(m.group(1))
+    # 6. Passive impairment/loss subject ("<ENTITY> [... system] was impaired/depleted/inhibited/knocked out")
+    for m in re.finditer(
+        r"\b([a-z0-9αβγδ\-_/]+(?:\s+[a-z0-9αβγδ\-_/]+){0,4})\s+(?:was|were|is|are)\s+(?:impaired|inhibited|depleted|deleted|silenced|ablated|blocked|knocked\s+(?:out|down))\b",
+        sentence_norm,
+    ):
         _add_span(m.group(1))
 
     return targets
@@ -1050,11 +1125,21 @@ def audit_ledger_evidence(
                 jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
-        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF-node double-negation guard!)
+        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF-node double-negation & intrinsic-action guards!)
         src_node_obj = nmap.get(e.src)
-        src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj)
+        src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj, cited_norm)
         pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj)
-        invert_loss = (e.basis == "perturbation" and pert_kind == "loss" and not src_is_loss_node)
+        if e.basis == "perturbation" and pert_kind is None:
+            pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=None)
+        if e.basis == "perturbation" and pert_kind is None and e.why.strip():
+            pert_kind = _detect_perturbation_kind(normalize_text(e.why), lex, src_node=None)
+        verb_is_intrinsic_wt = bool(_INTRINSIC_WT_ACTION_RE.search(e.verb or ""))
+        invert_loss = (
+            e.basis == "perturbation"
+            and pert_kind == "loss"
+            and not src_is_loss_node
+            and not verb_is_intrinsic_wt
+        )
         if e.ok.strip():
             ok_override_edges += 1
 
@@ -1322,8 +1407,28 @@ def audit_ledger_evidence(
                     jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
         elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|") and not src_is_loss_node:
-            # Only flag when source node is near a loss-of-function cue (skip when source node is itself a perturbation node)
-            if _has_ok(e, "perturbation") and e.why.strip():
+            # Only flag when the edge source itself is a biological entity undergoing genuine LOF perturbation.
+            # Never false-fail: (a) direct biochemical verbs without strong genetic LOF cues,
+            # (b) physical/process/condition source nodes (e.g. "Excessive Cu Coverage" causing surface-site depletion),
+            # or (c) sentences where the loss/depletion target explicitly names a DIFFERENT entity than e.src.
+            src_ntype_l = (src_node_obj.ntype or "").strip().lower() if src_node_obj is not None else ""
+            direct_mech_only_inhib = bool(
+                _DIRECT_MECH_VERB_RE.search(e.verb or "")
+                and not _STRONG_GENETIC_LOF_RE.search(cited_norm)
+            )
+            non_genetic_condition_src = src_ntype_l in (
+                "condition", "process", "material", "surface", "layer", "step", "module", "product", "output",
+            ) and not re.search(r"\b(?:knockout|knock-?out|knockdown|knock-?down|shrna|sirna|crispr|deletion)\b", cited_norm)
+            pert_targets_dir = _extract_perturbed_targets(cited_norm)
+            src_ents_dir = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
+            loss_applies_to_other_entity = bool(
+                pert_targets_dir
+                and e.src in nmap
+                and not _entity_matches_perturbed(e.src, src_ents_dir, pert_targets_dir)
+            )
+            if direct_mech_only_inhib or non_genetic_condition_src or loss_applies_to_other_entity:
+                pass
+            elif _has_ok(e, "perturbation") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD6", e.line_no, e.id, "resolved",
                     f"Perturbation override accepted for {e.id}",

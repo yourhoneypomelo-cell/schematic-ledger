@@ -790,9 +790,13 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if req_color.upper() == "CMYK":
         human_conf.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
 
-    # Run Chromium DOM VE5 check on generated SVG too (catches live rendered overlaps/clips/legend overflow)
+    # Reuse fused Chromium DOM VE5 audit collected during export_figure (zero extra browser launch!)
     if not args.no_export and svg_path.is_file():
-        gen_dom = audit_rendered_svg_dom(svg_path, w_mm=target_width_mm, dpi=min(150, target_dpi))
+        gen_dom = (
+            export_bundle.dom_audit
+            if (export_bundle is not None and isinstance(export_bundle.dom_audit, dict) and export_bundle.dom_audit.get("ran"))
+            else audit_rendered_svg_dom(svg_path, w_mm=target_width_mm, dpi=min(150, target_dpi))
+        )
         if gen_dom.get("ran"):
             g_ov = len(gen_dom.get("overlaps") or [])
             g_cl = len(gen_dom.get("clipped") or [])
@@ -958,7 +962,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             payload[ck] = cpath
     write_result_json(out_dir / "result.json", payload, contract)
 
-    # Compact printout <= 40 lines ending with Elapsed + Next
+    # Compact printout ending with Step + Elapsed + Next (expand multi-item FAIL reasons cleanly so model never needs ad-hoc scripts)
     tmap_lines = render_text_map(layout).splitlines()
     failed_items = [c for c in all_checks if c.get("verdict") == "fail"]
     fail_lines: list[str] = []
@@ -967,14 +971,24 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         for fc in failed_items[:8]:
             hint = _CHECK_FIX_HINTS.get(str(fc.get("id", "")), "")
             hint_s = f" -> {hint}" if hint else ""
-            fail_lines.append(f"  [{fc['id']} FAIL] {fc.get('observed', '')}{hint_s}")
-    budget_map = max(4, 34 - len(out_lines) - len(fail_lines))
+            obs_s = str(fc.get("observed", "") or "")
+            parts = [p.strip() for p in obs_s.split("; ") if p.strip()]
+            if len(parts) > 1:
+                fail_lines.append(f"  [{fc['id']} FAIL] ({len(parts)} items){hint_s}")
+                for sub_p in parts[:6]:
+                    fail_lines.append(f"    - {sub_p[:180]}")
+                if len(parts) > 6:
+                    fail_lines.append(f"    - ... (+{len(parts) - 6} more in output/compliance_report.json)")
+            else:
+                fail_lines.append(f"  [{fc['id']} FAIL] {obs_s[:240]}{hint_s}")
+    budget_map = max(4, 34 - len(out_lines) - min(len(fail_lines), 18))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
     out_lines.extend(fail_lines)
     nxt = "fix FAIL lines and re-run `fig.py build`" if (ledger.errors or fails_n > 0) else "run `fig.py check`"
-    out_lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}")
-    print("\n".join(out_lines[:40]))
+    step_s = max(0.0, time.time() - t0)
+    tail_line = f"Elapsed: {elapsed:.1f}s (step {step_s:.1f}s) | {_time_guidance(elapsed)} | Next: {nxt}"
+    print("\n".join(out_lines[:39] + [tail_line]))
     return 0 if not ledger.errors else 2
 
 
@@ -1090,10 +1104,13 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     export_bundle = None
     run_failures: list[dict[str, Any]] = []
     before_after_path = out_dir / "before_after.png"
+    edited_ids_patch = {str(e.get("id") or "") for e in pres.applied if e.get("id")}
+    fused_orig_dom: Optional[dict[str, Any]] = None
     if not args.no_export:
         export_bundle = export_figure(
             patched_svg, out_dir, layout=None, formats=req_formats, dpi=target_dpi,
             target_width_mm=target_width_mm,
+            collect_dom=True, edited_ids=edited_ids_patch,
         )
         run_failures.extend(export_bundle.run_failures)
         for fmt, it in export_bundle.items.items():
@@ -1114,7 +1131,10 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 target_width_mm=target_width_mm,
                 before_stem="original_preview",
                 after_stem="patched_preview",
+                collect_before_dom=True,
+                edited_ids=edited_ids_patch,
             )
+            fused_orig_dom = ba_audit_p.pop("_before_dom_audit", None)
             edit_rec_disk["before_after_audit"] = ba_audit_p
             _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
@@ -1169,13 +1189,25 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     ve5_checks: list[dict[str, Any]] = []
     ve5_clip_warnings: list[dict[str, str]] = []
     if not args.no_export:
-        edited_ids = {str(e.get("id") or "") for e in pres.applied if e.get("id")}
+        edited_ids = edited_ids_patch
         strict_no_extra = (contract.workorder.get("allow_extra_edits") is False)
-        orig_dom_aud = audit_rendered_svg_dom(
-            orig_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
-        ) if orig_svg.is_file() else {"ran": False}
-        dom_aud = audit_rendered_svg_dom(
-            patched_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
+        orig_dom_aud = (
+            fused_orig_dom
+            if (isinstance(fused_orig_dom, dict) and fused_orig_dom.get("ran"))
+            else (
+                audit_rendered_svg_dom(
+                    orig_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
+                )
+                if orig_svg.is_file()
+                else {"ran": False}
+            )
+        )
+        dom_aud = (
+            export_bundle.dom_audit
+            if (export_bundle is not None and isinstance(export_bundle.dom_audit, dict) and export_bundle.dom_audit.get("ran"))
+            else audit_rendered_svg_dom(
+                patched_svg, w_mm=target_width_mm, dpi=min(150, target_dpi), edited_ids=edited_ids,
+            )
         )
         if dom_aud.get("ran"):
             orig_ov_pairs = {(p.get("a"), p.get("b")) for p in (orig_dom_aud.get("overlaps") or [])} if orig_dom_aud.get("ran") else set()
@@ -1333,9 +1365,17 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     ]
     for r in pres.refused[:5]:
         out_lines.append(f"  REFUSED L{r['line_no']} {r['op']} #{r['id']}: {r['reason']}")
-    nxt = "fix refused patch lines and re-run `fig.py patch`" if (pres.refused or parse_errs) else "run `fig.py check`"
-    out_lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}")
-    print("\n".join(out_lines[:40]))
+    failed_p = [c for c in all_checks if c.get("verdict") == "fail"]
+    if failed_p:
+        out_lines.append(f"FAILED_CHECKS ({len(failed_p)}):")
+        for fc in failed_p[:6]:
+            hint = _CHECK_FIX_HINTS.get(str(fc.get("id", "")), "")
+            hint_s = f" -> {hint}" if hint else ""
+            out_lines.append(f"  [{fc['id']} FAIL] {str(fc.get('observed', ''))[:240]}{hint_s}")
+    nxt = "fix refused/FAIL patch lines and re-run `fig.py patch`" if (pres.refused or parse_errs or failed_p) else "run `fig.py check`"
+    step_p = max(0.0, time.time() - t0)
+    tail_p = f"Elapsed: {elapsed:.1f}s (step {step_p:.1f}s) | {_time_guidance(elapsed)} | Next: {nxt}"
+    print("\n".join(out_lines[:39] + [tail_p]))
     return 0 if (not pres.refused and not parse_errs) else 2
 
 
@@ -1747,8 +1787,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:200]}{hint_s}")
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
-    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'deliver final summary immediately (optionally 1 read_image check of figure.png if supported; if image reading fails, stop and finish with zero extra scripts)' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")
-    print("\n".join(lines[:40]))
+    step_c = max(0.0, time.time() - t0)
+    tail_c = f"Elapsed: {elapsed:.1f}s (step {step_c:.1f}s) | Next: {'deliver final summary immediately (optionally 1 read_image check of figure.png if supported; if image reading fails, stop and finish with zero extra scripts)' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}"
+    print("\n".join(lines[:39] + [tail_c]))
     return 0 if ready else 2
 
 

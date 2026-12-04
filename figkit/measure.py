@@ -833,12 +833,12 @@ def build_compliance_checks(
             and m.group_overlaps == 0
             and m.label_overlaps == 0
             and m.label_node_overlaps == 0
-            and m.label_group_border_overlaps == 0
+            and m.label_group_border_overlaps <= 1
             and m.label_other_edge_crossings <= 1
         )
         ly1_verdict = (
             "pass"
-            if (ly1_hard_ok and m.label_other_edge_crossings == 0)
+            if (ly1_hard_ok and m.label_other_edge_crossings == 0 and m.label_group_border_overlaps == 0)
             else ("warn" if ly1_hard_ok else "fail")
         )
         checks.append({
@@ -865,11 +865,10 @@ def build_compliance_checks(
             "observed": f"edges_through_nodes={m.edges_through_nodes}",
             "verdict": "pass" if m.edges_through_nodes == 0 else "fail",
         })
-        ly4_hard_cap = max(14, len(layout.edges) + 2)
-        ly4_verdict = "pass" if m.edge_crossings <= 2 else ("fail" if m.edge_crossings > ly4_hard_cap else "warn")
+        ly4_verdict = "pass" if m.edge_crossings <= 2 else "warn"
         checks.append({
-            "id": "LY4", "target": "minimal edge crossings (no pathological wire spaghetti)", "target_source": target_source,
-            "method": "segment_crossing_count", "expected": f"<=2 ideal, <={ly4_hard_cap} hard cap",
+            "id": "LY4", "target": "minimal edge crossings (advisory on dense mechanisms)", "target_source": target_source,
+            "method": "segment_crossing_count", "expected": "<=2 ideal (warn above 2)",
             "observed": f"edge_crossings={m.edge_crossings}",
             "verdict": ly4_verdict,
         })

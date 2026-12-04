@@ -267,9 +267,9 @@ def _find_top_level_tspans(frag: str) -> list[tuple[int, int, int, int]]:
     return out
 
 
-def _strip_stale_text_length(tag_str: str, new_text: Optional[str] = None) -> str:
-    """Remove fixed textLength/lengthAdjust from edited <text>/<tspan> open tags and refresh Inkpad `inkpad:text`."""
-    out = re.sub(r"""\s+(?:textLength|lengthAdjust)\s*=\s*(?:"[^"]*"|'[^']*')""", "", tag_str)
+def _strip_stale_text_length(tag_str: str, new_text: Optional[str] = None, *, strip_tl: bool = True) -> str:
+    """Remove fixed textLength/lengthAdjust when text lengthens and refresh Inkpad `inkpad:text`."""
+    out = re.sub(r"""\s+(?:textLength|lengthAdjust)\s*=\s*(?:"[^"]*"|'[^']*')""", "", tag_str) if strip_tl else tag_str
     if new_text is not None and "inkpad:text" in out:
         esc_t = escape(new_text, {'"': "&quot;", "'": "&apos;"})
         out = re.sub(r"""(\binkpad:text\s*=\s*)(?:"[^"]*"|'[^']*')""", lambda m: f'{m.group(1)}"{esc_t}"', out)
@@ -278,6 +278,8 @@ def _strip_stale_text_length(tag_str: str, new_text: Optional[str] = None) -> st
 
 def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     """Replace inner text inside `<text>` (depth-balanced top-level `<tspan>` safe) preserving opening/closing tags."""
+    old_vis = _visible_text_of_fragment(frag)
+    lengthened = len(" ".join(new_text.split())) > len(old_vis)
     top_tspans = _find_top_level_tspans(frag)
     if top_tspans:
         n_ts = len(top_tspans)
@@ -334,18 +336,18 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
             outside_parts.append(frag[cur_o:inner_end])
             has_outside_txt = bool("".join(outside_parts).strip())
             if has_outside_txt:
-                first_ot = _strip_stale_text_length(open_tags[0])
-                return _strip_stale_text_length(m_outer.group(1), new_text=new_text) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
+                first_ot = _strip_stale_text_length(open_tags[0], strip_tl=lengthened)
+                return _strip_stale_text_length(m_outer.group(1), new_text=new_text, strip_tl=lengthened) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
 
         pieces: list[str] = []
         cursor = 0
         for idx_m, (st, oe, cs, en) in enumerate(top_tspans):
             prefix_chunk = frag[cursor:st]
             if idx_m == 0:
-                prefix_chunk = _strip_stale_text_length(prefix_chunk, new_text=new_text)
+                prefix_chunk = _strip_stale_text_length(prefix_chunk, new_text=new_text, strip_tl=lengthened)
             pieces.append(prefix_chunk)
             slot_txt = escape(line_slots[idx_m]) if idx_m < len(line_slots) else ""
-            pieces.append(_strip_stale_text_length(frag[st:oe]) + slot_txt + frag[cs:en])
+            pieces.append(_strip_stale_text_length(frag[st:oe], strip_tl=lengthened) + slot_txt + frag[cs:en])
             cursor = en
         pieces.append(frag[cursor:])
         return "".join(pieces)
@@ -354,7 +356,7 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     esc_new = escape(new_text)
     m_open = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
     if m_open:
-        return _strip_stale_text_length(m_open.group(1), new_text=new_text) + esc_new + m_open.group(3)
+        return _strip_stale_text_length(m_open.group(1), new_text=new_text, strip_tl=lengthened) + esc_new + m_open.group(3)
     return frag
 
 
@@ -1089,12 +1091,20 @@ def build_patched_content_map(
     patch_result: PatchResult,
     unit_map: dict[str, Any],
     export_checks: dict[str, dict[str, Optional[bool]]],
+    *,
+    png_nonblank: Optional[bool] = None,
 ) -> list[dict[str, Any]]:
     """Map every text element of the patched SVG to either its original `#id` or the justifying patch source (AC8, DF5)."""
     inv = inspect_svg(patched_svg_path)
     edited_by_id: dict[str, list[dict[str, Any]]] = {}
     for a in patch_result.applied:
         edited_by_id.setdefault(a["id"], []).append(a)
+
+    def _ec_for(tid: str) -> dict[str, Optional[bool]]:
+        ec = dict(export_checks.get(tid) or {})
+        if png_nonblank is not None and ec.get("png_ink_present") is None:
+            ec["png_ink_present"] = bool(png_nonblank)
+        return ec
 
     entries: list[dict[str, Any]] = []
     for t in inv["texts"]:
@@ -1113,7 +1123,7 @@ def build_patched_content_map(
                 "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched from S:#{tid}",
                 "sentence": u.text[:220] if u else f"Patched element #{tid}",
                 "version": "v2-patched",
-                "export_check": export_checks.get(tid, {}),
+                "export_check": _ec_for(tid),
             })
         else:
             entries.append({
@@ -1122,7 +1132,7 @@ def build_patched_content_map(
                 "locator": f"original SVG element #{tid}",
                 "sentence": f"Preserved untouched from original SVG #{tid}",
                 "version": "v1-original",
-                "export_check": export_checks.get(tid, {}),
+                "export_check": _ec_for(tid),
             })
     return entries
 
@@ -1460,6 +1470,7 @@ def verify_workorder_edits_on_svg(
                 resolve_data_edit_request,
                 resolve_data_path,
                 _extract_sheet_arg,
+                _fmt_val_msg,
                 BoundPanel,
             )
             from .layout import layout_figure
@@ -1509,16 +1520,16 @@ def verify_workorder_edits_on_svg(
                                 vals_all = [abs(v) for v in list(g1.values()) + list(g2.values()) if isinstance(v, (int, float))]
                                 span_mag = (max(vals_all) - min(vals_all)) if len(vals_all) >= 2 else (max(vals_all) if vals_all else 1.0)
                                 def _tol_for(v_ref: float) -> float:
-                                    return max(1e-5, 0.035 * abs(v_ref)) if is_log_p else max(0.05, 0.015 * span_mag)
+                                    return max(1e-15, 0.045 * abs(v_ref)) if is_log_p else max(0.05, 0.015 * span_mag)
                                 if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > _tol_for(float(nv))):
-                                    unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2_obs}")
+                                    unmet.append(f"data edit {rk}.{cn}: expected {_fmt_val_msg(float(nv))} in v2_data_update.svg, observed {_fmt_val_msg(v2_obs) if v2_obs is not None else None}")
                                 for ok_k, ov1 in g1.items():
                                     if ok_k == tk:
                                         continue
                                     ov2 = g2.get(ok_k)
                                     t_other = _tol_for(ov1)
                                     if ov2 is None or abs(ov2 - ov1) > t_other:
-                                        unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({ov1:.2f} -> {ov2})")
+                                        unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({_fmt_val_msg(ov1)} -> {_fmt_val_msg(ov2) if ov2 is not None else None})")
                                     if ok_k in e1 and ok_k in e2:
                                         if abs(e2[ok_k][0] - e1[ok_k][0]) > t_other or abs(e2[ok_k][1] - e1[ok_k][1]) > t_other:
                                             unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")

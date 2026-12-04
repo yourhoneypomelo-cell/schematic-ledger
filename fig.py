@@ -282,7 +282,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "CP5": "apply every item in workorder edit_request/required_edits & ensure non-corrupt before_after.png",
     "CP6": "bind source CSV/XLSX via `data` + `panel` lines",
     "EX2": "re-export PNG so canvas is neither blank nor black-corrupted and all labels have ink",
-    "EX3": "reduce grid rows/cols or panel heights so exported PDF fits journal width and max_height_mm",
+    "EX3": "reduce grid rows/cols, fold vertical multi-stage workflows into a 2-row snake, or shrink panel heights so exported PDF fits journal width and max_height_mm",
     "VE1": "re-run `fig.py patch` (never re-serialize or change LF/CRLF of provided SVG)",
     "VE1_BUILD": "keep renamed node label concise so locked v2 layout preserves untouched node/edge positions",
     "VE2": "keep locked v1 node coordinates unchanged during v2 edits",
@@ -424,7 +424,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         except (TypeError, ValueError):
             target_width_mm = None
     target_max_height_mm: Optional[float] = None
-    raw_mh = wo_exp.get("max_height_mm") if wo_exp.get("max_height_mm") is not None else j_preset.get("max_height_mm")
+    max_height_explicit = (wo_exp.get("max_height_mm") is not None)
+    raw_mh = wo_exp.get("max_height_mm") if max_height_explicit else j_preset.get("max_height_mm")
     if raw_mh is not None:
         try:
             target_max_height_mm = float(raw_mh)
@@ -845,6 +846,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         target_dpi=target_dpi,
         target_width_mm=target_width_mm,
         target_max_height_mm=target_max_height_mm,
+        max_height_explicit=max_height_explicit,
         target_min_font_pt=target_min_font_pt,
         target_min_stroke_pt=target_min_stroke_pt,
         target_source=target_source,
@@ -1071,6 +1073,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "dpi": target_dpi,
                 "width_mm": target_width_mm,
                 "max_height_mm": target_max_height_mm,
+                "max_height_explicit": max_height_explicit,
                 "formats": (["svg"] if args.no_export else req_formats),
                 "require_standard_layers": True,
             },
@@ -1281,6 +1284,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         svg_info=svg_info, png_info=png_info, pdf_info=pdf_info, layout=None,
         requested_formats=(["svg"] if args.no_export else req_formats),
         target_dpi=target_dpi, target_width_mm=target_width_mm,
+        max_height_explicit=(wo_exp.get("max_height_mm") is not None),
         target_source=("workorder" if wo_exp else "default"),
         format_paths=format_paths,
         orig_duplicate_ids=orig_dup_ids,
@@ -1340,20 +1344,31 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             orig_ov_pairs = {(p.get("a"), p.get("b")) for p in (orig_dom_aud.get("overlaps") or [])} if orig_dom_aud.get("ran") else set()
             orig_ov_undir = orig_ov_pairs | {(b, a) for a, b in orig_ov_pairs}
             orig_cl_ids = {c.get("id") for c in (orig_dom_aud.get("clipped") or [])} if orig_dom_aud.get("ran") else set()
-            ed_iss = dom_aud.get("edited_issues") or []
+            orig_sq_ids = {s.get("id") for s in (orig_dom_aud.get("squished") or [])} if orig_dom_aud.get("ran") else set()
+            lengthened_set_ids = {
+                str(a.get("id") or "")
+                for a in pres.applied
+                if a.get("op") == "set"
+                and len(" ".join(str(a.get("after") or "").split())) > len(" ".join(str(a.get("before") or "").split()))
+            }
             ov_list = dom_aud.get("overlaps") or []
             new_ov_list = [p for p in ov_list if (p.get("a"), p.get("b")) not in orig_ov_undir]
             new_ov_n = len(new_ov_list)
             ov_n = len(ov_list)
             cl_list = dom_aud.get("clipped") or []
             cl_n = len(cl_list)
-            # Differential edited-overlap check: subtract pre-existing author overlaps so untouched overlaps never hard-fail VE5!
+            sq_list = dom_aud.get("squished") or []
+            # Differential edited-overlap & lengthened-only squish checks: never false-fail pre-existing author textLength or style/move edits!
             ed_overlaps = [
                 f"edited text overlap: {p.get('a')} vs {p.get('b')} ({float(p.get('frac') or 0):.0%})"
                 for p in new_ov_list
                 if p.get("a") in edited_ids or p.get("b") in edited_ids
             ]
-            ed_squished = [x for x in ed_iss if "squished" in x.lower()]
+            ed_squished = [
+                f"edited text '{s.get('id')}' squished by stale textLength (ratio={s.get('ratio')}, {s.get('w')}u for {s.get('chars')} chars)"
+                for s in sq_list
+                if s.get("id") in lengthened_set_ids and s.get("id") not in orig_sq_ids
+            ]
             ed_clips = [c for c in cl_list if c.get("id") in edited_ids and c.get("id") not in orig_cl_ids]
             severe_ed_clips = [c for c in ed_clips if float(c.get("overflow_px") or 0.0) > 40.0]
             active_ed_iss = ed_overlaps + ed_squished + [f"edited text '{c.get('id')}' clips canvas by {c.get('overflow_px')}px" for c in ed_clips]
@@ -1419,7 +1434,12 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
 
     units_path = work_dir / "evidence_units.json"
     unit_map = {u.id: u for u in load_evidence_units(units_path)} if units_path.is_file() else {}
-    cmap = build_patched_content_map(patched_svg, pres, unit_map, export_checks)
+    png_nonblank_p = (
+        bool(png_info.get("valid") and not png_info.get("blank") and not png_info.get("corrupt_black"))
+        if png_info
+        else None
+    )
+    cmap = build_patched_content_map(patched_svg, pres, unit_map, export_checks, png_nonblank=png_nonblank_p)
     _write_json(out_dir / "content_map.json", cmap)
     _write_json(out_dir / "compliance_report.json", {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info})
 
@@ -1600,6 +1620,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         except (TypeError, ValueError):
             target_width_mm = None
     target_max_height_mm: Optional[float] = None
+    max_height_explicit_c = (
+        bool(exp_targets.get("max_height_explicit"))
+        if ("max_height_explicit" in exp_targets)
+        else (wo_exp.get("max_height_mm") is not None)
+    )
     raw_mh_c = (
         exp_targets.get("max_height_mm")
         if exp_targets.get("max_height_mm") is not None
@@ -1672,6 +1697,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         target_dpi=target_dpi,
         target_width_mm=target_width_mm,
         target_max_height_mm=target_max_height_mm,
+        max_height_explicit=max_height_explicit_c,
         target_source=("workorder" if wo_exp else (f"preset:{j_preset_name_c}" if j_preset_c else "default")),
         format_paths=live_paths,
         orig_duplicate_ids=orig_dup_ids_c,

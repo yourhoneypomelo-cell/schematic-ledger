@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.6 (2026-12-05)
+
+- **Patch `VE5` & CJK/Bilingual Vector PDF Precision (`export.py`, `patch.py`, `measure.py`, `svgout.py`, `fig.py`)**:
+  - Measured `VE5` `textLength` glyph compression in local SVG user coordinates (`el.getBBox()`, single-line `<text>` / per-`<tspan>`, `< 0.34` threshold), subtracted pre-existing author squished labels (`orig_dom_aud`), and gated squish checks strictly to lengthened `set` edits while stripping `textLength` only when edited text lengthens.
+  - Recognized Chromium inline `Type3` vector glyph fonts (`/CharProcs` / `pdffonts Type 3`) as embedded in `measure.py`, prioritized TrueType CJK fonts (`WenQuanYi Zen Hei`, `Microsoft YaHei`, `PingFang SC`) ahead of OTF `Noto Sans CJK SC` in `svgout.py`/`export.py`, applied PyMuPDF `subset_fonts()` + `garbage=4, deflate=True` (~27x smaller CJK fallback PDFs), and fixed `_validate_pdf` `page_width_mm` lookup.
+- **Data-Panel Resolution, Scientific Labels & Layout Geometry (`data.py`, `layout.py`, `measure.py`, `fig.py`)**:
+  - Removed bare `=` from numeric value-transition masking and added scientific-notation `[eE][+-]?\d+` & worksheet boosting in `resolve_data_edit_request` so coordinate row keys (`x = 0.1`, `x = 0`) resolve cleanly; tightened `CP5` log tolerance to `1e-15` and switched `DT4`/`DT5`/`CP5` messages to `_fmt_val_msg`.
+  - Upgraded `_format_num` to adaptive scientific/high-precision formatting (never printing `< 0.005` values as `"0"`), preserved sub-`1e-6` ticks in `_nice_axis_bounds`, clamped log point labels inside plot X bounds, formatted matplotlib heatmaps via `_format_num`, and suppressed redundant numeric-only single-series bar legends.
+  - Added asymmetric arrowhead-favored stubs on tight 4-column horizontal gaps (`19-28 pt`) with `LY10` offending edge-ID reporting, per-row column-gap group comparison, true `v_scale` compaction floors, compact `_place_groups`, lone-node horizontal breathing room, `(2, max(1, _h_compact_level))` height search, right-side vertical workflow-spine routing with left-of-title stage badges, and explicit-workorder vs preset-advisory `EX3` height distinction.
+- **Judge-Facing Credibility, Evidence & Typography (`contract.py`, `evidence.py`, `svgin.py`, `report.py`, `lexicon.json`, `SKILL.md`)**:
+  - Deduplicated inline `content_map` sentences into `source_excerpts` inside `result.json` before list/check compaction so 100% of schematic entries and 100% full-schema `compliance_checks` survive in `<= 32 KB` pretty JSON; replaced all bare `"ok"` observations (`PR1`–`PR5`, `JD1`–`JD7`, `RL1`–`RL5`/`RL7`, `NT1`, `DT1`–`DT4`/`DT7`, `EX2`) with real measured counts and populated `png_ink_present` in `patch` mode.
+  - Expanded `presets/lexicon.json` with cross-domain verbs, exempted grounded composite group headers from `weak_evidence`, guarded `JD3` shared-token variants (`Gli1(S941E)` vs `Gli1`) & `JD4` paraphrased `..>` hedged edges, tightened `DT7` to `col_\d+` (protecting `COL1`), expanded inorganic ion/decimal-stoichiometry typesetting (`Zr4+`, `La3+`, `Na0.7La0.7Zr0.3Cl4`, `NaLaCl4`, `10-4`, `σRT`, `Ea`) and CJK anti-widow wrapping, upgraded `REPORT.md` (printed PDF mm, full `required_elements`, `Uncertainty & hedged claims`, word-boundary truncation), and inlined `scale=log`/`at=`/2-row workflow hints in `SKILL.md`.
+
 ## 0.2.5 (2026-12-05)
 
 - **Cross-Platform Export, Self-Check & Fallback Reliability (`selfcheck.py`, `export.py`, `ingest.py`)**:

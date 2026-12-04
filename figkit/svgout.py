@@ -45,9 +45,16 @@ _ELEMENTS_2 = (
 )
 _ELEMENTS_1 = "H|D|B|C|N|O|F|P|S|K|V|Y|I|W|U"
 _ELEM_ATOM = rf"(?:{_ELEMENTS_2}|{_ELEMENTS_1})"
+_STOICH_PAT = r"(?:\d+(?:\.\d+)?(?:[+-−][xyzδ])?|[xyznδ])"
 _CHEM_UNIT_RE = re.compile(
-    rf"(?:\((?:{_ELEM_ATOM}(?:\d{{1,2}})?)+?\)|{_ELEM_ATOM})(\d{{1,2}}|[xyzn])?"
+    rf"(?:\((?:{_ELEM_ATOM}(?:{_STOICH_PAT})?)+?\)|{_ELEM_ATOM})({_STOICH_PAT})?"
 )
+_TWO_LETTER_METAL_OR_HALIDE = {
+    "Li", "Na", "Mg", "Al", "Si", "Cl", "Ca", "Sc", "Ti", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "Se", "Br", "Rb", "Sr", "Zr", "Nb", "Mo", "Ru", "Rh", "Pd", "Ag", "Cd", "Sn", "Sb",
+    "Te", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
+    "Lu", "Hf", "Ta", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi",
+}
 
 # Common unambiguous 1-digit-group inorganic/organic formulas (excludes gene acronyms like CDH1, PHF2, STAT3)
 _KNOWN_CHEM_FORMULAS = {
@@ -61,10 +68,12 @@ _KNOWN_CHEM_FORMULAS = {
     "BaH2", "NH4Cl", "NiCl2", "CuCl2", "FeCl3", "MgCl2", "CaCl2",
 }
 
-# Element/simple-radical bases valid directly before an ionic charge (e.g. H+, OH-, Ca2+, Fe3+, Cl-, N3-)
+# Element/simple-radical bases valid directly before an ionic charge (e.g. H+, OH-, Ca2+, Fe3+, Zr4+, La3+, Cl-, N3-)
 _ION_SIMPLE_BASES = {
     "H", "D", "Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba", "Al",
-    "Fe", "Co", "Ni", "Cu", "Zn", "Ag", "Au", "Pt", "Pd", "Mn", "Cr", "Ti", "Sn", "Pb", "Hg", "Cd",
+    "Sc", "Y", "La", "Ce", "Nd", "Eu", "Gd", "Yb", "Ti", "Zr", "Hf", "V", "Nb", "Ta",
+    "Cr", "Mo", "W", "Mn", "Fe", "Ru", "Os", "Co", "Rh", "Ir", "Ni", "Pd", "Pt", "Cu", "Ag", "Au",
+    "Zn", "Cd", "Hg", "Ga", "In", "Si", "Ge", "Sn", "Pb", "Sb", "Bi", "Te",
     "F", "Cl", "Br", "I", "O", "S", "N", "P", "OH", "OD", "CN", "SH", "CO", "NO", "e", "h",
 }
 
@@ -96,7 +105,8 @@ def _esc(text: str) -> str:
 
 def _font_stack(primary: str, *, has_cjk: bool = False) -> str:
     p = (primary or "Arial").strip()
-    cjk_tail = ", Noto Sans CJK SC, Noto Sans SC, WenQuanYi Zen Hei, Microsoft YaHei" if has_cjk else ""
+    # TrueType CJK fonts precede OTF Noto Sans CJK SC so Chromium emits compact TrueType PDFs instead of Type3 glyph blobs
+    cjk_tail = ", WenQuanYi Zen Hei, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Noto Sans SC" if has_cjk else ""
     if p.lower() in ("arial", "helvetica", "liberation sans", "dejavu sans", "sans-serif"):
         return f"Arial, Liberation Sans, Helvetica, DejaVu Sans{cjk_tail}, sans-serif"
     return f"{p}, Arial, Liberation Sans, Helvetica, DejaVu Sans{cjk_tail}, sans-serif"
@@ -131,6 +141,9 @@ def _is_chemical_formula_part(part: str) -> bool:
     elem_count = 0
     sub_count = 0
     has_paren_group = False
+    has_two_letter_metal = False
+    has_decimal_or_var = False
+    first_sub_val = 0
     while pos < len(core):
         m = _CHEM_UNIT_RE.match(core, pos)
         if not m or m.end() == pos:
@@ -138,11 +151,20 @@ def _is_chemical_formula_part(part: str) -> bool:
         token_full = m.group(0)
         if token_full.startswith("("):
             has_paren_group = True
+        sub = m.group(1) or ""
+        elem_body = token_full[: len(token_full) - len(sub)] if sub else token_full
+        if elem_body in _TWO_LETTER_METAL_OR_HALIDE:
+            has_two_letter_metal = True
         elem_count += 1
-        sub = m.group(1)
         if sub:
-            if sub.isdigit() and int(sub) > 20:
-                return False
+            if sub.isdigit():
+                iv = int(sub)
+                if iv > 20:
+                    return False
+                if sub_count == 0:
+                    first_sub_val = iv
+            elif "." in sub or any(ch in sub for ch in ("x", "y", "z", "n", "δ", "+", "-", "−")):
+                has_decimal_or_var = True
             sub_count += 1
         pos = m.end()
 
@@ -151,8 +173,11 @@ def _is_chemical_formula_part(part: str) -> bool:
     # Parenthesized stoichiometric compounds like Ni(OH)x, Ni(OH)2, Co(OH)2, Ba(NH2)2, (NH4)2S2O8
     if has_paren_group and elem_count >= 2:
         return True
-    # Multi-stoichiometry formulas (CH3NH3PbI3, Ti3C2, C2H4, H2O2, Fe2O3, Al2O3, H2SO4, NOxHy)
-    if sub_count >= 2:
+    # Multi-stoichiometry or decimal/variable stoichiometry formulas (Na0.7La0.7Zr0.3Cl4, Na1-xLa1-xZrxCl4, Fe2O3, H2SO4)
+    if sub_count >= 2 or (has_decimal_or_var and elem_count >= 2):
+        return True
+    # Multi-element inorganic compounds containing a 2-letter metal/halide (NaLaCl4, NaCrO2, Na2Sn, ZrCl4, BaTiO3)
+    if has_two_letter_metal and (elem_count >= 3 or (elem_count == 2 and 2 <= first_sub_val <= 12)):
         return True
     # Single-stoichiometry formulas must be in the curated chemical whitelist
     return core in _KNOWN_CHEM_FORMULAS
@@ -331,6 +356,19 @@ def _tokenize_single_chem_or_plain(tok: str) -> list[tuple[str, str]]:
         if len(tok) > 2:
             out.append((tok[2:], ""))
         return out
+    if re.match(r"^Ea(=.*)?$", tok):
+        out = [("E", ""), ("a", "sub")]
+        if len(tok) > 2:
+            out.append((tok[2:], ""))
+        return out
+    if re.match(r"^σRT(=.*)?$", tok):
+        out = [("σ", ""), ("RT", "sub")]
+        if len(tok) > 3:
+            out.append((tok[3:], ""))
+        return out
+    m_pow10 = re.match(r"^10([-−][1-9])$", tok)
+    if m_pow10:
+        return [("10", ""), (m_pow10.group(1).replace("-", "−"), "sup")]
     if tok.endswith("*") and len(tok) >= 2 and tok[:-1].isalpha():
         return [(tok[:-1], ""), ("*", "sup")]
     if tok.startswith("*") and len(tok) >= 2 and _is_chemical_formula_part(tok):
@@ -385,18 +423,32 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
             runs.append(("+", "sup"))
         elif _split_ion_token(body) is not None:
             runs.extend(_split_ion_token(body) or [])
+        elif _is_chemical_formula_part(body):
+            runs.extend(_split_chemical_part(body))
+        elif re.match(r"^10([-−][1-9])$", body):
+            runs.extend([("10", ""), (body[2:].replace("-", "−"), "sup")])
         elif re.match(r"^Eg(=.*)?$", body):
             runs.append(("E", ""))
             runs.append(("g", "sub"))
             if len(body) > 2:
                 runs.append((body[2:], ""))
+        elif re.match(r"^Ea(=.*)?$", body):
+            runs.append(("E", ""))
+            runs.append(("a", "sub"))
+            if len(body) > 2:
+                runs.append((body[2:], ""))
+        elif re.match(r"^σRT(=.*)?$", body):
+            runs.append(("σ", ""))
+            runs.append(("RT", "sub"))
+            if len(body) > 3:
+                runs.append((body[3:], ""))
         elif body.endswith("*") and len(body) >= 2 and body[:-1].isalpha():
             runs.append((body[:-1], ""))
             runs.append(("*", "sup"))
         elif body.startswith("*") and len(body) >= 2 and _is_chemical_formula_part(body):
             runs.extend(_split_chemical_part(body))
         elif "/" in body:
-            # Slash-separated chemical composites/couples e.g. Ni(OH)x/Cu, NO3-/NO2-, ITO/SnO2-Ti3C2/CH3NH3PbI3
+            # Slash-separated chemical composites/couples e.g. Ni(OH)x/Cu, NO3-/NO2-, Na1-xLa1-xZrxCl4/NaCrO2
             for sp in re.split(r"(/)", body):
                 if not sp:
                     continue
@@ -404,6 +456,8 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
                     runs.append(("/", ""))
                 elif _split_ion_token(sp) is not None:
                     runs.extend(_split_ion_token(sp) or [])
+                elif _is_chemical_formula_part(sp):
+                    runs.extend(_split_chemical_part(sp))
                 elif any(sep in sp for sep in ("-", "–")) and not sp.endswith(("-", "–")):
                     for subp in re.split(r"([-–])", sp):
                         if not subp:
@@ -794,17 +848,19 @@ def _render_group(
             f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
         )
         if stage_num > 0:
+            title_w_b = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
             if g.header_align == "end":
+                bcx_end = max(hr.x + 8.0, (hr.x2 - pad_txt_x) - title_w_b - 9.0)
                 out.extend(
                     render_workflow_stage_badge(
-                        gid, hr.x2 - 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                        gid, bcx_end, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
                     )
                 )
-                pad_txt_x = 22.0
             elif g.header_align == "middle":
+                bcx_mid = max(hr.x + 8.0, hr.cx - title_w_b * 0.5 - 9.0)
                 out.extend(
                     render_workflow_stage_badge(
-                        gid, hr.x + 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                        gid, bcx_mid, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
                     )
                 )
             else:

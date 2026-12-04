@@ -238,7 +238,7 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<style>@page{{size:{w_in:.4f}in {h_in:.4f}in;margin:0;}}"
         f"html,body{{margin:0;padding:0;width:{vw}px;height:{vh}px;background:#fff;overflow:hidden;"
-        f"font-family:Arial,'Liberation Sans',Helvetica,'DejaVu Sans','Noto Sans CJK SC','Source Han Sans SC','WenQuanYi Zen Hei',sans-serif;}}"
+        f"font-family:Arial,'Liberation Sans',Helvetica,'DejaVu Sans','WenQuanYi Zen Hei','Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Source Han Sans SC',sans-serif;}}"
         f"svg{{width:{vw}px;height:{vh}px;display:block;}}</style></head>"
         f"<body>{svg_body}</body></html>"
     )
@@ -255,12 +255,44 @@ _DOM_TEXT_BBOX_JS = r"""() => {
         const fs = parseFloat(getComputedStyle(el).fontSize) || 12;
         const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
         const cls = (el.getAttribute('class') || '').toLowerCase();
-        const tf = (el.getAttribute('transform') || '') + ' ' + (getComputedStyle(el).transform || '');
         let angled = false;
         const rm = (el.getAttribute('transform') || '').match(/rotate\(\s*([\-0-9.]+)/i);
         if (rm) {
             const deg = Math.abs(parseFloat(rm[1]) || 0) % 90;
             if (deg > 8 && deg < 82) angled = true;
+        }
+        let bbW = 0, bbH = 0;
+        try {
+            const bb = el.getBBox();
+            bbW = bb.width || 0;
+            bbH = bb.height || 0;
+        } catch (e) {}
+        const tspans = Array.from(el.querySelectorAll('tspan'));
+        let multiLine = false;
+        if (tspans.length > 1) {
+            const ys = new Set();
+            for (const ts of tspans) {
+                const dy = parseFloat(ts.getAttribute('dy') || '0');
+                const y = ts.getAttribute('y');
+                if (y !== null) ys.add(y);
+                else if (Math.abs(dy) >= fs * 0.5) multiLine = true;
+            }
+            if (ys.size > 1) multiLine = true;
+        }
+        let tlRatio = null;
+        if (hasTl && fs > 0) {
+            if (!multiLine && txt.length >= 3 && (bbW > 0 || bbH > 0)) {
+                tlRatio = Math.max(bbW, bbH) / (txt.length * fs);
+            } else if (multiLine) {
+                for (const ts of tspans) {
+                    const tlVal = parseFloat(ts.getAttribute('textLength') || '0');
+                    const tTxt = (ts.textContent || '').trim();
+                    if (tlVal > 0 && tTxt.length >= 3) {
+                        const rTs = tlVal / (tTxt.length * fs);
+                        if (tlRatio === null || rTs < tlRatio) tlRatio = rTs;
+                    }
+                }
+            }
         }
         const isTick = cls.includes('tick') || cls.includes('axis-tick') || (el.getAttribute('id') || '').includes('xtick');
         out.push({
@@ -268,7 +300,9 @@ _DOM_TEXT_BBOX_JS = r"""() => {
             text: txt.slice(0, 40),
             x1: r.left, y1: r.top, x2: r.right, y2: r.bottom,
             w: r.width, h: r.height,
-            fs: fs, has_tl: hasTl, len: txt.length,
+            bb_w: bbW, bb_h: bbH,
+            fs: fs, has_tl: hasTl, multi_line: multiLine, tl_ratio: tlRatio,
+            len: txt.length,
             angled: angled, is_tick: isTick
         });
     }
@@ -295,14 +329,21 @@ def _summarize_dom_boxes(
             clipped.append(rec)
             if b["id"] in ed_set:
                 edited_issues.append(f"edited text '{b['id']}' clips canvas by {ov_px:.1f}px")
-        # Detect stale SVG textLength glyph compression on edited labels
+        # Detect stale SVG textLength glyph compression in local SVG user units (exempting multi-line & rotated distortion)
         t_len = int(b.get("len") or len(b.get("text") or ""))
         fs_px = float(b.get("fs") or 12.0)
-        if b.get("has_tl") and t_len >= 3 and fs_px > 0 and (b["w"] / (t_len * fs_px)) < 0.44:
-            srec = {"id": b["id"], "text": b["text"], "w": round(b["w"], 1), "chars": t_len}
+        tl_ratio = b.get("tl_ratio")
+        if tl_ratio is None and b.get("has_tl") and not b.get("multi_line") and t_len >= 3 and fs_px > 0:
+            span = max(float(b.get("bb_w") or 0.0), float(b.get("bb_h") or 0.0))
+            if span <= 0:
+                span = max(float(b.get("w") or 0.0), float(b.get("h") or 0.0))
+            tl_ratio = span / (t_len * fs_px)
+        if b.get("has_tl") and tl_ratio is not None and float(tl_ratio) < 0.34:
+            span_disp = max(float(b.get("bb_w") or 0.0), float(b.get("bb_h") or 0.0), float(b.get("w") or 0.0))
+            srec = {"id": b["id"], "text": b["text"], "w": round(span_disp, 1), "chars": t_len, "ratio": round(float(tl_ratio), 3)}
             squished.append(srec)
             if b["id"] in ed_set:
-                edited_issues.append(f"edited text '{b['id']}' squished by stale textLength ({b['w']:.1f}px for {t_len} chars)")
+                edited_issues.append(f"edited text '{b['id']}' squished by stale textLength (ratio={float(tl_ratio):.2f}, {span_disp:.1f}u for {t_len} chars)")
 
     for i in range(len(boxes)):
         bi = boxes[i]
@@ -690,6 +731,7 @@ def _export_pymupdf(
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
             pdf_bytes = doc.convert_to_pdf()
             # Scale PDF page cleanly to exact requested w_mm x h_mm when SVG natural width differs
+            # and subset embedded fonts (shrinks CJK PyMuPDF PDFs ~25x while keeping EX4/EX5 green).
             src_pdf = fitz.open("pdf", pdf_bytes)
             src_w_mm = src_pdf[0].rect.width / (72.0 / MM_PER_INCH)
             if w_mm > 10.0 and h_mm > 10.0 and abs(src_w_mm - w_mm) > 2.0:
@@ -698,10 +740,18 @@ def _export_pymupdf(
                 h_pt = h_mm * (72.0 / MM_PER_INCH)
                 new_page = out_pdf.new_page(width=w_pt, height=h_pt)
                 new_page.show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
-                out_pdf.save(str(pdf_path))
+                try:
+                    out_pdf.subset_fonts()
+                except Exception:
+                    pass
+                out_pdf.save(str(pdf_path), garbage=4, deflate=True)
                 out_pdf.close()
             else:
-                pdf_path.write_bytes(pdf_bytes)
+                try:
+                    src_pdf.subset_fonts()
+                except Exception:
+                    pass
+                src_pdf.save(str(pdf_path), garbage=4, deflate=True)
             src_pdf.close()
             pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
         doc.close()
@@ -928,11 +978,19 @@ def _export_matplotlib(
                     boxstyle="round,pad=0,rounding_size=4",
                     facecolor=g.header_bg, alpha=0.32, edgecolor="none", zorder=2,
                 ))
-                if g_motif == "workflow_stage" and g.header_align == "start":
+                ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
+                if g_motif == "workflow_stage":
                     wf_stage_num += 1
-                    ax.add_patch(Circle((hr.x + 12.5, hr.cy), radius=5.2, facecolor=g.header_bg, edgecolor=g.stroke, linewidth=0.65 * fs, zorder=3))
-                    ax.text(hr.x + 12.5, hr.cy, str(wf_stage_num), fontsize=max(4.8, 5.8 * fs), fontweight="bold", color=g.header_text, ha="center", va="center", zorder=4)
-                    pad_tx = 22.0
+                    approx_w = max((len(ln) for ln in g.label_lines), default=4) * g.font_size * 0.62
+                    if ha == "left":
+                        bcx = hr.x + 12.5
+                        pad_tx = 22.0
+                    elif ha == "right":
+                        bcx = max(hr.x + 8.0, (hr.x2 - pad_tx) - approx_w - 8.5)
+                    else:
+                        bcx = max(hr.x + 8.0, hr.cx - approx_w * 0.5 - 8.5)
+                    ax.add_patch(Circle((bcx, hr.cy), radius=5.2, facecolor=g.header_bg, edgecolor=g.stroke, linewidth=0.65 * fs, zorder=3))
+                    ax.text(bcx, hr.cy, str(wf_stage_num), fontsize=max(4.8, 5.8 * fs), fontweight="bold", color=g.header_text, ha="center", va="center", zorder=4)
                 hdr_col = g.header_text
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
             tx = hr.x + pad_tx if ha == "left" else (hr.x2 - pad_tx if ha == "right" else hr.cx)
@@ -1036,7 +1094,7 @@ def _export_matplotlib(
 
         # 4. Data panels (open-canvas CNS styling across all 6 chart types)
         if bound_panels:
-            from .data import _heatmap_color, _linear_ols, _parse_float, _quantile, _resolve_col_selector, _split_col_list
+            from .data import _format_num, _heatmap_color, _linear_ols, _parse_float, _quantile, _resolve_col_selector, _split_col_list
             _mpl_markers = ("o", "s", "D", "^")
             for bp in bound_panels:
                 pr = bp.panel.rect
@@ -1081,7 +1139,7 @@ def _export_matplotlib(
                                 (x0 + c_i * cw, y0 + r_i * ch), cw, ch,
                                 boxstyle="square,pad=0", facecolor=fc, edgecolor="#FFFFFF", linewidth=0.7 * fs, zorder=5,
                             ))
-                            ax.text(x0 + (c_i + 0.5) * cw, y0 + (r_i + 0.5) * ch, f"{fv:g}",
+                            ax.text(x0 + (c_i + 0.5) * cw, y0 + (r_i + 0.5) * ch, _format_num(fv),
                                     fontsize=max(4.8, 5.8 * fs), fontweight="bold", color=tc, ha="center", va="center", zorder=6)
                     for c_i, yc in enumerate(y_cols):
                         ax.text(x0 + (c_i + 0.5) * cw, y1 + 8, yc, fontsize=max(5.0, 6.0 * fs),
@@ -1546,7 +1604,7 @@ def export_figure(
             return False
         if require_embedded and (not m.get("fonts") or m.get("unembedded_fonts")):
             return False
-        pdf_w = m.get("width_mm")
+        pdf_w = m.get("page_width_mm") or m.get("width_mm")
         if w_mm > 20.0 and isinstance(pdf_w, (int, float)) and pdf_w > 0:
             if abs(float(pdf_w) - w_mm) > max(8.0, 0.14 * w_mm):
                 return False

@@ -546,23 +546,33 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
         if not (nx >= gx - eps and ny >= gy - eps and nx + nw <= gx + gw + eps and ny + nh <= gy + gh + eps):
             rl5_fails.append(f"{n.id} box {nb} not contained inside group '{n.group}' box {gb}")
 
+    nested_cnt = sum(1 for n in ledger.nodes if n.group)
     checks = [
         {
             "id": "RL3", "target": "every drawn edge starts on source and ends on target perimeter",
             "method": "svg_geometry_readback", "expected": "0 endpoint/direction mismatches",
-            "observed": "ok" if not rl3_fails else "; ".join(rl3_fails[:4]),
+            "observed": (
+                f"{len(ledger.nodes)} nodes & {len(ledger.edges)} edge endpoints verified on shape perimeters"
+                if not rl3_fails else "; ".join(rl3_fails[:4])
+            ),
             "verdict": "pass" if not rl3_fails else "fail",
         },
         {
             "id": "RL4", "target": "every drawn arrowhead geometry matches ledger operator",
             "method": "svg_geometry_readback", "expected": "0 head-type mismatches",
-            "observed": "ok" if not rl4_fails else "; ".join(rl4_fails[:4]),
+            "observed": (
+                f"{len(ledger.edges)} arrowhead geometries match ledger operators"
+                if not rl4_fails else "; ".join(rl4_fails[:4])
+            ),
             "verdict": "pass" if not rl4_fails else "fail",
         },
         {
             "id": "RL5", "target": "every member node geometrically nested inside its `in=` group box",
             "method": "svg_geometry_readback", "expected": "0 nesting violations",
-            "observed": "ok" if not rl5_fails else "; ".join(rl5_fails[:4]),
+            "observed": (
+                f"{nested_cnt} nested member node(s) verified inside group boxes"
+                if not rl5_fails else "; ".join(rl5_fails[:4])
+            ),
             "verdict": "pass" if not rl5_fails else "fail",
         },
     ]
@@ -694,7 +704,10 @@ def verify_svg_relations_and_legend(
         "target": "visible arrow geometry, dashedness, and legend encoding match relation meaning",
         "method": "live_disk_svg_relation_legend_audit",
         "expected": "all drawn edge styles consistent with data-op/data-basis and legend",
-        "observed": "ok" if not rl7_issues else "; ".join(rl7_issues),
+        "observed": (
+            f"{len(rel_groups)} drawn edge(s) across {len(drawn_classes)} style class(es) match legend"
+            if not rl7_issues else "; ".join(rl7_issues)
+        ),
         "verdict": "pass" if not rl7_issues else "fail",
     })
     return checks

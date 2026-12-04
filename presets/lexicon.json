@@ -7,8 +7,10 @@
       "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
       "potenti", "facilitat", "restor", "accelerat", "amplif", "stabiliz", "recruits", "recruit",
       "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to",
-      "sensitiz",
-      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化"
+      "sensitiz", "enabl", "preserv", "sustain", "maintain", "establish", "provid", "support",
+      "improv", "outperform", "exhibit", "allow", "permit", "result in", "caus", "broaden", "reach", "keep",
+      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化",
+      "维持", "产生", "引发", "改善", "支持", "允许", "保留"
     ],
     "neutral_modification": [
       "phosphorylat", "dephosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
@@ -21,12 +23,16 @@
       "degrad", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
       "scaveng", "detoxif", "sanitiz", "confers resistance", "conferring resistance", "resistance to", "resistant to",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗"
+      "restrict", "delay", "hinder", "imped", "limit", "weaken", "destabiliz", "compromis", "mitigat", "avoid", "overcom", "outcompet",
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗",
+      "限制", "延迟", "阻碍", "削弱", "缓解", "避免"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
       "co-ip", "dock", "heterodimer", "homodimer", "hybridiz", "chelates", "chelat",
-      "结合", "互作", "相互作用", "吸附", "捕获", "复合物", "共定位", "结合于"
+      "coordinat", "intercalat", "bridg", "tether", "recogniz", "contact",
+      "结合", "互作", "相互作用", "吸附", "捕获", "复合物", "共定位", "结合于",
+      "配位", "嵌入", "识别", "接触"
     ],
     "conversion": [
       "convert", "transform", "transfer", "yield", "produc", "generat", "metaboliz", "cataboliz",
@@ -34,7 +40,13 @@
       "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "reduc", "electroreduc", "synthesiz", "cleav", "degrad", "architecture",
       "used", "transport", "shuttl", "translocat", "deliver", "feed",
       "hydrogenat", "deoxygenat", "protonat", "deprotonat",
-      "转化", "转换", "转移", "生成", "产生", "催化", "还原", "电还原", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧"
+      "dop", "substitut", "replac", "alloy", "sinter", "anneal", "mill", "dissolv", "precipitat", "deposit",
+      "migrat", "diffus", "conduct", "percolat", "hop", "assembl", "integrat", "split", "filter", "sort",
+      "rank", "scor", "align", "map", "predict", "assign", "screen", "validat", "identif", "quantif",
+      "evaluat", "analyz", "infer", "calculat", "comput", "normaliz", "cluster", "annotat", "construct",
+      "build", "reconstruct", "train", "test", "calibrat", "optimiz", "anchor", "link", "target", "mix",
+      "转化", "转换", "转移", "生成", "产生", "催化", "还原", "电还原", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧",
+      "掺杂", "取代", "替代", "退火", "烧结", "球磨", "迁移", "扩散", "传导", "筛选", "预测", "评估", "分析", "构建", "计算", "量化", "识别", "验证", "注释", "聚类", "对齐", "归一化", "优化", "锚定", "混合"
     ],
     "containment": [
       "part of", "located in", "localized in", "localizes to", "inside", "within", "contains",

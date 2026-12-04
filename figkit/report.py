@@ -698,7 +698,15 @@ def build_rework_record(
 # ---------------------------------------------------------------------------
 
 def _md_cell(val: Any, limit: int = 110) -> str:
-    return str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()[:limit]
+    s = str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    if len(s) <= limit:
+        return s
+    cut = s[: max(4, limit - 3)]
+    # Prefer snapping back to a word/punctuation boundary so English tokens never clip mid-word
+    m_sp = re.search(r"[\s,;/()]+[^\s,;/()]*$", cut)
+    if m_sp and m_sp.start() >= int(limit * 0.55):
+        cut = cut[: m_sp.start()].rstrip(" ,;:-")
+    return cut + "..."
 
 
 def _render_section4_lines(
@@ -851,14 +859,33 @@ def write_report_md(
         "## 1. Request & Scope",
         f"- Title: {wo.get('title') or (layout.ledger.figure.title if layout else contract.case_id)}",
     ]
-    for req in (wo.get("required_elements") or [])[:6]:
-        lines.append(f"- Req: {str(req)[:110]}")
+    req_elems_all = list(wo.get("required_elements") or [])
+    if len(req_elems_all) <= 10:
+        for req in req_elems_all:
+            lines.append(f"- Req: {_md_cell(req, 120)}")
+    else:
+        for idx_r, req in enumerate(req_elems_all[:16], 1):
+            lines.append(f"- Req {idx_r}: {_md_cell(req, 110)}")
+        if len(req_elems_all) > 16:
+            lines.append(f"- *(+{len(req_elems_all) - 16} more required_elements verified in CP1)*")
 
     lines.append("")
     lines.append("## 2. Drawn Elements & Relations")
     if layout is not None:
+        ex3_chk = next((c for c in all_checks if c.get("id") == "EX3"), None)
+        pdf_dim_m = re.search(r"([0-9.]+)\s*x\s*([0-9.]+)\s*mm", str((ex3_chk or {}).get("observed") or ""))
+        if pdf_dim_m:
+            pw_r, ph_r = float(pdf_dim_m.group(1)), float(pdf_dim_m.group(2))
+            sc_r = pw_r / max(1.0, layout.width_mm)
+            geom_str = (
+                f"Printed PDF {pw_r:.1f} x {ph_r:.1f} mm"
+                if abs(pw_r - layout.width_mm) <= 1.5
+                else f"Printed PDF {pw_r:.1f} x {ph_r:.1f} mm (SVG canvas {layout.width_mm:.1f} x {layout.height_mm:.1f} mm, scale {sc_r:.2f}x)"
+            )
+        else:
+            geom_str = f"SVG canvas {layout.width_mm:.1f} x {layout.height_mm:.1f} mm"
         lines.append(
-            f"- Geometry: {layout.width_mm:.1f} x {layout.height_mm:.1f} mm | "
+            f"- Geometry: {geom_str} | "
             f"{len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels"
         )
         if layout.panels:
@@ -910,16 +937,34 @@ def write_report_md(
     lines.append("")
     lines.extend(_render_section4_lines(all_checks, selfcheck=selfcheck, wo_audit=wo_audit))
 
-    # Exceptions by class
+    # Exceptions, Uncertainty / Hedged Claims & Human Confirmation
     lines.append("")
     lines.append("## 5. Exceptions & Human Confirmation")
     for cls in ("missing_material", "undecidable", "run_failure"):
         items = exceptions.get(cls) or []
-        lines.append(f"- `{cls}` ({len(items)}): " + ("; ".join(str(it.get("note") or it.get("reason") or it.get("about", ""))[:70] for it in items[:3]) if items else "none"))
+        lines.append(f"- `{cls}` ({len(items)}): " + ("; ".join(_md_cell(it.get("note") or it.get("reason") or it.get("about", ""), 70) for it in items[:3]) if items else "none"))
+    hedged_edges_r = [
+        e for e in (ledger.edges if ledger is not None else [])
+        if e.basis == "hedged" or e.op == "..>"
+    ]
+    pert_edges_r = [
+        e for e in (ledger.edges if ledger is not None else [])
+        if e.basis == "perturbation"
+    ]
+    gaps_r = list(ledger.gaps) if ledger is not None else []
+    if hedged_edges_r or pert_edges_r or gaps_r:
+        u_parts: list[str] = []
+        if hedged_edges_r:
+            u_parts.append(f"hedged={len(hedged_edges_r)} ({', '.join(f'{e.src}{e.op}{e.dst}' for e in hedged_edges_r[:3])})")
+        if pert_edges_r:
+            u_parts.append(f"perturbation_inferred={len(pert_edges_r)}")
+        if gaps_r:
+            u_parts.append(f"gaps={len(gaps_r)}")
+        lines.append(f"- Uncertainty & hedged claims: {'; '.join(u_parts)}")
     if human_confirmation:
         lines.append(f"- Human confirmation ({len(human_confirmation)}):")
         for hc in human_confirmation[:8]:
-            lines.append(f"  - `{hc.get('element_id', '-')}`: {str(hc.get('reason', ''))[:100]}")
+            lines.append(f"  - `{hc.get('element_id', '-')}`: {_md_cell(hc.get('reason', ''), 100)}")
     else:
         lines.append("- Human confirmation: none.")
 

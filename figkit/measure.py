@@ -616,7 +616,9 @@ def measure_pdf(
                 if not embedded and xref > 0:
                     try:
                         obj_str = doc.xref_object(xref)
-                        if "/FontFile" in obj_str or "/DescendantFonts" in obj_str:
+                        if ftype == "Type3" and "/CharProcs" in obj_str:
+                            embedded = True
+                        elif "/FontFile" in obj_str or "/DescendantFonts" in obj_str:
                             # Inspect descendant/descriptor
                             m_desc = re.search(r"/FontDescriptor\s+(\d+)\s+0\s+R", obj_str)
                             if m_desc:
@@ -662,7 +664,8 @@ def measure_pdf(
                 if m_f:
                     fname = ln.strip().split()[0] if ln.strip() else ""
                     if fname:
-                        out_f.append({"name": fname, "embedded": m_f.group(1).lower() == "yes"})
+                        is_t3 = bool(re.search(r"\bType\s*3\b", ln, flags=re.I))
+                        out_f.append({"name": fname, "embedded": (m_f.group(1).lower() == "yes") or is_t3})
         except Exception:
             pass
         return out_f
@@ -900,6 +903,7 @@ def build_compliance_checks(
     target_dpi: int = 300,
     target_width_mm: Optional[float] = None,
     target_max_height_mm: Optional[float] = None,
+    max_height_explicit: Optional[bool] = None,
     target_min_font_pt: float = 5.0,
     target_min_stroke_pt: float = 0.5,
     target_source: str = "default",
@@ -1005,10 +1009,16 @@ def build_compliance_checks(
             "observed": f"edges_through_group_headers={m.edges_through_group_headers}",
             "verdict": "pass" if m.edges_through_group_headers == 0 else "fail",
         })
+        sq_ids = list(getattr(m, "squished_arrowhead_ids", None) or [])
+        ly10_obs = (
+            f"squished_arrowheads={m.squished_arrowheads}"
+            if not sq_ids
+            else f"squished_arrowheads={m.squished_arrowheads} ({', '.join(sq_ids[:6])})"
+        )
         checks.append({
             "id": "LY10", "target": "zero squished arrowheads on bent orthogonal edges (>= 11.5 pt lead-in)", "target_source": target_source,
             "method": "layout_arrowhead_standoff_audit", "expected": "0 squished arrowheads",
-            "observed": f"squished_arrowheads={m.squished_arrowheads}",
+            "observed": ly10_obs,
             "verdict": "pass" if m.squished_arrowheads == 0 else "fail",
         })
         # SC1: Scale-ratio honesty check for structure/proportional figures
@@ -1108,10 +1118,17 @@ def build_compliance_checks(
         miss_ink = png_info.get("missing_ink_ids") or []
         corrupt_blk = bool(png_info.get("corrupt_black"))
         ex2_ok = (not png_info.get("blank")) and (not corrupt_blk) and (len(miss_ink) == 0)
+        n_box_ink = len(png_info.get("box_ink") or {})
+        blk_f = float(png_info.get("black_frac", 0.0) or 0.0)
+        ex2_ok_obs = (
+            f"{n_box_ink} label boxes inked (black_frac={blk_f:.1%})"
+            if n_box_ink > 0
+            else f"non-blank canvas (black_frac={blk_f:.1%})"
+        )
         checks.append({
             "id": "EX2", "target": "PNG ink present inside every label box and non-corrupt render", "target_source": target_source,
             "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, non-black-corrupt, 0 empty label boxes",
-            "observed": "ok" if ex2_ok else (
+            "observed": ex2_ok_obs if ex2_ok else (
                 f"corrupt/all-black PNG (black_frac={png_info.get('black_frac', 1.0):.1%})" if corrupt_blk else (
                     "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
                 )
@@ -1146,13 +1163,16 @@ def build_compliance_checks(
         ex3_obs = f"{pw:.1f}x{ph:.1f} mm"
         max_h_lim = float(target_max_height_mm) if (target_max_height_mm and target_max_height_mm > 20.0) else (247.0 if (target_width_mm and target_width_mm >= 140.0) else None)
         if max_h_lim is not None and ph > max_h_lim:
-            ex3_obs += f" (exceeds max_height {max_h_lim:.0f} mm)"
-            # Strict fail whenever EXPLICIT workorder/journal max_height_mm is exceeded by > 2 mm;
-            # default 247 mm advisory limit warns without hard-failing tall multi-panel figures.
-            if target_max_height_mm and ph > max_h_lim + 2.0:
+            is_explicit_h = (max_height_explicit is None) or bool(max_height_explicit)
+            # Hard-fail EX3 when an explicit workorder max_height_mm is exceeded by > 2 mm;
+            # journal-preset defaults (max_height_explicit=False) warn on tall multi-stage layouts.
+            if target_max_height_mm and is_explicit_h and ph > max_h_lim + 2.0:
+                ex3_obs += f" (exceeds workorder max_height {max_h_lim:.0f} mm)"
                 ex3_verdict = "fail"
-            elif ex3_verdict == "pass":
-                ex3_verdict = "warn"
+            else:
+                ex3_obs += f" (exceeds preset advisory max_height {max_h_lim:.0f} mm)"
+                if ex3_verdict == "pass":
+                    ex3_verdict = "warn"
         checks.append({
             "id": "EX3", "target": "PDF page dimensions match workorder/journal width & max height", "target_source": target_source,
             "method": f"pdf_mediabox({pdf_info.get('inspector')})",

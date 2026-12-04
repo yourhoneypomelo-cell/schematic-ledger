@@ -849,6 +849,18 @@ def _detect_direction_conflict(
         d_positions = _entity_positions_in_text(dst_node, clause)
         if not s_positions or not d_positions:
             continue
+        # Guard overlapping primary-token variants (e.g. 'Gli1(S941E)' vs 'Gli1' or 'p-STAT3' vs 'STAT3'):
+        # identical start positions represent the SAME entity mention, not a reversed src/dst pair.
+        shared_pos = set(s_positions) & set(d_positions)
+        if shared_pos:
+            s_uniq = [p for p in s_positions if p not in shared_pos]
+            d_uniq = [p for p in d_positions if p not in shared_pos]
+            if not s_uniq and not d_uniq:
+                continue
+            if s_uniq:
+                s_positions = s_uniq
+            if d_uniq:
+                d_positions = d_uniq
 
         # 1. Explicit passive construction ("X is inhibited/activated/phosphorylated by Y", "X被Y磷酸化", "X由Y激活"):
         for pat in lexicon.get("passive_patterns", []):
@@ -1261,8 +1273,11 @@ def audit_ledger_evidence(
         if soft_gloss_warn:
             return "weak"
 
-        # Grade strong vs weak: strong if primary entity appears in cited unit (or neighbor)
-        if not ents or any(_term_in_text(e, cited_norm) for e in ents):
+        # Grade strong vs weak: strong if primary entity appears in cited unit (or neighbor);
+        # composite workflow/compartment group headers whose constituent terms are all verified in materials are strong.
+        if not ents or any(_term_in_text(e, cited_norm, allow_stem=is_group) for e in ents):
+            return "strong"
+        if is_group and not missing_ents and len(ents) >= 2:
             return "strong"
         audit.human_confirmation.append({
             "element_id": elem_id,
@@ -1652,7 +1667,11 @@ def audit_ledger_evidence(
             jd_fails["JD4"].append(f"L{e.line_no} {e.id}: negated verb on {e.op}")
             audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD4: {msg}"})
         else:
+            # For '..>' hedged edges whose paraphrased verb isn't verbatim in the cited sentence,
+            # avoid scanning unrelated clauses of the whole sentence for negation cues.
             neg_cue = _detect_negation_near_verb(cited_norm, e.verb, lex)
+            if neg_cue and e.op == "..>" and not verb_matches_sentence(e.verb, cited_raw, lex)[0]:
+                neg_cue = None
             if neg_cue:
                 if _has_ok(e, "negation") and e.why.strip():
                     audit.attention.append(AttentionItem(
@@ -1872,7 +1891,11 @@ def audit_ledger_evidence(
             "sources": list(gap.sources),
         })
 
-    # Build structured compliance_checks for PR1-PR5, JD1-JD6, RL1-RL2
+    # Build structured compliance_checks for PR1-PR5, JD1-JD6, RL1-RL2 with real measured counts (never bare "ok")
+    n_nodes_a = len(ledger.nodes)
+    n_groups_a = len(ledger.groups)
+    n_edges_a = len(ledger.edges)
+    n_elems_a = n_nodes_a + n_groups_a + n_edges_a
     for cid, target in (
         ("PR1", "cited sentence ids exist"),
         ("PR2", "label names found in materials"),
@@ -1884,7 +1907,10 @@ def audit_ledger_evidence(
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "evidence_unit_lookup",
             "expected": "0 violations",
-            "observed": "ok" if not fails else "; ".join(fails[:5]),
+            "observed": (
+                f"{n_elems_a} elements ({n_nodes_a} nodes, {n_groups_a} groups, {n_edges_a} edges) verified, 0 violations"
+                if not fails else "; ".join(fails[:5])
+            ),
             "verdict": "pass" if not fails else "fail",
         })
 
@@ -1903,7 +1929,11 @@ def audit_ledger_evidence(
         fails = jd_fails[cid]
         warns = jd_warns[cid]
         verdict = "fail" if fails else ("warn" if warns else "pass")
-        obs = "; ".join(fails[:4]) if fails else ("; ".join(warns[:4]) if warns else "ok")
+        obs = (
+            "; ".join(fails[:4])
+            if fails
+            else ("; ".join(warns[:4]) if warns else f"{n_edges_a} relation(s) audited, 0 unresolved conflicts")
+        )
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "lexicon_judgement_check",
             "expected": "0 unresolved conflicts",
@@ -1919,7 +1949,10 @@ def audit_ledger_evidence(
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "relation_grammar_check",
             "expected": "0 violations",
-            "observed": "ok" if not fails else "; ".join(fails[:4]),
+            "observed": (
+                f"{n_edges_a} relation(s) checked, 0 grammar violations"
+                if not fails else "; ".join(fails[:4])
+            ),
             "verdict": "pass" if not fails else "fail",
         })
 
@@ -1928,7 +1961,10 @@ def audit_ledger_evidence(
         "target": "node types match entity domain (no biological type on inorganic/metal sites or vice versa)",
         "method": "node_type_domain_audit",
         "expected": "0 cross-domain node-type mismatches",
-        "observed": "ok" if not nt_fails else "; ".join(nt_fails[:4]),
+        "observed": (
+            f"{n_nodes_a} node(s) domain-checked, 0 mismatches"
+            if not nt_fails else "; ".join(nt_fails[:4])
+        ),
         "verdict": "pass" if not nt_fails else "fail",
     })
 

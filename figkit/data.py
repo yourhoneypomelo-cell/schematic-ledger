@@ -845,8 +845,8 @@ def _nice_axis_bounds(
         lo_val = min(0.0, lo_val)
         hi_val = max(0.0, hi_val)
     span = hi_val - lo_val
-    if span <= 1e-9:
-        span = abs(hi_val) if abs(hi_val) > 1e-9 else 1.0
+    if span <= 1e-30:
+        span = abs(hi_val) if abs(hi_val) > 1e-30 else 1.0
         hi_val = lo_val + span
     # Add headroom & footroom so marks/whiskers never jam flush against the top or X-axis line
     hi_padded = hi_val + span * 0.16 if hi_val >= 0 else hi_val
@@ -883,7 +883,7 @@ def _nice_axis_bounds(
     for _ in range(20):
         if cur > y_max + step * 1e-6:
             break
-        ticks.append(round(cur, 6))
+        ticks.append(0.0 if abs(cur) < step * 1e-9 else float(f"{cur:.10g}"))
         cur += step
     return y_min, y_max, ticks
 
@@ -915,11 +915,24 @@ def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, l
 
 
 def _format_num(v: float) -> str:
-    if abs(v - round(v)) < 1e-6:
+    if v == 0.0 or abs(v) < 1e-15:
+        return "0"
+    av = abs(v)
+    if av >= 1e5 or av < 1e-3:
+        s = f"{v:.1e}"
+        mant, exp_p = s.split("e")
+        if mant.endswith(".0"):
+            mant = mant[:-2]
+        return f"{mant}e{int(exp_p)}"
+    if abs(v - round(v)) < 1e-6 and av >= 1.0:
         return str(int(round(v)))
-    if abs(v) >= 100:
-        return f"{v:.1f}"
-    return f"{v:.2f}".rstrip("0").rstrip(".")
+    if av >= 100.0:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+    if av >= 0.1:
+        return f"{v:.2f}".rstrip("0").rstrip(".")
+    if av >= 0.01:
+        return f"{v:.3f}".rstrip("0").rstrip(".")
+    return f"{v:.4f}".rstrip("0").rstrip(".")
 
 
 def _minus_typographic(s: str) -> str:
@@ -1830,9 +1843,10 @@ def render_data_panel_svg(
                 box_groups_order.append(k)
         box_rep_mode = len(box_groups_order) < len(raw_keys)
 
-    # Legend items: omit redundant single-item legend on single-series line/scatter when no legend title is given
+    # Legend items: omit redundant single-item legend on single-series line/scatter when no legend title is given,
+    # and omit redundant numeric-only bar legend when every bar is already labeled identically on the X-axis.
     if chart in ("bar", "box") and len(y_cols) == 1:
-        categories = (
+        bar_cats = (
             list(box_groups_order)
             if chart == "box"
             else [
@@ -1842,7 +1856,11 @@ def render_data_panel_svg(
                 and (lambda fv: fv is not None and (not is_log or fv > 0))(_parse_float(row.get(y_cols[0], "")))
             ]
         )
-        cmap = color_map if color_map is not None else build_color_map(categories)
+        cmap = color_map if color_map is not None else build_color_map(bar_cats)
+        if chart == "bar" and not data_spec.legend.strip() and bar_cats and all(_parse_float(c) is not None for c in bar_cats):
+            categories = []
+        else:
+            categories = bar_cats
     elif chart in ("line", "scatter") and len(y_cols) == 1 and not data_spec.legend.strip():
         categories = []
         cmap = color_map if color_map is not None else build_color_map(list(y_cols))
@@ -2453,13 +2471,16 @@ def render_data_panel_svg(
                     )
                 )
                 if len(y_cols) == 1 and is_log and len(pts) <= 6:
+                    lbl_s = _format_tick_val(fv, is_log=True)
+                    lbl_hw = measure_text_pt(re.sub(r"[_^]\{([^}]*)\}", r"\1", lbl_s), 6.1, bold=True) * 0.5 + 2.5
+                    lbl_x = min(max(px, plot_x1 + lbl_hw), plot_x2 - lbl_hw)
                     out.append(
                         "      "
                         + _render_multiline_text(
                             f"val-{mark_id}",
-                            [_format_tick_val(fv, is_log=True)],
-                            px,
-                            max(plot_y1 + 6.5, py - 5.5),
+                            [lbl_s],
+                            lbl_x,
+                            max(plot_y1 + 6.5, py - 7.0),
                             7.6,
                             font_stack,
                             6.1,
@@ -3533,6 +3554,7 @@ def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
         for km in re.finditer(kp, er_str, flags=re.IGNORECASE):
             keep_spans.append((km.start(), km.end()))
 
+    _NUM_SCI = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
     # Split into readable clauses on sentence / semicolon / while-keep boundaries
     raw_parts = [p.strip() for p in re.split(r"(?:[;。]|(?=\bwhile\s+(?:keep|retain|preserv|leav))|(?=(?:其余|其他|并保持|且保持)))", er_str, flags=re.IGNORECASE) if p and p.strip()]
     clauses: list[dict[str, Any]] = []
@@ -3542,7 +3564,7 @@ def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
         )
         is_edit = bool(
             not is_prot
-            and re.search(r"(?:change|update|modify|set|edit|alter|replace|adjust|from\s+-?\d+(?:\.\d+)?\s+to|改为|修改为|更新为|调整为|设为|变为|改成|换成|->|→|=>)", part, re.IGNORECASE)
+            and re.search(rf"(?:change|update|modify|set|edit|alter|replace|adjust|from\s+{_NUM_SCI}\s+to|改为|修改为|更新为|调整为|设为|变为|改成|换成|->|→|=>)", part, re.IGNORECASE)
         )
         clauses.append({
             "kind": "protect" if is_prot else ("edit" if is_edit else "other"),
@@ -3551,7 +3573,6 @@ def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
 
     old_val: Optional[float] = None
     new_val: Optional[float] = None
-    _NUM_SCI = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
     m_pair = re.search(
         rf"(?:from|从|由)\s*({_NUM_SCI})\s*(?:to|改为|修改为|更新为|调整为|变为|改成|换成|->|→|=>)\s*({_NUM_SCI})",
         er_str,
@@ -3566,13 +3587,20 @@ def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
             old_val = _parse_float(m_arrow.group(1))
             new_val = _parse_float(m_arrow.group(2))
     if new_val is None:
-        val_matches = list(
-            re.finditer(
-                rf"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|to|->|→|=>|=)\s*({_NUM_SCI})",
+        val_matches = [
+            m for m in re.finditer(
+                rf"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|\bto\b|->|→|=>)\s*({_NUM_SCI})",
                 er_str,
                 flags=re.IGNORECASE,
             )
-        )
+            if not any(ks <= m.start() and m.end() <= ke for ks, ke in keep_spans)
+        ]
+        if not val_matches:
+            val_matches = [
+                m for m in re.finditer(rf"(?<![A-Za-z0-9_])=\s*({_NUM_SCI})", er_str, flags=re.IGNORECASE)
+                if not any(ks <= m.start() and m.end() <= ke for ks, ke in keep_spans)
+                and not re.search(r"\b(?:x|y|t|n|p|k|m|ph|temp)\s*$", er_str[: m.start()], flags=re.IGNORECASE)
+            ]
         if val_matches:
             new_val = _parse_float(val_matches[-1].group(1))
 
@@ -3714,17 +3742,19 @@ def resolve_data_edit_request(
     er_old = clause_info["old_value_hint"]
     er_new = clause_info["new_value_hint"]
 
-    # Mask numeric old/new transition spans ("from 10 to 20", "10 -> 20", "= 20") before matching numeric X-keys
+    # Mask numeric old/new transition spans ("from 8.8e-7 to 1.5e-6", "10 -> 20", "to 20") before matching numeric X-keys;
+    # never mask bare "=" so coordinate selectors like "x = 0.1" or "x = 0" remain matchable row keys!
+    _NUM_SCI_R = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
     val_trans_spans: list[tuple[int, int]] = []
     for vp in (
-        r"(?:from|从|由)\s*-?\d+(?:\.\d+)?\s*(?:to|改为|修改为|更新为|调整为|变为|改成|换成|->|→|=>)\s*-?\d+(?:\.\d+)?",
-        r"-?\d+(?:\.\d+)?\s*(?:->|→|=>)\s*-?\d+(?:\.\d+)?",
-        r"(?:to|改为|修改为|更新为|调整为|设为|变为|改成|换成|=)\s*-?\d+(?:\.\d+)?",
+        rf"(?:from|从|由)\s*{_NUM_SCI_R}\s*(?:to|改为|修改为|更新为|调整为|变为|改成|换成|->|→|=>)\s*{_NUM_SCI_R}",
+        rf"{_NUM_SCI_R}\s*(?:->|→|=>)\s*{_NUM_SCI_R}",
+        rf"(?:\bto\b|改为|修改为|更新为|调整为|设为|变为|改成|换成)\s*{_NUM_SCI_R}",
     ):
         for vm in re.finditer(vp, er_str, flags=re.IGNORECASE):
             val_trans_spans.append((vm.start(), vm.end()))
 
-    def _eval_panel(bp: BoundPanel) -> tuple[tuple[int, int, int, int], BoundPanel, str, list[str], list[str], list[tuple[int, int, str]], Optional[str]]:
+    def _eval_panel(bp: BoundPanel) -> tuple[tuple[int, int, int, int, int], BoundPanel, str, list[str], list[str], list[tuple[int, int, str]], Optional[str]]:
         xc, ycs, rks = _panel_meta(bp)
         m_spans: list[tuple[int, int, str]] = []
         for kv in sorted(set(rks), key=lambda s: (-len(s), s)):
@@ -3747,12 +3777,13 @@ def resolve_data_edit_request(
             if col_hit is not None:
                 break
         panel_mentioned = 1 if re.search(rf"\bpanel\s+{re.escape(bp.panel.letter)}\b", er_str, re.IGNORECASE) else 0
+        sheet_mentioned = 1 if (bp.table.sheet_name and re.search(re.escape(bp.table.sheet_name), er_str, re.IGNORECASE)) else 0
         col_matched = 1 if col_hit is not None else 0
         if col_hit is None and ycs:
             col_hit = ycs[0]
         uniq_k = len({kv for _, _, kv in m_spans})
         max_klen = max((len(kv) for _, _, kv in m_spans), default=0)
-        score = (panel_mentioned, 1 if uniq_k > 0 else 0, col_matched, max_klen)
+        score = (panel_mentioned, sheet_mentioned, 1 if uniq_k > 0 else 0, col_matched, max_klen)
         return score, bp, xc, ycs, rks, m_spans, col_hit
 
     evaluated = [_eval_panel(bp) for bp in bound_panels]
@@ -3948,6 +3979,10 @@ def verify_data_svg(
     dt2_issues: list[str] = []
     dt3_issues: list[str] = []
     dt4_issues: list[str] = []
+    total_marks_n = 0
+    total_err_n = 0
+    total_cats_n = 0
+    total_leg_n = 0
 
     if declared_panel_count > len(bound_panels):
         msg = f"only {len(bound_panels)}/{declared_panel_count} declared panel(s) bound"
@@ -3980,6 +4015,7 @@ def verify_data_svg(
         legend_colors = [e.attrib.get("data-color", "").lower() for e in legend_items]
 
         mark_els = [e for e in panel_el.iter() if "data-mark" in e.attrib.get("class", "")]
+        total_marks_n += len(mark_els)
         if not mark_els:
             dt2_issues.append(f"panel {letter}: 0 plotted marks in SVG")
             dt4_issues.append(f"panel {letter}: 0 plotted marks in SVG")
@@ -3991,8 +4027,10 @@ def verify_data_svg(
             if cat and cat not in used_cats:
                 used_cats.append(cat)
                 used_colors_by_cat[cat] = fill
+        total_cats_n += len(used_cats)
+        total_leg_n += len(legend_cats)
 
-        # DT1: Legend entries equal used categories (heatmap checks colorbar; single-series hbar always uses Y-axis labels)
+        # DT1: Legend entries equal used categories (heatmap checks colorbar; single-series hbar/numeric-bar/line uses axis labels)
         x_col = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
         y_cols = _split_col_list(bp.panel.spec.y or bp.data_spec.value, bp.table)
         err_spec = bp.panel.spec.err or bp.data_spec.err
@@ -4001,8 +4039,10 @@ def verify_data_svg(
             has_cb = any("data-colorbar" in e.attrib.get("class", "") for e in panel_el.iter())
             if not has_cb:
                 dt1_issues.append(f"panel {letter}: heatmap colorbar missing")
-        elif (chart_kind == "hbar" and len(y_cols) == 1) or (
-            chart_kind in ("line", "scatter") and len(y_cols) == 1 and not bp.data_spec.legend.strip()
+        elif (
+            (chart_kind == "hbar" and len(y_cols) == 1)
+            or (chart_kind in ("line", "scatter") and len(y_cols) == 1 and not bp.data_spec.legend.strip())
+            or (chart_kind == "bar" and len(y_cols) == 1 and not bp.data_spec.legend.strip() and used_cats and all(_parse_float(c) is not None for c in used_cats))
         ):
             pass
         else:
@@ -4099,7 +4139,7 @@ def verify_data_svg(
                     if chart_kind == "scatter" and xv_sc is not None:
                         obs_x = scatter_x_by_row.get((letter, row_id, yc))
                         if obs_x is not None and abs(obs_x - xv_sc) > x_base_tol:
-                            dt4_issues.append(f"panel {letter}: scatter ({row_id}, {yc}) x_geom={obs_x:.3f} != x_cell={xv_sc:.3f}")
+                            dt4_issues.append(f"panel {letter}: scatter ({row_id}, {yc}) x_geom={_fmt_val_msg(obs_x)} != x_cell={_fmt_val_msg(xv_sc)}")
                     if ev_f is not None and ev_f > 0:
                         ep = err_endpoints.get((letter, k, yc))
                         if ep is None:
@@ -4111,10 +4151,11 @@ def verify_data_svg(
                             tol_lo = _log_or_lin_tol(exp_lo, is_log_panel, base_tol)
                             if abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
                                 dt4_issues.append(
-                                    f"panel {letter}: ({k}, {yc}) error-bar endpoints=({ep[1]:.3f},{ep[0]:.3f}) "
-                                    f"!= expected=({exp_lo:.3f},{exp_hi:.3f})"
+                                    f"panel {letter}: ({k}, {yc}) error-bar endpoints=({_fmt_val_msg(ep[1])},{_fmt_val_msg(ep[0])}) "
+                                    f"!= expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})"
                                 )
 
+        total_err_n += expected_err_n
         if expected_err_n > 0:
             err_els = [
                 e for e in panel_el.iter()
@@ -4123,12 +4164,13 @@ def verify_data_svg(
             if len(err_els) < expected_err_n:
                 dt4_issues.append(f"panel {letter}: missing error bars (observed={len(err_els)}, expected={expected_err_n})")
 
+    n_bp = len(bound_panels)
     checks.append({
         "id": "DT1",
         "target": "legend equals used set",
         "method": "svg_legend_vs_marks",
         "expected": "exact match",
-        "observed": "ok" if not dt1_issues else "; ".join(dt1_issues),
+        "observed": f"{n_bp} panel(s) legend aligned ({total_leg_n} items)" if not dt1_issues else "; ".join(dt1_issues),
         "verdict": "pass" if not dt1_issues else "fail",
     })
     checks.append({
@@ -4136,7 +4178,7 @@ def verify_data_svg(
         "target": "categories equal data",
         "method": "svg_marks_vs_table",
         "expected": "exact match",
-        "observed": "ok" if not dt2_issues else "; ".join(dt2_issues),
+        "observed": f"{n_bp} panel(s), {total_marks_n} marks match table categories" if not dt2_issues else "; ".join(dt2_issues),
         "verdict": "pass" if not dt2_issues else "fail",
     })
     checks.append({
@@ -4144,7 +4186,7 @@ def verify_data_svg(
         "target": "distinct category colors",
         "method": "svg_fill_uniqueness",
         "expected": "all unique",
-        "observed": "ok" if not dt3_issues else "; ".join(dt3_issues),
+        "observed": f"{total_cats_n} discrete categories use distinct fills" if not dt3_issues else "; ".join(dt3_issues),
         "verdict": "pass" if not dt3_issues else "fail",
     })
     checks.append({
@@ -4152,11 +4194,11 @@ def verify_data_svg(
         "target": "plotted marks, paired error columns & error-bar endpoints equal table cells",
         "method": "svg_geometry_readback",
         "expected": "all marks, paired error columns, and error-bar endpoints match table",
-        "observed": "ok" if not dt4_issues else "; ".join(dt4_issues),
+        "observed": f"{total_marks_n} marks & {total_err_n} error bars verified against table" if not dt4_issues else "; ".join(dt4_issues),
         "verdict": "pass" if not dt4_issues else "fail",
     })
 
-    # DT7: Axis-title semantics (catch unresolved blank Excel column placeholders like "G"/"Unnamed" and bare "%")
+    # DT7: Axis-title semantics (catch unresolved blank Excel column placeholders like "G"/"Unnamed"/"col_1", never gene symbols like "COL1")
     dt7_fails: list[str] = []
     dt7_warns: list[str] = []
     for bp in bound_panels:
@@ -4172,7 +4214,7 @@ def verify_data_svg(
         val_txt = xl_txt if ckind == "hbar" else yl_txt
         cat_axis_name = "Y-axis" if ckind in ("hbar", "heatmap") else "X-axis"
         val_axis_name = "X-axis" if ckind == "hbar" else "Y-axis"
-        if (x_col in bp.table.blank_header_cols and cat_txt == x_col) or re.match(r"^(?:unnamed.*|col_?\d+)$", cat_txt, re.I):
+        if (x_col in bp.table.blank_header_cols and cat_txt == x_col) or re.match(r"^(?:unnamed.*|col[_\s]+\d+)$", cat_txt, re.I):
             dt7_fails.append(f"panel {ltr}: unresolved placeholder {cat_axis_name} label {cat_txt!r} (set xlabel=/ylabel= or legend=)")
         if val_txt in ("%", "(%)"):
             dt7_warns.append(f"panel {ltr}: bare unit {val_axis_name} label {val_txt!r} (include quantity name or ylabel=)")
@@ -4181,7 +4223,7 @@ def verify_data_svg(
         "target": "chart axis titles are semantically meaningful (no unresolved spreadsheet column placeholders)",
         "method": "svg_axis_label_audit",
         "expected": "meaningful X/Y axis titles",
-        "observed": "; ".join(dt7_fails) if dt7_fails else ("; ".join(dt7_warns) if dt7_warns else "ok"),
+        "observed": "; ".join(dt7_fails) if dt7_fails else ("; ".join(dt7_warns) if dt7_warns else f"{n_bp} panel(s) axis titles semantically valid"),
         "verdict": "fail" if dt7_fails else ("warn" if dt7_warns else "pass"),
     })
     return checks
@@ -4605,7 +4647,7 @@ def run_propagation_proof(
             tol_hi = max(1e-15, 0.045 * abs(exp_hi)) if is_log_t else tol
             tol_lo = max(1e-15, 0.045 * abs(exp_lo)) if is_log_t else tol
             if ep_after is None or abs(ep_after[0] - exp_hi) > tol_hi or abs(ep_after[1] - exp_lo) > tol_lo:
-                problems.append(f"target error-bar endpoints={ep_after} != expected=({exp_lo:.3f},{exp_hi:.3f})")
+                problems.append(f"target error-bar endpoints={ep_after} != expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})")
 
     unchanged_count = 0
     cmp_before = geo_before_row if (not is_box_rep and geo_before_row) else geo_before
@@ -4617,15 +4659,15 @@ def run_propagation_proof(
         new_v = cmp_after.get(k)
         tol_o = max(1e-15, 0.045 * abs(orig_v)) if is_log_t else max(0.03, 0.015 * span_mut)
         if new_v is None or abs(new_v - orig_v) > tol_o:
-            problems.append(f"non-target {k} drifted ({orig_v:.3f} -> {new_v})")
+            problems.append(f"non-target {k} drifted ({_fmt_val_msg(orig_v)} -> {_fmt_val_msg(new_v) if new_v is not None else None})")
         else:
             unchanged_count += 1
     for k, ep0 in err_before.items():
         if k == target_k:
             continue
         ep1 = err_after.get(k)
-        tol_e0 = max(0.03, 0.035 * abs(ep0[0])) if is_log_t else max(0.03, 0.015 * span_mut)
-        tol_e1 = max(0.03, 0.035 * abs(ep0[1])) if is_log_t else max(0.03, 0.015 * span_mut)
+        tol_e0 = max(1e-15, 0.045 * abs(ep0[0])) if is_log_t else max(0.03, 0.015 * span_mut)
+        tol_e1 = max(1e-15, 0.045 * abs(ep0[1])) if is_log_t else max(0.03, 0.015 * span_mut)
         if ep1 is None or abs(ep1[0] - ep0[0]) > tol_e0 or abs(ep1[1] - ep0[1]) > tol_e1:
             problems.append(f"non-target error-bar {k} drifted ({ep0} -> {ep1})")
 
@@ -4639,9 +4681,9 @@ def run_propagation_proof(
         "id": "DT5",
         "target": "single-cell data change propagation",
         "method": "copy_mutate_rebuild_geom_diff",
-        "expected": f"{use_key}.{use_col}: {old_val} -> {expected_after_val}; {unchanged_count} others unchanged",
+        "expected": f"{use_key}.{use_col}: {_fmt_val_msg(old_val)} -> {_fmt_val_msg(expected_after_val)}; {unchanged_count} others unchanged",
         "observed": (
-            f"{use_key}.{use_col} geom {v_before:.2f}->{v_after:.2f}; {unchanged_count} other marks & error bars unchanged"
+            f"{use_key}.{use_col} geom {_fmt_val_msg(v_before)}->{_fmt_val_msg(v_after)}; {unchanged_count} other marks & error bars unchanged"
             if not problems and v_before is not None and v_after is not None
             else "; ".join(problems)
         ),

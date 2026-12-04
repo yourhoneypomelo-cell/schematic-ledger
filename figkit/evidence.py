@@ -22,6 +22,7 @@ _GREEK_MAP = {
     "β": "beta",
     "γ": "gamma",
     "δ": "delta",
+    "Δ": "delta",
     "ε": "epsilon",
     "ɛ": "epsilon",
     "μ": "u",
@@ -31,15 +32,35 @@ _GREEK_MAP = {
     "λ": "lambda",
     "ω": "omega",
     "‰": "per mille",
+    "℃": "°c",
     "°": "",
     "−": "-",
     "–": "-",
     "—": "-",
     "×": "x",
+    "⁰": "0",
+    "¹": "1",
     "²": "2",
     "³": "3",
-    "¹": "1",
+    "⁴": "4",
+    "⁵": "5",
+    "⁶": "6",
+    "⁷": "7",
+    "⁸": "8",
+    "⁹": "9",
+    "₀": "0",
+    "₁": "1",
+    "₂": "2",
+    "₃": "3",
+    "₄": "4",
+    "₅": "5",
+    "₆": "6",
+    "₇": "7",
+    "₈": "8",
+    "₉": "9",
     "⁻": "-",
+    "⁺": "+",
+    "ₓ": "x",
 }
 
 # Benign structural/connector words allowed inside formatted schematic labels without requiring verbatim match
@@ -210,7 +231,7 @@ def _extract_label_entities_typed(label: str, aka: str = "") -> list[tuple[str, 
     # Strip explicit markup _{} ^{} and fold multipliers like 2.84x / 2.84-fold (audited by PR3)
     combined = re.sub(r"[_^]\{([^}]+)\}", r"\1", combined)
     combined = re.sub(r"(?<![A-Za-z])\d+(?:\.\d+)?(?:x|×|-fold)\b", " ", combined, flags=re.IGNORECASE)
-    tokens = re.findall(r"[A-Za-z0-9αβγδεμχ\u4e00-\u9fff][A-Za-z0-9αβγδεμχ\u4e00-\u9fff\-/+*]*", combined)
+    tokens = re.findall(r"[A-Za-z0-9αβγδεμχκλωΔ\u4e00-\u9fff][A-Za-z0-9αβγδεμχκλωΔ\u4e00-\u9fff\-/+*]*", combined)
     ents: list[tuple[str, bool]] = []
     seen: dict[str, int] = {}
     for tok in tokens:
@@ -266,10 +287,16 @@ def _term_in_text(term_norm: str, hay_norm: str, *, allow_stem: bool = True) -> 
 
 
 def _extract_numbers(text: str) -> list[str]:
-    """Extract standalone quantitative numbers (ignoring embedded formula/gene digits like CH3, H3K9, S655, Fig. 1)."""
-    # Strip citations like Fig. 1, Table 1, p3, S655, H3K9me2, CH3NH3PbI3, Ti3C2, AMPKα2, CDH1, PHF2
+    """Extract standalone quantitative numbers (ignoring embedded formula/gene digits like CH3, H3K9, ERK1/2, 2-BP, cm^-2, Fig. 1)."""
+    # Strip citations, unit exponents, isoform slashes, and chemical locants before extracting quantities
     cleaned = re.sub(r"\b(?:Fig\.?|Figs\.?|Figure|Table|Panel|Step)\s*\d+[a-z]?\b", " ", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"[A-Za-zαβγμ][A-Za-z0-9αβγμ]*\d+[A-Za-z0-9]*", " ", cleaned)
+    # Strip unit exponents like cm^{-2}, cm^-2, mL^{-1}, s^{-1}, g^{-1}, m^{-2}, 10^{-3} exponent digits (keep mantissa/base if standalone)
+    cleaned = re.sub(r"\b(?:cm|mm|nm|um|μm|m|L|mL|uL|μL|g|mg|ug|μg|mol|mmol|s|min|h|hr|K|V|A|W|Hz)\s*(?:\^\{?[−\-+]?\d+\}?|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[−\-]\d+)\b", " ", cleaned)
+    cleaned = re.sub(r"\^\{[−\-+]?\d+\}", " ", cleaned)
+    # Strip isoform slashes & hyphenated chemical locants (ERK1/2, 4EBP1/2, STAT5A/B, 2-BP, 4-HNE, 5-FU)
+    cleaned = re.sub(r"\b[A-Za-zαβγμ][A-Za-z0-9αβγμ]*\d+/\d+[A-Za-z0-9]*\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d+[A-Za-z]?-[A-Z][A-Za-z0-9]*\b", " ", cleaned)
+    cleaned = re.sub(r"[A-Za-zαβγμκλωΔ][A-Za-z0-9αβγμκλωΔ]*[\d₀₁₂₃₄₅₆₇₈₉]+[A-Za-z0-9]*", " ", cleaned)
     cleaned = re.sub(r"\bcm\s*[-−]?\s*[23]\b", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:min|s|h|L|m)\s*[-−]\s*1\b", " ", cleaned, flags=re.IGNORECASE)
     # Normalize fold-change suffixes (2.84x -> 2.84) so PR3 audits the numeric value
@@ -319,16 +346,25 @@ def _extract_units(text: str) -> list[str]:
     return found
 
 
-def _unit_in_text(unit_norm: str, hay_norm: str) -> bool:
-    if unit_norm in hay_norm:
+def _unit_in_text(unit_norm: str, hay_norm: str, *, hay_raw: str = "") -> bool:
+    """Verify unit occurrence with letter-boundary protection so 'uM' never matches inside 'human' or 'tumor'."""
+    if not unit_norm:
         return True
-    compact = unit_norm.replace(" ", "").replace("-", "")
-    if compact in hay_norm.replace(" ", "").replace("-", ""):
-        return True
+    if unit_norm == "%":
+        return "%" in hay_norm
     if unit_norm == "wtper mille" and ("wt‰" in hay_norm or "wt per mille" in hay_norm or "per mille" in hay_norm):
         return True
-    if unit_norm in ("c", "°c") and ("°c" in hay_norm or " c" in hay_norm or "celsius" in hay_norm):
+    if unit_norm in ("c", "°c") and ("°c" in hay_norm or "℃" in hay_raw or re.search(r"(?:\d\s*|deg\s*)c(?![a-z])", hay_norm) or "celsius" in hay_norm):
         return True
+    # Letter-bounded match allows "10uM", "10 uM", "(uM)" while rejecting "human"/"tumor"/"sum"
+    pat_b = rf"(?<![a-z]){re.escape(unit_norm)}(?![a-z])"
+    if re.search(pat_b, hay_norm):
+        return True
+    compact = unit_norm.replace(" ", "").replace("-", "")
+    if len(compact) >= 2:
+        hay_c = re.sub(r"(\d|[a-z])\s*[-−]\s*(\d)", r"\1\2", hay_norm)
+        if re.search(rf"(?<![a-z]){re.escape(compact)}(?![a-z])", hay_c):
+            return True
     return False
 
 
@@ -349,40 +385,86 @@ def _stem_root(word: str) -> str:
     return w
 
 
+_IRREGULAR_VERB_FAMILIES: tuple[tuple[str, ...], ...] = (
+    ("bind", "binds", "binding", "bound"),
+    ("drive", "drives", "driving", "drove", "driven"),
+    ("lead", "leads", "leading", "led"),
+    ("feed", "feeds", "feeding", "fed"),
+    ("oxidiz", "oxidat"),
+    ("catalyz", "catalyt", "catalys"),
+    ("synthesiz", "synthes"),
+    ("adsorb", "adsorpt"),
+    ("cleav", "cleavage"),
+    ("scaveng", "scavenging"),
+    ("degrad", "degradation"),
+    ("repress", "repression"),
+    ("suppress", "suppression"),
+    ("inhibit", "inhibition"),
+    ("activat", "activation"),
+)
+
+
+def _word_starts_in_text(prefix: str, sn: str) -> bool:
+    """Match a word/stem ONLY at a leading letter boundary so 'activat' never matches 'inactivates'."""
+    if not prefix:
+        return False
+    if prefix.isascii():
+        return bool(re.search(rf"(?<![a-z]){re.escape(prefix)}", sn))
+    return prefix in sn
+
+
 def verb_matches_sentence(verb: str, sentence: str, lexicon: dict[str, Any]) -> tuple[bool, str]:
-    """Check if `verb` matches `sentence` verbatim OR via morphological stem/lemma family (JD1)."""
+    """Check if `verb` matches `sentence` verbatim OR via boundary-safe morphological stem/lemma family (JD1)."""
     if not verb.strip():
         return False, ""
     vn = normalize_text(verb)
     sn = normalize_text(sentence)
 
-    # 1. Verbatim substring match
-    if vn in sn:
+    # 1. Verbatim match (with leading letter boundary for ASCII so 'activates' never matches 'inactivates'!)
+    if vn.isascii():
+        if re.search(rf"(?<![a-z]){re.escape(vn)}(?![a-z])", sn):
+            return True, vn
+    elif vn in sn:
         return True, vn
 
-    # 2. Stem / morphological root match on each word of verb phrase (e.g. "activates" <-> "activation")
-    v_words = [w for w in re.findall(r"[a-z0-9\u4e00-\u9fff]+", vn) if len(w) >= 3 and w not in ("the", "and", "may", "can")]
+    # 2. Stem / morphological root / irregular-lemma match on each word of verb phrase
+    v_words = [
+        w
+        for w in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", vn)
+        if (len(w) >= 3 if w.isascii() else len(w) >= 2) and w not in ("the", "and", "may", "can", "for", "with", "into", "from")
+    ]
     if v_words:
         all_hit = True
         matched_parts: list[str] = []
         for vw in v_words:
             root = _stem_root(vw)
-            if vw in sn or (len(root) >= 4 and root in sn):
+            if _word_starts_in_text(vw, sn) or (len(root) >= 4 and _word_starts_in_text(root, sn)):
                 matched_parts.append(root)
-            else:
-                # Check if verb & sentence share a polarity stem family (e.g. "inhibits" vs "inhibited")
-                found_stem = False
+                continue
+            found_stem = False
+            # Irregular / morphological lemma families (bind/bound, drive/drove, oxidiz/oxidat, etc.)
+            for fam in _IRREGULAR_VERB_FAMILIES:
+                if any(vw.startswith(f) or f.startswith(vw) for f in fam):
+                    hit_f = next((f for f in fam if _word_starts_in_text(f, sn)), None)
+                    if hit_f:
+                        matched_parts.append(hit_f)
+                        found_stem = True
+                        break
+            if not found_stem:
+                # Polarity stem families (allow len>=2 for CJK stems, len>=4 for ASCII with leading boundary)
                 for stems in lexicon.get("polarity_stems", {}).values():
                     for st in stems:
-                        if len(st) >= 4 and vw.startswith(st) and st in sn:
-                            matched_parts.append(st)
+                        stn = normalize_text(st)
+                        min_len = 4 if stn.isascii() else 2
+                        if len(stn) >= min_len and (vw.startswith(stn) or (not stn.isascii() and stn in vw)) and _word_starts_in_text(stn, sn):
+                            matched_parts.append(stn)
                             found_stem = True
                             break
                     if found_stem:
                         break
-                if not found_stem:
-                    all_hit = False
-                    break
+            if not found_stem:
+                all_hit = False
+                break
         if all_hit and matched_parts:
             return True, " ".join(matched_parts)
 
@@ -395,17 +477,23 @@ def classify_verb_polarity(verb: str, lexicon: dict[str, Any]) -> set[str]:
     if not vn:
         return set()
     classes: set[str] = set()
+    v_toks = re.findall(r"[a-z0-9\-]+|[\u4e00-\u9fff]+", vn)
     for cls, stems in lexicon.get("polarity_stems", {}).items():
         for st in stems:
             stn = normalize_text(st)
             if not stn:
                 continue
             if " " in stn:
+                if re.search(rf"(?<![a-z]){re.escape(stn)}(?![a-z])", vn) if stn.isascii() else (stn in vn):
+                    classes.add(cls)
+                    break
+            elif not stn.isascii():
+                # CJK substring match catches compound verbs like "诱导降解", "显著抑制", "促进激活"
                 if stn in vn:
                     classes.add(cls)
                     break
             else:
-                if any(w.startswith(stn) or w == stn for w in re.findall(r"[a-z0-9\u4e00-\u9fff\-]+", vn)):
+                if any(w.startswith(stn) or w == stn for w in v_toks if w.isascii()):
                     classes.add(cls)
                     break
     return classes
@@ -442,7 +530,8 @@ _DIRECT_MECH_VERB_RE = re.compile(
 
 _STRONG_GENETIC_LOF_RE = re.compile(
     r"(?:\b(?:knockout|knock-?out|knockdown|knock-?down|deplet\w*|delet\w*|deficien\w*|genetic\s+silenc\w*|gene\s+silenc\w*|ablat\w*|"
-    r"loss\s+of|absence\s+of|lack\s+of|shrna|sirna|crispr|dko|ko|kd|null|dominant-negative)\b|敲除|敲低|缺失|耗竭|基因沉默)",
+    r"loss\s+of|absence\s+of|lack\s+of|shrna|sirna|crispri|crispr[- /]?cas9|dko|tko|ko|kd|null|dominant-negative|"
+    r"sh[a-z][a-z0-9]{1,12}|si[a-z][a-z0-9]{1,12})\b|敲除|敲低|缺失|耗竭|基因沉默)",
     re.IGNORECASE,
 )
 
@@ -496,7 +585,7 @@ def _detect_perturbation_kind(
     lexicon: dict[str, Any],
     src_node: Optional[NodeSpec] = None,
 ) -> Optional[str]:
-    """Return 'loss', 'gain', or None. When `src_node` is provided, requires the cue to sit near `src_node`'s primary name."""
+    """Return 'loss', 'gain', or None using nearest cue distance to `src_node` (handles GOF rescue in KO background)."""
     src_tokens: list[str] = []
     if src_node is not None:
         primary_label = re.sub(r"\([^)]*\)", " ", src_node.label).strip() or src_node.label
@@ -511,74 +600,172 @@ def _detect_perturbation_kind(
             src_positions.append(idx)
             start = idx + max(1, len(tok))
 
-    def _cue_near_src(cue_norm: str) -> bool:
+    def _nearest_cue_dist(cue_norm: str) -> Optional[int]:
         if not cue_norm:
-            return False
-        if cue_norm.isascii() and len(cue_norm) <= 4 and " " not in cue_norm:
+            return None
+        # Never let generic "crispr" match "crispra" (CRISPR activation = gain-of-function!)
+        if cue_norm == "crispr":
+            hits = [m.start() for m in re.finditer(r"(?<![a-z0-9])crispr(?:i|[- /]?cas9)?(?![a-z0-9])", sentence_norm)]
+        elif cue_norm.isascii() and len(cue_norm) <= 4 and " " not in cue_norm:
             hits = [m.start() for m in re.finditer(rf"(?<![a-z0-9]){re.escape(cue_norm)}(?![a-z0-9])", sentence_norm)]
-            if not hits:
-                return False
-            if not src_positions:
-                return True
-            return any(abs(pos - sp) <= 85 for pos in hits for sp in src_positions)
-        pos = sentence_norm.find(cue_norm)
-        if pos < 0:
-            return False
+        elif cue_norm.isascii():
+            hits = [m.start() for m in re.finditer(rf"(?<![a-z0-9]){re.escape(cue_norm)}(?![a-z0-9])", sentence_norm)]
+        else:
+            hits = []
+            pos = sentence_norm.find(cue_norm)
+            while pos >= 0:
+                hits.append(pos)
+                pos = sentence_norm.find(cue_norm, pos + max(1, len(cue_norm)))
+        if not hits:
+            return None
         if not src_positions:
-            return True
-        while pos >= 0:
-            if any(abs(pos - sp) <= 85 for sp in src_positions):
-                return True
-            pos = sentence_norm.find(cue_norm, pos + max(1, len(cue_norm)))
-        return False
+            return min(hits)
+        dists = [abs(pos - sp) for pos in hits for sp in src_positions if abs(pos - sp) <= 85]
+        return min(dists) if dists else None
 
+    loss_dists: list[int] = []
     for cue in lexicon.get("perturbation_loss_cues", []):
-        if _cue_near_src(normalize_text(cue)):
-            return "loss"
+        d = _nearest_cue_dist(normalize_text(cue))
+        if d is not None:
+            loss_dists.append(d)
+    # Recognize sh<Gene>/si<Gene> RNAi shorthand (e.g. sh4ebp1/2, sigpx4) as loss cues
+    for m_rnai in re.finditer(r"(?<![a-z0-9])(?:sh|si)[a-z0-9]{2,12}(?![a-z0-9])", sentence_norm):
+        if m_rnai.group(0) in ("signal", "signals", "signaling", "similar", "single", "simple", "sites", "site", "shift", "short", "shown", "shows", "show", "shuttle", "share", "sharp", "shape", "sheet", "shell", "shock", "silencing", "silence", "silenced", "size", "side"):
+            continue
+        pos_r = m_rnai.start()
+        if not src_positions:
+            loss_dists.append(pos_r)
+        else:
+            ds = [abs(pos_r - sp) for sp in src_positions if abs(pos_r - sp) <= 85]
+            if ds:
+                loss_dists.append(min(ds))
+
+    gain_dists: list[int] = []
     for cue in lexicon.get("perturbation_gain_cues", []):
-        if _cue_near_src(normalize_text(cue)):
-            return "gain"
+        d = _nearest_cue_dist(normalize_text(cue))
+        if d is not None:
+            gain_dists.append(d)
+
+    if gain_dists and loss_dists:
+        return "gain" if min(gain_dists) < min(loss_dists) else "loss"
+    if loss_dists:
+        return "loss"
+    if gain_dists:
+        return "gain"
     return None
+
+
+_PASSIVE_NEG_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|does|did|do|can|could|will|would|may|might)?\s*"
+    r"(?:not|never|no\s+longer)\s+(?:[a-z]+\s+){0,2}"
+    r"(?:inhibit|activat|regulat|phosphorylat|bind|induc|promot|suppress|block|affect|requir|caus|driv|trigger|enhanc|reduc|degrad|cleav|palmitoylat)\w*",
+    re.IGNORECASE,
+)
 
 
 def _detect_negation_near_verb(sentence_norm: str, verb_norm: str, lexicon: dict[str, Any]) -> Optional[str]:
-    """Check if a negation cue stands within ~60 chars of the trigger word in sentence_norm."""
-    pos = sentence_norm.find(_stem_root(verb_norm)) if verb_norm else -1
-    window = sentence_norm[max(0, pos - 60) : pos + 60] if pos >= 0 else sentence_norm
+    """Check pre-verb negation cues and passive negations near the trigger verb (avoiding post-verb 'without affecting Y' and emphatic 'not only')."""
+    # Mask non-negating emphatic idioms ("not only enhances", "not merely", "不仅促进") before negation scanning
+    clean_sent = re.sub(r"\bnot\s+(?:only|merely|just|solely)\b", "emphatically", sentence_norm)
+    clean_sent = re.sub(r"(?:不仅|不只|不但|不止)", "emphatically", clean_sent)
+    vn = normalize_text(verb_norm)
+    root = _stem_root(vn.split()[0]) if vn else ""
+    pos = -1
+    if root:
+        if root.isascii():
+            m = re.search(rf"(?<![a-z]){re.escape(root)}", clean_sent)
+            pos = m.start() if m else -1
+        else:
+            pos = clean_sent.find(root)
+    # Pre-verb focused window so "activates X without affecting Y" never poisons "activates"
+    window = clean_sent[max(0, pos - 55) : pos + 14] if pos >= 0 else clean_sent
     for cue in lexicon.get("negation_cues", []):
-        cn = normalize_text(cue)
-        if re.search(rf"(?<!\w){re.escape(cn)}(?!\w)" if cn.isascii() else re.escape(cn), window):
-            return cue
-    return None
-
-
-def _detect_hedge(sentence_norm: str, lexicon: dict[str, Any], verb_norm: str = "") -> Optional[str]:
-    """Detect epistemic hedge cues near the trigger verb (75-char window when verb located)."""
-    pos = sentence_norm.find(_stem_root(verb_norm)) if verb_norm else -1
-    window = sentence_norm[max(0, pos - 75) : pos + 75] if pos >= 0 else sentence_norm
-    for cue in lexicon.get("hedge_cues", []):
         cn = normalize_text(cue)
         if not cn:
             continue
         if cn.isascii():
-            if re.search(rf"(?<!\w){re.escape(cn)}", window):
-                return cue.strip()
+            if re.search(rf"(?<!\w){re.escape(cn)}(?!\w)", window):
+                return cue
         elif cn in window:
-            return cue.strip()
+            return cue
+    mp = _PASSIVE_NEG_RE.search(clean_sent[max(0, pos - 45) : pos + 35] if pos >= 0 else clean_sent)
+    if mp:
+        return mp.group(0).strip()
     return None
 
 
-def _entity_pos_in_sentence(node: Optional[NodeSpec], sentence_norm: str) -> int:
+def _detect_hedge(sentence_norm: str, lexicon: dict[str, Any], verb_norm: str = "") -> Optional[str]:
+    """Detect epistemic hedge cues near the trigger verb with trailing word boundaries (never matching 'May 2024' or 'inferior')."""
+    vn = normalize_text(verb_norm)
+    root = _stem_root(vn.split()[0]) if vn else ""
+    pos = -1
+    if root:
+        if root.isascii():
+            m = re.search(rf"(?<![a-z]){re.escape(root)}", sentence_norm)
+            pos = m.start() if m else -1
+        else:
+            pos = sentence_norm.find(root)
+    window = sentence_norm[max(0, pos - 75) : pos + 75] if pos >= 0 else sentence_norm
+    for cue in lexicon.get("hedge_cues", []):
+        cn = normalize_text(cue).strip()
+        if not cn:
+            continue
+        if cn.isascii():
+            # Allow stem-prefix cues like "speculat" to match "speculate/speculative", while requiring exact word end on short words ("may", "infer")
+            if cn == "may":
+                for mm in re.finditer(r"(?<!\w)may(?!\w)", window):
+                    after = window[mm.end() : mm.end() + 12]
+                    # Skip calendar dates ("May 2024", "May 15")
+                    if re.match(r"^\s+\d{1,4}\b", after):
+                        continue
+                    return "may"
+            elif cn in ("speculat",):
+                if re.search(rf"(?<!\w){re.escape(cn)}[a-z]*(?!\w)", window):
+                    return cn
+            elif re.search(rf"(?<!\w){re.escape(cn)}(?!\w)", window):
+                return cn
+        elif cn in window:
+            return cn
+    return None
+
+
+def _entity_positions_in_text(node: Optional[NodeSpec], text_norm: str) -> list[int]:
     if node is None:
-        return -1
-    cands = _extract_label_entities(node.label, node.aka)
-    # Prefer the primary short identifier (first token, e.g. "ampk", "phf2", "cdh1")
-    positions = []
-    for c in cands[:3]:
-        p = sentence_norm.find(c)
-        if p >= 0:
-            positions.append(p)
-    return min(positions) if positions else -1
+        return []
+    # Prefer the primary entity (before parenthetical location/site gloss like "C2 Oxygenates (Cu Sites)")
+    # so a compartment/site gloss never overrides the node's own subject/object position in JD3.
+    primary_raw = re.split(r"[（(]", node.label, maxsplit=1)[0].strip()
+    primary_cands = _extract_label_entities(primary_raw, "") if primary_raw else []
+    fallback_cands = [c for c in _extract_label_entities(node.label, node.aka) if c not in primary_cands]
+
+    def _find_pos(pool: list[str]) -> list[int]:
+        pos_out: list[int] = []
+        for c in pool[:3]:
+            if not c:
+                continue
+            if c.isascii():
+                for m in re.finditer(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", text_norm):
+                    pos_out.append(m.start())
+            else:
+                idx = text_norm.find(c)
+                while idx >= 0:
+                    pos_out.append(idx)
+                    idx = text_norm.find(c, idx + len(c))
+        return sorted(set(pos_out))
+
+    prim_pos = _find_pos(primary_cands)
+    return prim_pos if prim_pos else _find_pos(fallback_cands)
+
+
+def _entity_pos_in_sentence(node: Optional[NodeSpec], sentence_norm: str) -> int:
+    pos_list = _entity_positions_in_text(node, sentence_norm)
+    return pos_list[0] if pos_list else -1
+
+
+_AGENT_NOUN_RE = re.compile(
+    r"(?:inhibitor|activator|repressor|suppressor|promoter|inducer|regulator|scavenger|blocker|enhancer|mediator|sensor|receptor|transporter|carrier|catalyst|effector)s?$",
+    re.IGNORECASE,
+)
 
 
 def _detect_direction_conflict(
@@ -588,65 +775,94 @@ def _detect_direction_conflict(
     sentence_norm: str,
     lexicon: dict[str, Any],
 ) -> Optional[str]:
-    """Check passive voice & '-induced'/'by <agent>' order contradictions within a single sentence (JD3)."""
+    """Check passive voice, agent modifiers & active-voice reversals per clause across all entity occurrences (JD3)."""
     if edge.op in ("--", "<->"):
         return None
-    s_pos = _entity_pos_in_sentence(src_node, sentence_norm)
-    d_pos = _entity_pos_in_sentence(dst_node, sentence_norm)
-    if s_pos < 0 or d_pos < 0 or s_pos == d_pos:
+
+    clauses = [
+        cl.strip()
+        for cl in re.split(r"(?:;|\.\s|\bwhile\b|\bwhereas\b|\balthough\b|\bhowever\b|[；。])", sentence_norm)
+        if cl.strip()
+    ]
+    if not clauses:
         return None
 
-    clause_break = re.compile(r"(?:;|\.\s|\bwhile\b|\bwhereas\b|\balthough\b|\bhowever\b)")
+    for clause in clauses:
+        s_positions = _entity_positions_in_text(src_node, clause)
+        d_positions = _entity_positions_in_text(dst_node, clause)
+        if not s_positions or not d_positions:
+            continue
 
-    # 1. Explicit passive construction ("X is inhibited/activated/phosphorylated by Y"):
-    #    SUBJECT (before cue) is TARGET and AGENT (shortly after 'by') is SOURCE within the same clause.
-    for pat in lexicon.get("passive_patterns", []):
-        for m in re.finditer(pat, sentence_norm):
-            cue_pos = m.start()
-            if s_pos < cue_pos < d_pos:
-                between_sd = sentence_norm[s_pos:d_pos]
-                if clause_break.search(between_sd):
+        # 1. Explicit passive construction ("X is inhibited/activated/phosphorylated by Y", "X被Y磷酸化", "X由Y激活"):
+        for pat in lexicon.get("passive_patterns", []):
+            is_cjk_pat = any(ord(ch) > 127 for ch in pat)
+            for m in re.finditer(pat, clause):
+                cue_pos = m.start()
+                s_before = [p for p in s_positions if p < cue_pos and (cue_pos - p) <= 95]
+                if is_cjk_pat:
+                    # Chinese passive "被<AGENT><VERB>" encloses the agent inside m.start()..m.end()
+                    d_after = [p for p in d_positions if m.start() < p < m.end() + 18]
+                else:
+                    d_after = [p for p in d_positions if p >= m.end() and (p - m.end()) <= 55]
+                if not (s_before and d_after):
                     continue
-                if (cue_pos - s_pos) <= 95 and (d_pos - m.end()) <= 55:
-                    return f"passive voice '{m.group(0)}' places source '{edge.src}' as passive target of '{edge.dst}'"
+                d_near = min(d_after)
+                # Guard against chained passives ("A is activated by B, which is regulated by C"): no extra 'by' before dst
+                if not is_cjk_pat and re.search(r"\bby\b", clause[m.end() : d_near]):
+                    continue
+                return f"passive voice '{m.group(0)}' places source '{edge.src}' as passive target of '{edge.dst}'"
 
-    # 2. Hyphenated agent modifier ("Y-induced X", "Y-mediated X"):
-    #    AGENT (immediately before '-induced') is SOURCE and HEAD (after) is TARGET.
-    for pat in lexicon.get("agent_modifier_patterns", []):
-        for m in re.finditer(pat, sentence_norm):
-            cue_pos = m.start()
-            # If drawn dst appears immediately before '-induced' and drawn src appears after it,
-            # the sentence says `dst-induced src` -> true direction is dst -> src!
-            if d_pos < cue_pos < s_pos and (cue_pos - d_pos) <= 24:
-                return f"agent modifier '{m.group(0)}' places '{edge.dst}' as agent acting on '{edge.src}'"
+        # 2. Hyphenated / Chinese agent modifier ("Y-induced X", "Y诱导的X"):
+        for pat in lexicon.get("agent_modifier_patterns", []):
+            for m in re.finditer(pat, clause):
+                cue_pos = m.start()
+                d_before = [p for p in d_positions if p < cue_pos and (cue_pos - p) <= 24]
+                s_after = [p for p in s_positions if p >= m.end() and (p - m.end()) <= 45]
+                if d_before and s_after:
+                    return f"agent modifier '{m.group(0)}' places '{edge.dst}' as agent acting on '{edge.src}'"
 
-    # 3. Simple active-voice subject-verb-object reversal ("<dst> <verb> <src>" without passive auxiliary, 'by', or 'from'):
-    if edge.verb.strip() and edge.basis not in ("perturbation", "figure", "workorder"):
-        v_root = _stem_root(edge.verb.strip().split()[0])
-        if len(v_root) >= 4:
-            for vm in re.finditer(rf"(?<![a-z]){re.escape(v_root)}[a-z]{{0,7}}(?![a-z])", sentence_norm):
+        # 3. Simple active-voice subject-verb-object reversal ("<dst> <verb> <src>" without passive/preposition/noun forms):
+        if edge.verb.strip() and edge.basis not in ("perturbation", "figure", "workorder"):
+            v_tok0 = normalize_text(edge.verb.strip().split()[0])
+            if v_tok0.isascii():
+                v_root = _stem_root(v_tok0)
+                if len(v_root) < 4:
+                    continue
+                v_iter = list(re.finditer(rf"(?<![a-z]){re.escape(v_root)}[a-z]{{0,7}}(?![a-z])", clause))
+            else:
+                # Enable CJK active-voice reversal check for 2+ char CJK verbs ("抑制", "激活", "促进")
+                if len(v_tok0) < 2:
+                    continue
+                v_iter = list(re.finditer(re.escape(v_tok0), clause))
+            for vm in v_iter:
                 v_pos = vm.start()
-                if d_pos < v_pos < s_pos and (s_pos - d_pos) <= 95:
-                    between_ds = sentence_norm[d_pos:s_pos]
-                    if clause_break.search(between_ds):
+                v_word = vm.group(0)
+                if v_word.isascii():
+                    if re.search(r"(?:tion|sion|ment|sis|ity|ance|ence|ing)$", v_word) or _AGENT_NOUN_RE.search(v_word):
                         continue
-                    before_v = sentence_norm[d_pos:v_pos]
-                    after_v = sentence_norm[vm.end() : s_pos]
-                    # Skip passive voice ("<dst> is <verb> by <src>") or extraction/flow ("<dst> extracts/receives X from <src>")
+                d_before = [p for p in d_positions if p < v_pos]
+                s_after = [p for p in s_positions if p >= vm.end()]
+                if not (d_before and s_after):
+                    continue
+                d_near = max(d_before)
+                s_near = min(s_after)
+                if (s_near - d_near) > 95:
+                    continue
+                before_v = clause[d_near:v_pos]
+                after_v = clause[vm.end() : s_near]
+                if v_word.isascii():
                     if re.search(r"\b(?:is|are|was|were|be|been|being)\b", before_v):
                         continue
                     if re.search(r"\b(?:by|from)\b", after_v):
                         continue
-                    # Ensure active finite verb form (skip past participles preceded by prepositions AND nominalized nouns like 'protonation'/'synthesis')
-                    v_word = vm.group(0)
-                    if re.search(r"(?:tion|sion|ment|sis|ity|ance|ence)$", v_word):
-                        continue
                     if re.match(r"^\s*of\b", after_v):
                         continue
-                    if not re.search(r"(?:of|for|in|at|with|via|by)\s+$", before_v):
-                        return (
-                            f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"
-                        )
+                    if re.search(r"(?:of|for|in|at|with|via|by)\s+$", before_v):
+                        continue
+                else:
+                    if any(mk in before_v for mk in ("被", "由", "受")):
+                        continue
+                return f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"
     return None
 
 
@@ -719,12 +935,16 @@ def _check_claim_cooccurrence(
 
 _BIO_ONLY_NODE_TYPES = {"protein", "kinase", "enzyme", "phosphatase", "receptor", "gene", "tf", "cell", "organelle"}
 _INORGANIC_SITE_RE = re.compile(
-    r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|nanoparticle|monolayer|crystal\s+facet)\b"
+    r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|nanoparticle|monolayer|crystal\s+facet|tio2|sno2|zno|al2o3|sio2|fe2o3|mxene|graphene|zeolite|mof)\b"
     r"|\b(?:ag|cu|pt|au|pd|ni|fe|co|zn|ti|ir|ru|rh|sn|bi|al|si|zn)\b[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
     flags=re.I,
 )
+_NON_BIO_CELL_RE = re.compile(
+    r"\b(?:solar|fuel|battery|electrochemical|photovoltaic|galvanic|electrolytic|flow|tandem|unit|load|half|h-type)\s+cells?\b",
+    flags=re.I,
+)
 _BIO_DOMAIN_GUARD_RE = re.compile(
-    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|metalloprotein|metalloenzyme|heme|cytochrome)\b",
+    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|metalloprotein|metalloenzyme|heme|cytochrome|fe-s|iron-sulfur|zinc\s+finger|cofactor|ferredoxin|aconitase|sod1|flavin|nadph|atp|mitochondri\w*|chloroplast|ribosom\w*|dehydrogenase|oxidase|reductase|synthase|polymerase|catalase|peroxidase|laccase|fdh|gox)\b",
     flags=re.I,
 )
 _PERT_STOP_WORDS = {
@@ -735,6 +955,9 @@ _PERT_STOP_WORDS = {
     "protein", "proteins", "expression", "level", "levels", "activity", "effect", "effects",
     "anti", "metastasis", "migration", "invasion", "signaling", "pathway", "function", "marker",
     "markers", "epithelial", "mesenchymal", "surface", "sites",
+    "aggravates", "aggravated", "promotes", "promoted", "inhibits", "inhibited", "reduces", "reduced",
+    "increases", "increased", "induces", "induced", "suppresses", "suppressed", "triggers", "triggered",
+    "causes", "caused", "leads", "led", "drives", "drove", "markedly", "significantly", "strongly",
 }
 
 
@@ -744,7 +967,8 @@ def _check_node_type_domain(node: NodeSpec) -> Optional[str]:
     if nt not in _BIO_ONLY_NODE_TYPES:
         return None
     raw_lbl = f"{node.label} {node.aka}".strip()
-    if _INORGANIC_SITE_RE.search(raw_lbl) and not _BIO_DOMAIN_GUARD_RE.search(raw_lbl):
+    bio_check_lbl = _NON_BIO_CELL_RE.sub(" device ", raw_lbl)
+    if _INORGANIC_SITE_RE.search(raw_lbl) and not _BIO_DOMAIN_GUARD_RE.search(bio_check_lbl):
         return (
             f"node '{node.id}' ({node.label!r}) uses biological type={nt!r} for a non-biological site/catalyst/material; "
             "use a discipline-appropriate type (site, surface, catalyst, material, intermediate, molecule) or neutral type=entity"
@@ -769,19 +993,42 @@ def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
         if len(toks) >= 2 and joined not in targets:
             targets.append(joined)
 
-    # 1. Post-nominal English: "loss/deletion/deficiency/knockout/knockdown/depletion/overexpression/rescue of <ENTITY>"
+    # 1. Post-nominal English: "loss/deletion/.../overexpression/crispra activation/rescue of <ENTITY>"
     for m in re.finditer(
-        r"\b(?:loss|deletion|deficiency|knockout|knockdown|depletion|ablation|silencing|inhibition|inactivation|overexpression|re-?expression|rescue|mutation)\s+of\s+([a-z0-9αβγδ\-_/]+(?:\s+[a-z0-9αβγδ\-_/]+){0,2})",
+        r"\b(?:loss|deletion|deficiency|knockout|knockdown|depletion|ablation|silencing|inhibition|inactivation|"
+        r"overexpression|re-?expression|rescue|mutation|crispra(?:\s+activation)?|crispri(?:\s+repression)?|"
+        r"ectopic\s+expression|forced\s+expression|knock-?in|upregulation)\s+of\s+([a-z0-9αβγδ\-_/]+(?:\s+[a-z0-9αβγδ\-_/]+){0,2})",
         sentence_norm,
     ):
         _add_span(m.group(1))
 
-    # 2. Pre-nominal English: "<ENTITY> loss/deficiency/deletion/knockout/knockdown/KO/KD/depletion/overexpression/re-expression/rescue/mutation"
+    # 2. Pre-nominal English: "<ENTITY> loss/deficiency/deletion/knockout/knockdown/KO/DKO/TKO/KD/depletion/overexpression/re-expression/rescue/mutation/inhibition/treatment"
     for m in re.finditer(
-        r"\b([a-z0-9αβγδ\-_/]{2,24})\s+(?:loss|deficiency|deletion|knockout|knockdown|depletion|ablation|ko|kd|overexpression|re-?expression|rescue|mutant|mutation|silencing|inactivation)\b",
+        r"\b([a-z0-9αβγδ\-_/]{2,24})\s+(?:loss|deficiency|deletion|knockout|knockdown|depletion|ablation|ko|dko|tko|kd|overexpression|re-?expression|rescue|mutant|mutation|silencing|inactivation|inhibition|treatment|blockade)\b",
         sentence_norm,
     ):
         _add_span(m.group(1))
+
+    # 2b. RNAi prefix shorthand: sh<Gene> / si<Gene> (e.g. sh4ebp1/2, shacaca, sigpx4)
+    # Exclude non-targeting control RNAi labels (shScr, shCtrl, shNT, shNC, shGFP, shLuc, siCtrl...)
+    # and common English words starting with sh-/si-.
+    _RNAI_SKIP = {
+        "signal", "signals", "signaling", "similar", "single", "simple", "sites", "site", "shift",
+        "short", "shorter", "shortest", "shown", "shows", "show", "showing", "showed", "shuttle",
+        "share", "sharp", "shape", "sheet", "shell", "shock", "should", "shallow", "shield", "shed", "shunt",
+        "silencing", "silence", "silenced", "size", "side", "since", "sixth", "sink", "sieve",
+        "significant", "significantly", "sigma", "simultaneous", "silico", "silicate", "silicon", "silver",
+        "shscr", "shctrl", "shcontrol", "shnt", "shnc", "shgfp", "shluc", "shneg", "shcon", "shveh", "shmock", "shscramble",
+        "siscr", "sictrl", "sicontrol", "sint", "sinc", "sigfp", "siluc", "sineg", "sicon", "siveh", "simock", "siscramble",
+    }
+    _RNAI_CTRL_STEMS = {"scr", "scramble", "scrambled", "ctrl", "control", "nt", "nc", "neg", "gfp", "luc", "con", "veh", "mock"}
+    for m in re.finditer(r"(?<![a-z0-9])(?:sh|si)([a-z0-9αβγδ\-_/]{2,16})(?![a-z0-9])", sentence_norm):
+        full_tok = m.group(0)
+        stem_tok = m.group(1)
+        if full_tok in _RNAI_SKIP or stem_tok in _RNAI_CTRL_STEMS:
+            continue
+        _add_span(full_tok)
+        _add_span(stem_tok)
 
     # 3. Active rescue / restoration subject: "<ENTITY> (almost|largely|significantly)? rescued/restored/reversed ..."
     for m in re.finditer(
@@ -796,17 +1043,21 @@ def _extract_perturbed_targets(sentence_norm: str) -> list[str]:
     for m in re.finditer(r"([a-z0-9αβγδ\-_/]{2,20})\s*(?:敲除|敲低|缺失|删除|过表达|回补)", sentence_norm):
         _add_span(m.group(1))
 
-    # 5. Pharmacological / chemical perturbation agents ("inhibition of ... with/by <DRUG>", "treatment ... with <DRUG>", "<DRUG>, an inhibitor of ...")
+    # 5. Pharmacological / chemical perturbation agents ("inhibition of ... with/by <DRUG> [or/and <DRUG2>]", "treatment ... with <DRUG>", "<DRUG>, an inhibitor of ...")
     for m in re.finditer(
-        r"\b(?:inhibition|blockade|impairment|suppression|ablation|silencing)\s+of\b[^.;]{1,65}?\b(?:with|by|using)\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})\b",
+        r"\b(?:inhibition|blockade|impairment|suppression|ablation|silencing)\s+of\b[^.;]{1,65}?\b(?:with|by|using)\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})(?:\s*(?:,|or|and)\s*([a-z0-9αβγδ\-_/]{2,24}))?\b",
         sentence_norm,
     ):
         _add_span(m.group(1))
+        if m.group(2):
+            _add_span(m.group(2))
     for m in re.finditer(
-        r"\b(?:pre-?treatment|treated|treating)\b[^.;]{0,55}?\bwith\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})\b",
+        r"\b(?:pre-?treatment|treated|treating)\b[^.;]{0,55}?\bwith\s+(?:the\s+)?(?:[a-z0-9\-]+\s+){0,2}?([a-z0-9αβγδ\-_/]{2,24})(?:\s*(?:,|or|and)\s*([a-z0-9αβγδ\-_/]{2,24}))?\b",
         sentence_norm,
     ):
         _add_span(m.group(1))
+        if m.group(2):
+            _add_span(m.group(2))
     for m in re.finditer(
         r"\b([a-z0-9αβγδ\-_/]{2,24})\s*,?\s+(?:an?\s+)?(?:specific\s+|selective\s+|potent\s+)?(?:inhibitor|antagonist|blocker|agonist)\s+of\b",
         sentence_norm,
@@ -942,7 +1193,7 @@ def audit_ledger_evidence(
 
         # PR4: units in materials
         u_toks = _extract_units(label)
-        missing_units = [ut for ut in u_toks if not _unit_in_text(ut, all_norm_text)]
+        missing_units = [ut for ut in u_toks if not _unit_in_text(ut, all_norm_text, hay_raw=all_raw_text)]
         if missing_units:
             audit.attention.append(AttentionItem(
                 "PR4", line_no, elem_id, "fail",
@@ -986,12 +1237,42 @@ def audit_ledger_evidence(
         if strength == "none":
             audit.dropped_group_ids.add(g.id)
 
-    # 2. Audit nodes (provenance + NT1 cross-domain node-type check)
+    _FAB_STAT_RE = re.compile(
+        r"(?:\bp\s*[<≤=]\s*0?\.\d+\b|\bn\s*=\s*\d+\b|\b(?:r2|r\^2|r²)\s*=\s*0?\.\d+\b)",
+        re.IGNORECASE,
+    )
+
+    def _audit_auxiliary_text_stats(elem_id: str, aux_text: str, line_no: int, *, check_all_nums: bool = False) -> None:
+        """Audit subtitle / edge.label / title / caption for fabricated statistics (p<0.05, n=3) or ungrounded numbers/units."""
+        if not aux_text or not aux_text.strip():
+            return
+        # 1. Always reject fabricated p-values / sample sizes absent from all source materials
+        for sm in _FAB_STAT_RE.finditer(aux_text):
+            st_nums = _extract_numbers(sm.group(0))
+            if st_nums and any(n not in calc_nums and not _number_in_text(n, all_raw_text) for n in st_nums):
+                msg = f"{elem_id} contains ungrounded statistic {sm.group(0)!r} absent from all materials"
+                audit.attention.append(AttentionItem("PR3", line_no, elem_id, "fail", msg, resolution="Remove fabricated statistic or cite source"))
+                pr_fails["PR3"].append(f"L{line_no} {elem_id}: {sm.group(0)!r}")
+        if check_all_nums:
+            miss_n = [n for n in _extract_numbers(aux_text) if n not in calc_nums and not _number_in_text(n, all_raw_text)]
+            if miss_n:
+                msg = f"{elem_id} contains number(s) absent from all materials: {', '.join(miss_n)}"
+                audit.attention.append(AttentionItem("PR3", line_no, elem_id, "fail", msg, resolution="Verify number against materials or declare calc"))
+                pr_fails["PR3"].append(f"L{line_no} {elem_id}: {miss_n}")
+            miss_u = [ut for ut in _extract_units(aux_text) if not _unit_in_text(ut, all_norm_text, hay_raw=all_raw_text)]
+            if miss_u:
+                msg = f"{elem_id} contains unit(s) absent from all materials: {', '.join(miss_u)}"
+                audit.attention.append(AttentionItem("PR4", line_no, elem_id, "fail", msg, resolution="Use exact unit from source materials"))
+                pr_fails["PR4"].append(f"L{line_no} {elem_id}: {miss_u}")
+
+    # 2. Audit nodes (provenance + subtitle PR3/PR4 + NT1 cross-domain node-type check)
     for n in ledger.nodes:
         strength = check_entity_provenance(n.id, n.label, n.aka, n.sources, n.line_no, is_group=False)
         audit.element_strength[n.id] = strength
         if strength == "none":
             audit.dropped_node_ids.add(n.id)
+        elif n.subtitle:
+            _audit_auxiliary_text_stats(f"{n.id}.subtitle", n.subtitle, n.line_no, check_all_nums=True)
         nt_err = _check_node_type_domain(n)
         if nt_err:
             audit.attention.append(AttentionItem(
@@ -999,6 +1280,12 @@ def audit_ledger_evidence(
                 resolution="Use a discipline-appropriate node type (site, surface, catalyst, material, intermediate, molecule) or neutral type=entity",
             ))
             nt_fails.append(f"L{n.line_no} {n.id}: {nt_err}")
+
+    # Audit figure title and captions for fabricated stats (p < 0.05, n = 3)
+    if ledger.figure and ledger.figure.title:
+        _audit_auxiliary_text_stats("figure.title", ledger.figure.title, ledger.figure.line_no, check_all_nums=False)
+    for cap in ledger.captions:
+        _audit_auxiliary_text_stats(f"caption-L{cap.line_no}", cap.text, cap.line_no, check_all_nums=False)
 
     # 3. Audit edges: PR1-PR4 + RL1-RL2 + JD1-JD6
     for e in ledger.edges:
@@ -1052,7 +1339,7 @@ def audit_ledger_evidence(
                 audit.element_strength[e.id] = "none"
                 audit.dropped_edge_ids.add(e.id)
                 continue
-            bad_c_units = [ut for ut in _extract_units(e.cond) if not _unit_in_text(ut, all_norm_text)]
+            bad_c_units = [ut for ut in _extract_units(e.cond) if not _unit_in_text(ut, all_norm_text, hay_raw=all_raw_text)]
             if bad_c_units:
                 audit.attention.append(AttentionItem(
                     "PR4", e.line_no, e.id, "fail",
@@ -1077,9 +1364,15 @@ def audit_ledger_evidence(
                 audit.dropped_edge_ids.add(e.id)
                 continue
 
-        # RL2: containment must NEVER be drawn as an edge
+        if e.label:
+            _audit_auxiliary_text_stats(f"{e.id}.label", e.label, e.line_no, check_all_nums=True)
+
+        # RL2: containment must NEVER be drawn as an edge (allow 'localizes to' on translocation '=>' and guard '组成型')
         pols = classify_verb_polarity(e.verb, lex)
-        if "containment" in pols:
+        vn_edge = normalize_text(e.verb)
+        is_transloc_localize = (e.op == "=>" and "localizes to" in vn_edge)
+        is_constitutive_cn = ("组成型" in vn_edge)
+        if "containment" in pols and not is_transloc_localize and not is_constitutive_cn:
             msg = f"Edge {e.src} {e.op} {e.dst} uses containment verb {e.verb!r}; containment must use `in=<group>`"
             audit.attention.append(AttentionItem(
                 "RL2", e.line_no, e.id, "fail", msg, sentence=cited_raw,
@@ -1107,9 +1400,16 @@ def audit_ledger_evidence(
                 "sources": found_ids,
             })
 
+        # Restrict basis=figure exemption to actual figure/caption/workorder units (never arbitrary body prose)
+        has_fig_caption_unit = any(
+            u.is_caption or bool(u.fig_ref) or u.kind in ("caption", "workorder", "svg") or re.search(r"\bfig(?:ure|\.)?\s*\d", u.text, re.I)
+            for u in cited_units
+        )
+        allow_fig_relax = (e.basis == "workorder") or (e.basis == "figure" and has_fig_caption_unit)
+
         # JD1: Trigger word present in cited sentence (verbatim or stem/lemma family)
         verb_ok, _ = verb_matches_sentence(e.verb, cited_raw, lex)
-        if not verb_ok and e.basis not in ("figure", "workorder"):
+        if not verb_ok and not allow_fig_relax:
             # Try expanded neighbor window before failing
             verb_nb_ok, _ = verb_matches_sentence(e.verb, " ".join(u.text for u in expanded_units), lex)
             if not verb_nb_ok:
@@ -1127,6 +1427,7 @@ def audit_ledger_evidence(
 
         # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF-node double-negation & intrinsic-action guards!)
         src_node_obj = nmap.get(e.src)
+        dst_node_obj = nmap.get(e.dst)
         src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj, cited_norm)
         pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj)
         if e.basis == "perturbation" and pert_kind is None:
@@ -1155,10 +1456,41 @@ def audit_ledger_evidence(
         if has_primary_pdf and e.basis == "workorder":
             jd_warns["JD7"].append(f"L{e.line_no} {e.id}: basis=workorder used despite primary PDF units (cite @A:...)")
 
+        # Redox context guard: chemical reduction ("reduces NO3- to NH3", "GSH reduces GPX4") is conversion, not biological inhibition!
+        _redox_ctx_blob = " ".join([
+            src_node_obj.label if src_node_obj else "",
+            dst_node_obj.label if dst_node_obj else "",
+            e.verb,
+            cited_raw,
+        ])
+        is_redox_reduction = bool(
+            re.search(r"(?:\b(?:electro)?reduc\w*\b|还原)", e.verb or "", re.I)
+            and re.search(
+                r"(?:\b(?:co2|no3|no2|nh3|h2o2|h2o|o2|n2|gsh|nadph|nadh|fadh2|fe\d*|cu|ni|pt|pd|au|ag|cathode|anode|catalyst|electrocatal|reductase|redox|electron|proton|formate|peroxide|disulfide|selenol|selenocysteine|gpx4)\b|电催化|催化|电极|还原为|氧化还原)",
+                _redox_ctx_blob,
+                re.I,
+            )
+        )
+
+        # Double-negative stabilization guard (e.g. "delays degradation of", "prevents loss of", "blocks inhibition of")
+        is_double_neg_stabilize = bool(
+            re.search(
+                r"\b(?:delay\w*|prevent\w*|block\w*|inhibit\w*|suppress\w*|antagoniz\w*|attenuat\w*|reduc\w*|abrogat\w*)\s+"
+                r"(?:the\s+)?(?:degrad\w*|cleav\w*|ubiquitin\w*|inactiv\w*|inhibit\w*|suppress\w*|loss|deplet\w*|downregulat\w*)\b",
+                e.verb or "",
+                re.I,
+            )
+        )
+        if is_double_neg_stabilize:
+            pols = (pols - {"negative"}) | {"positive"}
+
         if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
             if "neutral_modification" in pols and "positive" not in pols and "negative" not in pols:
-                # Neutral modifications (e.g. phosphorylation, regulation) can be activating OR inhibitory;
+                # Neutral modifications (e.g. phosphorylation, dephosphorylation, cleavage) can be activating OR inhibitory;
                 # never force '->' — only verify no explicit opposite net-effect statement in why= (checked in JD7).
+                pass
+            elif is_redox_reduction and e.op in ("->", "=>"):
+                # Chemical / biochemical redox reduction is valid on both '=>' and '->'
                 pass
             elif not pols:
                 if e.op in ("->", "-|"):
@@ -1178,9 +1510,13 @@ def audit_ledger_evidence(
                         expected_op = "->" if invert_loss else "-|"
                     elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
                         expected_op = "--"
+                    elif e.op == "-|" and "conversion" in pols and "negative" not in pols and "positive" not in pols:
+                        expected_op = "=>"
                 elif e.op == "=>":
                     if "negative" in pols and "conversion" not in pols and "positive" not in pols:
                         expected_op = "-|"
+                    elif "binding" in pols and "conversion" not in pols and "positive" not in pols and "negative" not in pols:
+                        expected_op = "--"
                 elif e.op == "--":
                     if "binding" not in pols and "positive" in pols and "negative" not in pols:
                         expected_op = "->"
@@ -1337,10 +1673,14 @@ def audit_ledger_evidence(
                 or any(
                     w in why_norm
                     for w in (
-                        "rais", "increas", "elevat", "enhanc", "promot", "aggravat", "induc",
+                        "rais", "increas", "elevat", "enhanc", "promot", "aggravat", "induc", "high",
+                        "upregulat", "downregulat", "accumulat", "trigger", "caus", "sensitiv",
                         "reduc", "decreas", "suppress", "inhibit", "abolish", "lower", "block", "restrain",
+                        "deplet", "rescu", "restor", "surviv", "death", "protect", "prevent",
+                        "ameliorat", "alleviat", "mitigat", "attenuat",
                         "level", "express", "activit", "product", "format", "metast",
-                        "升高", "提高", "增加", "增强", "降低", "减少", "抑制", "表达", "活性",
+                        "升高", "提高", "增加", "增强", "上调", "降低", "减少", "抑制", "下调",
+                        "挽救", "恢复", "耗竭", "敏感", "存活", "死亡", "保护", "表达", "活性",
                     )
                 )
             )
@@ -1408,17 +1748,31 @@ def audit_ledger_evidence(
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
         elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|") and not src_is_loss_node:
             # Only flag when the edge source itself is a biological entity undergoing genuine LOF perturbation.
-            # Never false-fail: (a) direct biochemical verbs without strong genetic LOF cues,
+            # Never false-fail: (a) direct biochemical verbs without strong genetic LOF cues (or direct biochemical
+            # modification verbs when KO confirmation appears in a separate clause),
             # (b) physical/process/condition source nodes (e.g. "Excessive Cu Coverage" causing surface-site depletion),
             # or (c) sentences where the loss/depletion target explicitly names a DIFFERENT entity than e.src.
             src_ntype_l = (src_node_obj.ntype or "").strip().lower() if src_node_obj is not None else ""
+            direct_biochem_mod = bool(
+                re.search(
+                    r"(?:\b(?:phosphorylat\w*|dephosphorylat\w*|palmitoylat\w*|depalmitoylat\w*|ubiquitinat\w*|acetylat\w*|methylat\w*|demethylat\w*|bind\w*|bound|scaveng\w*|detoxif\w*|catalyz\w*|cleav\w*)\b"
+                    r"|磷酸化|去磷酸化|棕榈酰化|泛素化|结合|清除|催化)",
+                    e.verb or "",
+                    re.I,
+                )
+                and any(
+                    not _STRONG_GENETIC_LOF_RE.search(cl) and verb_matches_sentence(e.verb, cl, lex)[0]
+                    for cl in re.split(r"(?:;|\.\s|\band\b|\bwhereas\b|\bwhile\b|[；。])", cited_norm)
+                    if cl.strip()
+                )
+            )
             direct_mech_only_inhib = bool(
-                _DIRECT_MECH_VERB_RE.search(e.verb or "")
-                and not _STRONG_GENETIC_LOF_RE.search(cited_norm)
+                direct_biochem_mod
+                or (_DIRECT_MECH_VERB_RE.search(e.verb or "") and not _STRONG_GENETIC_LOF_RE.search(cited_norm))
             )
             non_genetic_condition_src = src_ntype_l in (
                 "condition", "process", "material", "surface", "layer", "step", "module", "product", "output",
-            ) and not re.search(r"\b(?:knockout|knock-?out|knockdown|knock-?down|shrna|sirna|crispr|deletion)\b", cited_norm)
+            ) and not re.search(r"\b(?:knockout|knock-?out|knockdown|knock-?down|shrna|sirna|crispri|crispr[- /]?cas9|deletion)\b", cited_norm)
             pert_targets_dir = _extract_perturbed_targets(cited_norm)
             src_ents_dir = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
             loss_applies_to_other_entity = bool(
@@ -1450,7 +1804,7 @@ def audit_ledger_evidence(
         dst_hit = (not dst_ents) or any(_term_in_text(t, expanded_norm) for t in dst_ents)
         if src_hit and dst_hit:
             audit.element_strength[e.id] = "strong"
-        elif (not src_hit) and (not dst_hit) and e.basis not in ("figure", "workorder"):
+        elif (not src_hit) and (not dst_hit) and not allow_fig_relax:
             msg = f"Edge {e.src} {e.op} {e.dst}: neither source nor target participant appears in cited sentence window"
             audit.attention.append(AttentionItem(
                 "JD1", e.line_no, e.id, "fail", msg, sentence=cited_raw,

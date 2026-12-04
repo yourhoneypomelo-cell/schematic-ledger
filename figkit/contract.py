@@ -74,7 +74,7 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
     else:
         notes.append("case.json not found in input directory; using default 7-field contract")
 
-    case_id = str(raw_case.get("case_id") or input_dir.name or "UNKNOWN-CASE")
+    case_id = str(raw_case.get("case_id") or raw_case.get("id") or input_dir.name or "UNKNOWN-CASE")
     oc = raw_case.get("output_contract")
     shape = "default"
     required_fields: list[str] = list(DEFAULT_CONTRACT_FIELDS)
@@ -123,9 +123,21 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
     workorder: dict[str, Any] = {}
     if wo_path is not None:
         try:
-            workorder = json.loads(wo_path.read_text(encoding="utf-8-sig", errors="replace"))
+            loaded_wo = json.loads(wo_path.read_text(encoding="utf-8-sig", errors="replace"))
+            if isinstance(loaded_wo, dict):
+                workorder = loaded_wo
+            elif isinstance(loaded_wo, list):
+                workorder = {"relations": loaded_wo}
         except Exception as exc:
             notes.append(f"Failed to parse workorder {wo_path.name}: {exc}")
+    elif isinstance(raw_case.get("workorder"), dict):
+        workorder = dict(raw_case["workorder"])
+    elif any(k in raw_case for k in ("required_elements", "required_edits", "edit_request", "figure_id", "export")):
+        workorder = {
+            k: raw_case[k]
+            for k in ("required_elements", "required_edits", "edit_request", "protected_ids", "figure_id", "figure_kind", "export", "source_files")
+            if k in raw_case
+        }
 
     # Locate task.md
     task_path = _find_file(search_dirs, ("task.md", "prompt.md"))
@@ -267,9 +279,12 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
         suf = dest.suffix.lower()
         name_l = dest.name.lower()
         key_l = key.lower()
-        kind = ext_to_kind.get(suf, "")
+        if suf == ".png" and any(tok in name_l or tok in key_l for tok in ("before_after", "comparison", "diff")):
+            kind = "before_after"
+        else:
+            kind = ext_to_kind.get(suf, "")
         if not kind:
-            if suf == ".md" and ("report" in name_l or "report" in key_l):
+            if suf == ".md" and any(tok in name_l or tok in key_l for tok in ("report", "change", "edit")):
                 kind = "report"
             elif suf == ".json":
                 if "content_map" in name_l or "content_map" in key_l:
@@ -333,21 +348,86 @@ def _prioritize_checks(checks: list[Any], limit: int) -> list[Any]:
     return priority + passing[: limit - len(priority)]
 
 
+def _stratify_content_map(items: list[Any], limit: int) -> list[Any]:
+    """Preserve a representative mix of group/node/edge/data_mark entries when content_map must be trimmed."""
+    if len(items) <= limit:
+        return items
+    buckets: dict[str, list[Any]] = {}
+    for it in items:
+        k = str(it.get("kind", "other")) if isinstance(it, dict) else "other"
+        buckets.setdefault(k, []).append(it)
+    out: list[Any] = []
+    idx = 0
+    keys = list(buckets.keys())
+    while len(out) < limit and keys:
+        added = False
+        for k in list(keys):
+            if idx < len(buckets[k]):
+                out.append(buckets[k][idx])
+                added = True
+                if len(out) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return out
+
+
 def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -> dict[str, Any]:
-    """Keep result.json strictly <= 32 KB while preserving ALL non-pass checks and side-file pointers."""
-    encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    if len(encoded) <= max_bytes:
+    """Keep result.json strictly <= 32 KB while preserving ALL compliance_checks and key evidence as long as possible."""
+    def _compact_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if len(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
+        return data
+    # Step 1: Compact JSON formatting FIRST before dropping ANY entries (recovers ~35-45% whitespace)
+    if _compact_len(data) <= max_bytes:
         return data
 
     trimmed = copy.deepcopy(data)
-    # 1. Trim bulky list fields progressively while retaining counts and side-file pointers
+
+    # Always preserve full check_summary counts/IDs whenever trimming is triggered
+    raw_chks = trimmed.get("compliance_checks")
+    if isinstance(raw_chks, list) and raw_chks:
+        trimmed["check_summary"] = {
+            "pass": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "pass"),
+            "warn": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "warn"),
+            "fail": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "fail"),
+            "not_run": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "not_run"),
+            "failed_ids": [c.get("id") for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "fail"],
+            "warn_ids": [c.get("id") for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "warn"],
+        }
+
+    # Step 2: Compact bulky diagnostic sub-objects whose full records already live on disk
+    sc = trimmed.get("selfcheck")
+    if isinstance(sc, dict) and isinstance(sc.get("results"), list) and len(sc["results"]) > 0:
+        trimmed["selfcheck"] = {
+            k: v for k, v in sc.items() if k != "results"
+        }
+        trimmed["selfcheck"]["record_path"] = "selfcheck_record.json"
+        if _compact_len(trimmed) <= max_bytes:
+            return trimmed
+
+    cr = trimmed.get("change_records")
+    if isinstance(cr, dict):
+        for list_k in ("applied", "refused", "dangling_connectors"):
+            lv = cr.get(list_k)
+            if isinstance(lv, list) and len(lv) > 8:
+                cr[list_k] = lv[:8]
+                trimmed.setdefault("_truncated", {})[f"change_records.{list_k}"] = {
+                    "shown": 8, "total": len(lv), "full_file": "edit_record.json",
+                }
+        if _compact_len(trimmed) <= max_bytes:
+            return trimmed
+
+    # Step 3: Trim secondary lists first, then content_map (stratified), keeping compliance_checks whole as long as possible
     trim_targets = (
-        ("content_map", "content_map.json", 12),
-        ("compliance_checks", "compliance_report.json", 22),
-        ("sources", "evidence_units.json", 12),
         ("build_history", "build_history.json", 6),
-        ("change_records", "edit_record.json", 10),
         ("human_confirmation", "REPORT.md", 10),
+        ("sources", "evidence_units.json", 16),
+        ("content_map", "content_map.json", 16),
+        ("compliance_checks", "compliance_report.json", 32),
+        ("change_records", "edit_record.json", 10),
     )
     for key, ptr, head_n in trim_targets:
         val = trimmed.get(key)
@@ -362,6 +442,8 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                     "failed_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "fail"],
                     "warn_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "warn"],
                 }
+            elif key == "content_map":
+                trimmed[key] = _stratify_content_map(val, head_n)
             else:
                 trimmed[key] = val[:head_n]
             trimmed.setdefault("_truncated", {})[key] = {
@@ -369,25 +451,38 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 "total": len(val),
                 "full_file": ptr,
             }
-            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
+            if _compact_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # 2. Switch to compact JSON formatting if still above cap
-    encoded_compact = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded_compact) <= max_bytes:
-        return trimmed
-
-    # 3. Further trim head counts down to 3 entries (still prioritizing fail/warn checks)
+    # Step 4: Further tighten head counts if still above cap (still stratified & non-pass first)
     for key, ptr, _ in trim_targets:
         val = trimmed.get(key)
-        if isinstance(val, list) and len(val) > 3:
+        if isinstance(val, list) and len(val) > 4:
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
-            trimmed[key] = _prioritize_checks(val, 6) if key == "compliance_checks" else val[:3]
+            if key == "compliance_checks":
+                trimmed[key] = _prioritize_checks(val, 10)
+            elif key == "content_map":
+                trimmed[key] = _stratify_content_map(val, 6)
+            else:
+                trimmed[key] = val[:4]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": total,
                 "full_file": ptr,
             }
+            if _compact_len(trimmed) <= max_bytes:
+                return trimmed
+
+    # Step 5: Strip boilerplate fields from passing compliance_checks if STILL over cap
+    if isinstance(trimmed.get("compliance_checks"), list) and _compact_len(trimmed) > max_bytes:
+        trimmed["compliance_checks"] = [
+            (
+                {"id": c.get("id"), "verdict": c.get("verdict"), "observed": str(c.get("observed", ""))[:100]}
+                if isinstance(c, dict) and c.get("verdict") == "pass"
+                else c
+            )
+            for c in trimmed["compliance_checks"]
+        ]
     return trimmed
 
 

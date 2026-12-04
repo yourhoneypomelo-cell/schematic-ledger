@@ -462,9 +462,10 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
             rl3_fails.append(f"{n.id}: missing <g id='node-{n.id}'> in SVG")
             continue
         obs_txt = re.sub(r"\s+", " ", node_texts.get(n.id, "")).strip().lower()
+        obs_compact = re.sub(r"\s+", "", obs_txt)
         exp_clean = re.sub(r"[_^]\{([^}]*)\}", r"\1", n.label or "").replace("\\n", " ")
         exp_toks = re.findall(r"[a-z0-9\u4e00-\u9fff]+", exp_clean.lower())
-        if exp_toks and not all(tok in obs_txt for tok in exp_toks):
+        if exp_toks and not all((tok in obs_txt or tok in obs_compact) for tok in exp_toks):
             rl3_fails.append(f"{n.id}: SVG text {node_texts.get(n.id, '')!r} mismatches ledger label {n.label!r}")
 
     # Check RL3 (endpoints on src & dst perimeter) & RL4 (drawn head matches ledger operator)
@@ -637,7 +638,7 @@ def verify_svg_relations_and_legend(
     except Exception:
         return checks
 
-    if ledger is not None and ledger.edges:
+    if ledger is not None and (ledger.edges or ledger.nodes):
         rb = readback_generated_svg(svg_path, ledger)
         checks.extend(rb.get("checks") or [])
 

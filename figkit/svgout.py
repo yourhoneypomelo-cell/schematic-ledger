@@ -35,7 +35,7 @@ from .icons import (
     render_nucleus_motif,
     render_workflow_stage_badge,
 )
-from .layout import FigureLayout, LegendItem, PlacedEdge, PlacedGroup, PlacedNode, PlacedPanel, Rect
+from .layout import FigureLayout, LegendItem, PlacedEdge, PlacedGroup, PlacedNode, PlacedPanel, Rect, measure_text_pt
 
 # Valid IUPAC element symbols (two-letter first so greedy matching prefers e.g. Sn, Ti, Pb over S, T, P)
 _ELEMENTS_2 = (
@@ -84,15 +84,16 @@ def _esc(text: str) -> str:
     return escape(text, {'"': "&quot;", "'": "&apos;"})
 
 
-def _font_stack(primary: str) -> str:
+def _font_stack(primary: str, *, has_cjk: bool = False) -> str:
     p = (primary or "Arial").strip()
+    cjk_tail = ", Noto Sans CJK SC, Noto Sans SC, WenQuanYi Zen Hei, Microsoft YaHei" if has_cjk else ""
     if p.lower() in ("arial", "helvetica", "liberation sans", "dejavu sans", "sans-serif"):
-        return "Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif"
-    return f"{p}, Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif"
+        return f"Arial, Liberation Sans, Helvetica, DejaVu Sans{cjk_tail}, sans-serif"
+    return f"{p}, Arial, Liberation Sans, Helvetica, DejaVu Sans{cjk_tail}, sans-serif"
 
 
 def _normalize_inline_arrows(text: str) -> str:
-    """Convert raw ASCII inline arrows (->, -->, <->, =>) into crisp solid typographic Unicode arrows."""
+    """Convert raw ASCII inline arrows (->, -->, <->, =>) into clean solid typographic Unicode arrows."""
     if not text or ("-" not in text and "=" not in text):
         return text
     s = re.sub(r"(?:^|(?<=[\s(\[]))<->(?=$|[\s)\],;:])", "↔", text)
@@ -277,12 +278,37 @@ def _tokenize_sci_scripts(text: str) -> list[tuple[str, str]]:
 
 
 def _tokenize_single_chem_or_plain(tok: str) -> list[tuple[str, str]]:
-    """Tokenize one slash/hyphen-free scientific atom (ion, formula, adsorption star, or plain)."""
+    """Tokenize one slash/hyphen-free scientific atom (ion, formula, reaction shorthand, unbraced sub/sup, or plain)."""
     if not tok:
         return []
     m_unit = _UNIT_EXP_RE.match(tok)
     if m_unit:
         return [(m_unit.group(1), ""), (m_unit.group(2), "sup")]
+    # Electrocatalytic reaction acronyms (eNO3RR, CO2RR, NO3RR, NO2RR)
+    m_rr = re.match(r"^(e?)([A-Z][a-z]?(?:[A-Z][a-z]?)?)(\d+)(RR)$", tok)
+    if m_rr and _is_chemical_formula_part(m_rr.group(2) + m_rr.group(3)):
+        return [
+            (m_rr.group(1) + m_rr.group(2), ""),
+            (m_rr.group(3), "sub"),
+            (m_rr.group(4), ""),
+        ]
+    # Solvation shells like K+(H2O)n, Na+(H2O)n, Li+(H2O)x
+    m_solv = re.match(r"^([A-Z][a-z]?)(\d?[+-])(\(.+\))(\d+|[xyzn])$", tok)
+    if m_solv and m_solv.group(1) in _ION_SIMPLE_BASES:
+        sign_s = m_solv.group(2).replace("-", "−")
+        inner_runs = _split_chemical_part(m_solv.group(3)[1:-1])
+        return [(m_solv.group(1), ""), (sign_s, "sup"), ("(", "")] + inner_runs + [(")", ""), (m_solv.group(4), "sub")]
+    # MXene termination shorthand like Ti3C2Tx
+    m_mx = re.match(r"^([A-Z][a-z]?\d+[A-Z][a-z]?\d+)(T)([xyzn])$", tok)
+    if m_mx:
+        return _split_chemical_part(m_mx.group(1)) + [("T", ""), (m_mx.group(3), "sub")]
+    # Unbraced caret superscripts (10^4, 10^-3, R^2, DAAO^H2B) and underscore subscripts (H_ad, P_m, j_NH3)
+    m_sup = re.match(r"^([A-Za-z0-9]+)\^([+-−]?\d+|[A-Za-z0-9+−\-]{1,5})$", tok)
+    if m_sup:
+        return [(m_sup.group(1), ""), (m_sup.group(2).replace("-", "−"), "sup")]
+    m_sub = re.match(r"^([A-Za-z]{1,4})_([A-Za-z0-9]{1,5})$", tok)
+    if m_sub and m_sub.group(1).lower() not in ("is", "in", "of", "by", "to", "at", "on", "no", "as", "or", "an", "if", "the", "for", "per", "and", "not"):
+        return [(m_sub.group(1), ""), (m_sub.group(2), "sub")]
     ion = _split_ion_token(tok)
     if ion is not None:
         return ion
@@ -302,10 +328,12 @@ def _tokenize_single_chem_or_plain(tok: str) -> list[tuple[str, str]]:
 
 def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
     runs: list[tuple[str, str]] = []
-    for chunk in re.split(r"(\s+)", text):
+    # Split whitespace AND CJK <-> non-CJK transitions so embedded formulas in Chinese text (e.g. "抑制H2O2产生") format cleanly!
+    raw_pieces = re.split(r"(\s+|[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)", text)
+    for chunk in raw_pieces:
         if not chunk:
             continue
-        if chunk.isspace():
+        if chunk.isspace() or ("\u4e00" <= chunk[0] <= "\u9fff") or ("\u3000" <= chunk[0] <= "\u303f") or ("\uff00" <= chunk[0] <= "\uffef"):
             runs.append((chunk, ""))
             continue
 
@@ -313,6 +341,19 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
         if lead:
             runs.append((lead, ""))
         if not body:
+            if trail:
+                runs.append((trail, ""))
+            continue
+
+        # 0) Special reaction-hyphen token eNO3-RR / NO3-RR / NO2-RR -> eNO₃⁻RR / NO₃⁻RR
+        m_ion_rr = re.match(r"^(e?)([A-Z][a-z]?(?:[A-Z][a-z]?)?)(\d+)(-|−)(RR)$", body)
+        if m_ion_rr and _is_chemical_formula_part(m_ion_rr.group(2) + m_ion_rr.group(3)):
+            runs.extend([
+                (m_ion_rr.group(1) + m_ion_rr.group(2), ""),
+                (m_ion_rr.group(3), "sub"),
+                ("−", "sup"),
+                (m_ion_rr.group(5), ""),
+            ])
             if trail:
                 runs.append((trail, ""))
             continue
@@ -360,19 +401,20 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
                 else:
                     runs.extend(_tokenize_single_chem_or_plain(sp))
         elif any(sep in body for sep in ("-", "–")):
-            # Hyphenated chemical composites e.g. SnO2-Ti3C2, NO3-to-NH3, eNO3-RR
-            subparts = re.split(r"([-–])", body)
-            for idx_s, sp in enumerate(subparts):
-                if not sp:
-                    continue
-                if sp in ("-", "–"):
-                    runs.append((sp, ""))
-                else:
-                    runs.extend(_tokenize_single_chem_or_plain(sp))
-        elif _is_chemical_formula_part(body):
-            runs.extend(_split_chemical_part(body))
+            # Hyphenated chemical composites e.g. SnO2-Ti3C2, NO3-to-NH3, 10^-3
+            if re.match(r"^[A-Za-z0-9]+\^[+-−]?\d+$", body):
+                runs.extend(_tokenize_single_chem_or_plain(body))
+            else:
+                subparts = re.split(r"([-–])", body)
+                for idx_s, sp in enumerate(subparts):
+                    if not sp:
+                        continue
+                    if sp in ("-", "–"):
+                        runs.append((sp, ""))
+                    else:
+                        runs.extend(_tokenize_single_chem_or_plain(sp))
         else:
-            runs.append((body, ""))
+            runs.extend(_tokenize_single_chem_or_plain(body))
 
         if trail:
             runs.append((trail, ""))
@@ -676,7 +718,8 @@ def _render_group(
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="11.00" ry="11.00" '
             f'fill="url(#grad-grp-{_esc(gid)})" stroke="none"/>'
         )
-        out.extend(render_nucleus_motif(gid, r.x, r.y, r.w, r.h, hr.h, g.header_align, nuc_stroke))
+        hdr_tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=0.0)
+        out.extend(render_nucleus_motif(gid, r.x, r.y, r.w, r.h, hr.h, g.header_align, nuc_stroke, header_text_w=hdr_tw))
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="11.00" ry="11.00" '
@@ -736,13 +779,27 @@ def _render_group(
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
             f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
         )
-        if stage_num > 0 and g.header_align == "start":
-            out.extend(
-                render_workflow_stage_badge(
-                    gid, hr.x + 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+        if stage_num > 0:
+            if g.header_align == "end":
+                out.extend(
+                    render_workflow_stage_badge(
+                        gid, hr.x2 - 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                    )
                 )
-            )
-            pad_txt_x = 22.0
+                pad_txt_x = 22.0
+            elif g.header_align == "middle":
+                out.extend(
+                    render_workflow_stage_badge(
+                        gid, hr.x + 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                    )
+                )
+            else:
+                out.extend(
+                    render_workflow_stage_badge(
+                        gid, hr.x + 12.5, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                    )
+                )
+                pad_txt_x = 22.0
         hdr_text_col = g.header_text
     else:
         dash_attr = ' stroke-dasharray="3.5,2.5"' if g.spec.gtype == "compartment" else ""
@@ -1150,7 +1207,7 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
     if layout.legend_rect is None or not layout.legend_items:
         return []
     lr = layout.legend_rect
-    font_sz = 6.6 if layout.width_mm <= 105.0 else 7.2
+    font_sz = float(getattr(layout, "legend_font_size", 0.0) or (6.6 if layout.width_mm <= 105.0 else 7.2))
     # Open CNS editorial legend strip with hairline top divider (no boxed dashboard card!)
     out = [
         '    <g id="legend-grammar" class="legend" data-kind="legend">',
@@ -1201,14 +1258,17 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
             )
             tx = r.x + 10.0
 
+        item_lines = item.lines if getattr(item, "lines", None) else [item.label]
+        line_step = font_sz * 1.2
+        y_base = ym - (len(item_lines) - 1) * line_step * 0.5 + font_sz * 0.34
         out.append(
             "      "
             + _render_multiline_text(
                 f"legend-label-{idx}",
-                [item.label],
+                item_lines,
                 tx,
-                ym + font_sz * 0.34,
-                font_sz * 1.2,
+                y_base,
+                line_step,
                 font_stack,
                 font_sz,
                 "#334155",
@@ -1258,12 +1318,28 @@ def _render_panel_placeholder(p: PlacedPanel, font_stack: str) -> list[str]:
     ]
 
 
+def _layout_has_cjk(layout: FigureLayout, extra_panel_svgs: Optional[dict[str, str]] = None) -> bool:
+    chunks: list[str] = list(layout.title_lines) + list(layout.caption_lines)
+    for g in layout.groups:
+        chunks.extend(g.label_lines)
+    for n in layout.nodes:
+        chunks.extend(n.lines)
+    for e in layout.edges:
+        if e.label_text:
+            chunks.append(e.label_text)
+    for it in layout.legend_items:
+        chunks.append(it.label)
+    if extra_panel_svgs:
+        chunks.extend(extra_panel_svgs.values())
+    return any(0x4E00 <= ord(ch) <= 0x9FFF for s in chunks for ch in s)
+
+
 def render_svg(
     layout: FigureLayout,
     extra_panel_svgs: Optional[dict[str, str]] = None,
 ) -> str:
     """Render FigureLayout into a deterministic, editable, layered UTF-8 SVG string."""
-    font_stack = _font_stack(layout.font_family)
+    font_stack = _font_stack(layout.font_family, has_cjk=_layout_has_cjk(layout, extra_panel_svgs))
     w_pt = layout.width_pt
     h_pt = layout.height_pt
     w_mm = layout.width_mm

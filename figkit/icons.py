@@ -69,10 +69,12 @@ def darken_hex(hex_col: str, amount: float = 0.22) -> str:
 # ---------------------------------------------------------------------------
 
 _MEMBRANE_KW_RE = re.compile(r"\b(?:membrane|bilayer|lipid\s+bilayer|plasma\s+membrane)\b|细胞膜|双分子层", re.I)
+_NON_BIO_MEMBRANE_RE = re.compile(r"\b(?:nafion|proton[- ]exchange|ion[- ]exchange|filtration|ultrafiltration|nanofiltration|dialysis|reverse\s+osmosis|polymer\s+membrane|separator\s+membrane|gas[- ]separation)\b|质子交换膜|离子交换膜|滤膜|隔膜", re.I)
 _NUCLEUS_KW_RE = re.compile(r"\b(?:nucleus|nuclear|chromatin|nucleoplasm)\b|细胞核|染色质", re.I)
+_NON_BIO_NUCLEUS_RE = re.compile(r"\b(?:nmr|nuclear\s+magnetic|atomic\s+nucle\w*|nuclear\s+(?:reactor|fission|fusion|spin|physics))\b|核磁共振|原子核", re.I)
 _MITO_KW_RE = re.compile(r"\b(?:mitochondri\w*|cristae)\b|线粒体", re.I)
 _CATALYST_KW_RE = re.compile(
-    r"\b(?:active\s+sites?|surface\s+sites?|catalyst|catalytic|electrode|electrochemical\s+interface|cathode|anode)\b|活性位点|催化|电极表面",
+    r"\b(?:active\s+sites?|surface\s+sites?|catalyst|catalytic|electrode|electrochemical\s+interface|metal\s+interface|tandem\s+site|cathode|anode|ni\(oh\)|cu\s+site|pt\s+site)\b|活性位点|双位点|催化|电极表面|电极界面",
     re.I,
 )
 _CYTO_KW_RE = re.compile(r"\b(?:cytoplasm|cytosol\w*|intracellular|extracellular)\b|细胞质|胞质|胞外", re.I)
@@ -95,9 +97,9 @@ def infer_group_motif(style: str, label: str, figure_kind: str) -> str:
         return "device_stack"
 
     lbl = label or ""
-    if _MEMBRANE_KW_RE.search(lbl):
+    if _MEMBRANE_KW_RE.search(lbl) and not _NON_BIO_MEMBRANE_RE.search(lbl):
         return "membrane"
-    if _NUCLEUS_KW_RE.search(lbl):
+    if _NUCLEUS_KW_RE.search(lbl) and not _NON_BIO_NUCLEUS_RE.search(lbl):
         return "nucleus"
     if _MITO_KW_RE.search(lbl):
         return "mitochondria"
@@ -262,6 +264,7 @@ def render_nucleus_motif(
     header_h: float,
     header_align: str,
     stroke: str,
+    header_text_w: float = 0.0,
 ) -> list[str]:
     """Render inner concentric dashed nuclear-pore envelope + miniature corner DNA double helix."""
     inset = 2.65
@@ -273,8 +276,8 @@ def render_nucleus_motif(
             f'fill="none" stroke="{_esc(stroke)}" stroke-width="0.60" stroke-opacity="0.72" '
             f'stroke-dasharray="9.0,4.2"/>'
         )
-    # Subtle miniature DNA double-helix accent in the free corner of the header bar
-    if rw >= 110.0:
+    # Subtle miniature DNA double-helix accent in the free corner of the header bar (guarded against long titles)
+    if rw >= max(110.0, header_text_w + 46.0) and header_align != "middle":
         dna_x = (rx + rw - 28.0) if header_align != "end" else (rx + 12.0)
         dna_y = ry + header_h * 0.52
         out.append(
@@ -344,14 +347,14 @@ def render_workflow_stage_badge(
         f'      <g id="stage-badge-{_esc(gid)}" class="stage-badge">',
         f'        <circle cx="{_f(cx)}" cy="{_f(cy)}" r="5.30" fill="{_esc(lighten_hex(header_bg, 0.25))}" '
         f'stroke="{_esc(stroke)}" stroke-width="0.68"/>',
-        f'        <text id="stage-num-{_esc(gid)}" x="{_f(cx)}" y="{_f(cy + 2.0)}" text-anchor="middle" '
-        f'font-family="{_esc(font_stack)}" font-size="5.80" font-weight="700" fill="{_esc(header_text)}">{stage_num}</text>',
+        f'        <text id="stage-num-{_esc(gid)}" x="{_f(cx)}" y="{_f(cy + 2.2)}" text-anchor="middle" '
+        f'font-family="{_esc(font_stack)}" font-size="6.40" font-weight="700" fill="{_esc(header_text)}">{stage_num}</text>',
         '      </g>',
     ]
 
 
 # ---------------------------------------------------------------------------
-# 22 Universal Pure-SVG Scientific Node Icons (Discipline + Form Matched)
+# 24 Universal Pure-SVG Scientific Node Icons (Discipline + Form Matched)
 # ---------------------------------------------------------------------------
 
 def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str = "") -> str:
@@ -371,7 +374,7 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "spectrum"
     if re.search(r"\b(?:digest\w*|cleav\w*|proteolys\w*|trypsin|lys-?c|nuclease|cut)\b", low):
         return "scissors"
-    if re.search(r"\b(?:immuno\w*|antibod\w*|capture|hla|mhc|affinity\s+purif)\b", low):
+    if re.search(r"\b(?:immuno\w*|antibod\w*|antibody\s+capture|affinity\s+capture|immuno-?capture|hla|mhc|affinity\s+purif)\b", low):
         return "antibody"
     if re.search(r"\b(?:lysis|lysate|pulveriz\w*|homogen\w*|sample\s+prep|tissue)\b", low):
         return "tube"
@@ -397,7 +400,7 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "metric"
 
     # 3. Biology / signaling / epigenetic / redox / ferroptosis icons (Nature Reviews & Science style)
-    if re.search(r"\b(?:ferroptosis|apoptosis|pyroptosis|necrosis|cell\s+death|peroxid\w*)\b", low):
+    if re.search(r"\b(?:ferroptosis|apoptosis|pyroptosis|necrosis|cell\s+death|lipid\s+peroxid\w*)\b", low):
         return "ferroptosis"
     if nt == "clinical" or re.search(r"\b(?:patient|cohort|clinical|survival|prognos\w*)\b", low):
         return "clinical"
@@ -405,7 +408,7 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "cell"
     if nt == "gene" or re.search(r"\b(?:gene|genes|dna|chromatin|histone|promoter|transcrip\w*|mrna|rna|h3k\w*|h4k\w*|repressive\s+mark|epigenet\w*)\b", low):
         return "dna"
-    if nt == "receptor" or re.search(r"\b(?:receptor|channel|transporter|frizzled|lrp|egfr|slc\d|gpcr|porin)\b", low):
+    if nt == "receptor" or re.search(r"\b(?:receptor|(?:ion|membrane|calcium|potassium|sodium|chloride)\s+channel|transporter|frizzled|lrp|egfr|slc\d|gpcr|porin)\b", low):
         return "receptor"
     if nt == "complex" or re.search(r"\b(?:complex|scaffold|dimer|trimer|assembly|ribosome|tcf/lef)\b", low):
         return "complex"

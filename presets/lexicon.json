@@ -11,17 +11,17 @@
       "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化"
     ],
     "neutral_modification": [
-      "phosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
-      "palmitoylat", "depalmitoylat", "crotonylat",
-      "磷酸化", "泛素化", "乙酰化", "甲基化", "糖基化", "棕榈酰化", "去棕榈酰化"
+      "phosphorylat", "dephosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
+      "palmitoylat", "depalmitoylat", "crotonylat", "cleav",
+      "磷酸化", "去磷酸化", "泛素化", "乙酰化", "甲基化", "糖基化", "棕榈酰化", "去棕榈酰化", "切割", "裂解"
     ],
     "negative": [
       "inhibit", "suppress", "repress", "block", "silenc", "reduc", "decreas", "attenuat",
-      "abolish", "abrogat", "demethylat", "dephosphorylat", "downregulat", "down-regulat",
-      "degrad", "cleav", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
+      "abolish", "abrogat", "demethylat", "downregulat", "down-regulat",
+      "degrad", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
       "scaveng", "detoxif", "sanitiz", "confers resistance", "conferring resistance", "resistance to", "resistant to",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗"
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
@@ -31,16 +31,16 @@
     "conversion": [
       "convert", "transform", "transfer", "yield", "produc", "generat", "metaboliz", "cataboliz",
       "digest", "process", "subject", "concatenat", "fractionat", "enrich", "extract", "collect",
-      "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "synthesiz", "cleav", "architecture",
+      "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "reduc", "electroreduc", "synthesiz", "cleav", "degrad", "architecture",
       "used", "transport", "shuttl", "translocat", "deliver", "feed",
       "hydrogenat", "deoxygenat", "protonat", "deprotonat",
-      "转化", "转换", "转移", "生成", "产生", "催化", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧"
+      "转化", "转换", "转移", "生成", "产生", "催化", "还原", "电还原", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧"
     ],
     "containment": [
       "part of", "located in", "localized in", "localizes to", "inside", "within", "contains",
       "comprises", "consists of", "member of", "subunit of", "belongs to", "resides in",
       "component of", "compartment", "in the nucleus", "in the cytoplasm", "embedded in",
-      "位于", "属于", "包含", "组成", "亚基", "存在于", "定位在", "内部"
+      "位于", "属于", "包含", "组成成分", "组成部分", "亚基", "存在于", "定位在", "内部"
     ]
   },
   "passive_patterns": [
@@ -68,12 +68,14 @@
   "negation_cues": [
     "did not", "does not", "do not", "cannot", "can not", "could not", "failed to", "fails to",
     "no effect", "no significant effect", "little effect", "independent of", "unable to",
-    "without affecting", "neither", "never", "not required", "not regulate", "not inhibit",
-    "not activate", "not bind", "not interact", "not phosphorylate", "no change", "unchanged",
-    "未", "没有", "无明显影响", "无影响", "不依赖", "不能", "无法", "并未", "不影响", "不激活", "不抑制"
+    "without affecting", "neither", "never", "no longer", "not sufficient", "not required",
+    "not regulate", "not inhibit", "not activate", "not bind", "not interact", "not phosphorylate",
+    "no change", "unchanged",
+    "未观察到", "未发现", "未改变", "未影响", "未引起", "未诱导", "未激活", "未抑制", "未见", "未能", "未发生", "未显示",
+    "没有", "无明显影响", "无影响", "不依赖", "不能", "无法", "并未", "不影响", "不激活", "不抑制", "不再"
   ],
   "hedge_cues": [
-    "may ", "might ", "possibly", "potentially", "suggests", "suggesting", "suggested",
+    "may", "might", "possibly", "potentially", "suggests", "suggesting", "suggested",
     "putative", "proposed", "propose", "proposing", "hypothesized", "hypothesize", "hypothesizing",
     "infer", "inferred", "inferring", "premise", "likely", "appears to", "seem to", "seems to",
     "presumably", "speculat", "plausible",
@@ -83,14 +85,14 @@
     "knockout", "knock-out", "knockdown", "knock-down", "deletion", "deleted", "deficiency",
     "deficient", "depletion", "depleted", "genetic silencing", "gene silencing",
     "loss of", "inhibitor", "inhibition of", "inactivation", "impaired", "antagonist",
-    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "null", "dko", "ablation", "ablated",
+    "dominant-negative", "dn-", "shrna", "sirna", "crispri", "crispr-cas9", "crispr/cas9", "crispr", "null", "dko", "tko", "ablation", "ablated",
     "blockade", "pharmacological inhibition", "genetic deletion", "absence of", "lack of",
     "敲除", "敲低", "缺失", "缺陷", "耗竭", "基因沉默", "失活", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
   ],
   "perturbation_gain_cues": [
     "overexpression", "overexpressed", "overexpressing", "agonist", "mimic", "mimics",
     "constitutively active", "ca-", "ectopic", "transgenic", "forced expression", "gain-of-function",
-    "phosphomimetic",
+    "phosphomimetic", "crispra", "crispr activation",
     "过表达", "激动剂", "持续激活", "异位表达", "模拟突变", "功能获得"
   ],
   "unit_tokens": [

@@ -222,7 +222,7 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
     vw = max(32, int(round(w_px / scale)))
     vh = max(32, int(round(h_px / scale)))
 
-    svg_raw = svg_path.read_text(encoding="utf-8")
+    svg_raw = svg_path.read_text(encoding="utf-8-sig", errors="replace")
     svg_body = re.sub(r"<\?xml[^>]*\?>", "", svg_raw, count=1).strip()
     svg_body = _normalize_legacy_svg_css_for_render(svg_body)
     # For third-party SVGs with numeric width/height and no viewBox (e.g. Inkscape), add viewBox in HTML wrapper only
@@ -238,7 +238,7 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<style>@page{{size:{w_in:.4f}in {h_in:.4f}in;margin:0;}}"
         f"html,body{{margin:0;padding:0;width:{vw}px;height:{vh}px;background:#fff;overflow:hidden;"
-        f"font-family:Arial,'Liberation Sans',Helvetica,'DejaVu Sans',sans-serif;}}"
+        f"font-family:Arial,'Liberation Sans',Helvetica,'DejaVu Sans','Noto Sans CJK SC','Source Han Sans SC','WenQuanYi Zen Hei',sans-serif;}}"
         f"svg{{width:{vw}px;height:{vh}px;display:block;}}</style></head>"
         f"<body>{svg_body}</body></html>"
     )
@@ -307,6 +307,9 @@ def _summarize_dom_boxes(
     }
 
 
+_PLAYWRIGHT_FAILED_REASON: Optional[str] = None
+
+
 def _export_chromium(
     svg_path: Path,
     png_path: Optional[Path],
@@ -319,6 +322,9 @@ def _export_chromium(
     edited_ids: Optional[set[str]] = None,
 ) -> tuple[bool, bool, str, str, Optional[dict[str, Any]]]:
     """Return (png_ok, pdf_ok, version_str, err_msg, dom_audit) in ONE single Chromium launch."""
+    global _PLAYWRIGHT_FAILED_REASON
+    if _PLAYWRIGHT_FAILED_REASON:
+        return False, False, "", _PLAYWRIGHT_FAILED_REASON, None
     last_err = ""
     for attempt in range(2):
         try:
@@ -365,6 +371,8 @@ def _export_chromium(
             if attempt == 0 and "timeout" in str(exc).lower():
                 continue
             break
+    if any(k in last_err.lower() for k in ("executable doesn't exist", "no module named", "failed to launch", "sandbox", "timeout", "target closed")):
+        _PLAYWRIGHT_FAILED_REASON = last_err
     return False, False, "", last_err, None
 
 
@@ -383,6 +391,9 @@ def _export_chromium_pair_png(
     edited_ids: Optional[set[str]] = None,
 ) -> tuple[bool, bool, Optional[dict[str, Any]]]:
     """Render BEFORE (and optional AFTER) preview PNG + optional BEFORE DOM audit in ONE Chromium launch."""
+    global _PLAYWRIGHT_FAILED_REASON
+    if _PLAYWRIGHT_FAILED_REASON:
+        return False, False, None
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
 
@@ -418,7 +429,9 @@ def _export_chromium_pair_png(
             finally:
                 browser.close()
         return b_ok, a_ok, b_dom
-    except Exception:
+    except Exception as exc:
+        if any(k in str(exc).lower() for k in ("executable doesn't exist", "no module named", "failed to launch", "sandbox", "timeout")):
+            _PLAYWRIGHT_FAILED_REASON = f"chromium_error: {exc}"
         return False, False, None
 
 
@@ -434,6 +447,8 @@ def audit_rendered_svg_dom(
     disabled_env = {tok.strip().lower() for tok in os.environ.get("FIG_DISABLE_ROUTES", "").split(",") if tok.strip()}
     if "chromium" in disabled_env:
         return {"ran": False, "error": "chromium_disabled", "clipped": [], "overlaps": [], "edited_issues": []}
+    if _PLAYWRIGHT_FAILED_REASON:
+        return {"ran": False, "error": _PLAYWRIGHT_FAILED_REASON, "clipped": [], "overlaps": [], "edited_issues": []}
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
 
@@ -500,11 +515,11 @@ def _export_chromium_cli(
                     f"--screenshot={png_path}",
                     url,
                 ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, check=False)
                 if proc.returncode != 0 or not png_path.is_file() or png_path.stat().st_size == 0:
                     # Retry with legacy --headless flag for older Chromium builds
                     cmd_legacy = [c if c != "--headless=new" else "--headless" for c in cmd]
-                    subprocess.run(cmd_legacy, capture_output=True, text=True, timeout=25, check=False)
+                    proc = subprocess.run(cmd_legacy, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, check=False)
                 if png_path.is_file() and png_path.stat().st_size > 0:
                     inject_png_phys(png_path, dpi)
                     png_ok = True
@@ -516,19 +531,53 @@ def _export_chromium_cli(
                     f"--print-to-pdf={pdf_path}",
                     url,
                 ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, check=False)
                 if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
                     cmd_legacy = [c if c != "--headless=new" else "--headless" for c in cmd]
-                    subprocess.run(cmd_legacy, capture_output=True, text=True, timeout=25, check=False)
+                    proc = subprocess.run(cmd_legacy, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, check=False)
                 pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
-        return png_ok, pdf_ok, f"cli-{Path(chrome_bin).name}", ""
+        err_msg = "" if (png_ok or pdf_ok) else (proc.stderr.strip()[:160] if "proc" in locals() and proc.stderr else "chromium_cli_no_output")
+        return png_ok, pdf_ok, f"cli-{Path(chrome_bin).name}", err_msg
     except Exception as exc:
         return False, False, "", f"chromium_cli_error: {exc}"
 
 
 # ---------------------------------------------------------------------------
-# Route 2: PyMuPDF (fitz) SVG -> PNG & PDF
+# Route 2: PyMuPDF (fitz) SVG -> PNG & PDF (with in-memory gradient flattening)
 # ---------------------------------------------------------------------------
+
+def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
+    """Replace SVG url(#grad-...) fills with flat stop colors in memory so MuPDF never renders them jet-black."""
+    grad_map: dict[str, str] = {}
+    for gm in re.finditer(
+        r"<(?:linearGradient|radialGradient)\b[^>]*\bid=[\"']([^\"']+)[\"'][^>]*>(.*?)</(?:linearGradient|radialGradient)>",
+        svg_text,
+        flags=re.S | re.I,
+    ):
+        gid = gm.group(1)
+        body = gm.group(2)
+        stops = re.findall(r'stop-color\s*(?:=\s*["\']([^"\']+)["\']|:\s*([^;"\']+))', body, flags=re.I)
+        colors = [(a or b).strip() for a, b in stops if (a or b).strip()]
+        if colors:
+            # Pick middle/light stop so cards stay crisp light tints rather than solid black
+            grad_map[gid] = colors[len(colors) // 2]
+
+    if not grad_map:
+        return svg_text
+
+    def _repl_tag(m: re.Match[str]) -> str:
+        tag = m.group(0)
+        df = re.search(r'\bdata-fill="([^"]+)"', tag)
+        def _sub_url(um: re.Match[str]) -> str:
+            gid = um.group(1).strip()
+            if df and df.group(1).strip().startswith("#"):
+                return f'fill="{df.group(1).strip()}"'
+            col = grad_map.get(gid)
+            return f'fill="{col}"' if col else um.group(0)
+        return re.sub(r'\bfill="url\(#([^)]+)\)"', _sub_url, tag)
+
+    return re.sub(r"<[^>]+fill=\"url\(#[^)]+\)\"[^>]*>", _repl_tag, svg_text)
+
 
 def _export_pymupdf(
     svg_path: Path,
@@ -543,7 +592,9 @@ def _export_pymupdf(
 
         ver = getattr(fitz, "VersionBind", getattr(fitz, "__doc__", "fitz"))
         ver_str = str(ver).splitlines()[0][:32]
-        doc = fitz.open(str(svg_path))
+        raw_svg = svg_path.read_text(encoding="utf-8-sig", errors="replace")
+        flat_svg = _normalize_legacy_svg_css_for_render(_flatten_svg_gradients_for_pymupdf(raw_svg))
+        doc = fitz.open(stream=flat_svg.encode("utf-8"), filetype="svg")
         page = doc[0]
         target_w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
         zoom = target_w_px / max(1.0, page.rect.width)
@@ -578,6 +629,64 @@ def _export_pymupdf(
         return png_ok, pdf_ok, f"pymupdf-{ver_str}", ""
     except Exception as exc:
         return False, False, "", f"pymupdf_error: {exc}"
+
+
+def _export_svg_vector_tools(
+    svg_path: Path,
+    png_path: Optional[Path],
+    pdf_path: Optional[Path],
+    w_mm: float,
+    h_mm: float,
+    dpi: int,
+) -> tuple[bool, bool, str, str]:
+    """Route 2b: CairoSVG / rsvg-convert / Inkscape full-SVG fallback preserving icons, gradients & patched SVGs."""
+    w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
+    h_px = max(64, int(round((h_mm / MM_PER_INCH) * dpi)))
+    png_ok = False
+    pdf_ok = False
+    try:
+        import cairosvg  # type: ignore
+
+        ver = getattr(cairosvg, "__version__", "cairosvg")
+        if png_path is not None:
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=w_px, output_height=h_px, background_color="#FFFFFF")
+            if png_path.is_file() and png_path.stat().st_size > 0:
+                inject_png_phys(png_path, dpi)
+                png_ok = True
+        if pdf_path is not None:
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            cairosvg.svg2pdf(url=str(svg_path), write_to=str(pdf_path), output_width=w_mm * (72.0 / MM_PER_INCH), output_height=h_mm * (72.0 / MM_PER_INCH))
+            pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+        if png_ok or pdf_ok:
+            return png_ok, pdf_ok, f"cairosvg-{ver}", ""
+    except Exception:
+        pass
+
+    rsvg = shutil.which("rsvg-convert")
+    if rsvg:
+        try:
+            if png_path is not None:
+                png_path.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [rsvg, "-w", str(w_px), "-h", str(h_px), "-b", "white", "-o", str(png_path), str(svg_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                )
+                if png_path.is_file() and png_path.stat().st_size > 0:
+                    inject_png_phys(png_path, dpi)
+                    png_ok = True
+            if pdf_path is not None:
+                pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [rsvg, "-f", "pdf", "-o", str(pdf_path), str(svg_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                )
+                pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+            if png_ok or pdf_ok:
+                return png_ok, pdf_ok, "rsvg-convert", ""
+        except Exception:
+            pass
+    return False, False, "", "svg_vector_tools_unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +731,24 @@ def _export_matplotlib(
         plt.rcParams["pdf.fonttype"] = 42  # TrueType embedded fonts!
         plt.rcParams["ps.fonttype"] = 42
         plt.rcParams["font.family"] = "sans-serif"
-        plt.rcParams["font.sans-serif"] = mpl_font_stack(layout.font_family or "Arial")
+        font_list_mpl = list(mpl_font_stack(layout.font_family or "Arial"))
+        # Append CJK sans-serif fonts when figure contains CJK text so matplotlib fallback never renders tofu boxes
+        _has_cjk_layout = bool(
+            re.search(
+                r"[\u4e00-\u9fff]",
+                " ".join(
+                    list(layout.title_lines or [])
+                    + [n.spec.label for n in layout.nodes]
+                    + [g.spec.label for g in layout.groups]
+                    + [e.label_text for e in layout.edges]
+                ),
+            )
+        )
+        if _has_cjk_layout:
+            for cjk_f in ("Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Microsoft YaHei", "SimHei"):
+                if cjk_f not in font_list_mpl:
+                    font_list_mpl.append(cjk_f)
+        plt.rcParams["font.sans-serif"] = font_list_mpl
 
         eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
         eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
@@ -823,7 +949,7 @@ def _export_matplotlib(
 
         # 4. Data panels (open-canvas CNS styling across all 6 chart types)
         if bound_panels:
-            from .data import _heatmap_color, _linear_ols, _quantile
+            from .data import _heatmap_color, _linear_ols, _parse_float, _quantile, _resolve_col_selector, _split_col_list
             _mpl_markers = ("o", "s", "D", "^")
             for bp in bound_panels:
                 pr = bp.panel.rect
@@ -834,11 +960,11 @@ def _export_matplotlib(
                 pl = bp.plot_rect
                 x0, x1 = pl.x, pl.x2
                 y0, y1 = pl.y, pl.y2
-                x_col = bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else "")
+                x_col = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
                 y_spec = bp.panel.spec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
-                y_cols = [c.strip() for c in y_spec.split(",") if c.strip()]
+                y_cols = _split_col_list(y_spec, bp.table)
                 err_col = bp.panel.spec.err or bp.data_spec.err or ""
-                err_cols_mp = [c.strip() for c in str(err_col or "").split(",") if c.strip()]
+                err_cols_mp = _split_col_list(str(err_col or ""), bp.table)
                 rows = bp.table.rows
                 ymin_v, ymax_v = bp.y_min, bp.y_max
                 is_log_y = (getattr(bp, "y_scale", "linear") == "log")
@@ -860,9 +986,8 @@ def _export_matplotlib(
                         ax.text(x0 - 4, y0 + (r_i + 0.5) * ch, str(rw.get(x_col, "")),
                                 fontsize=max(5.0, 6.0 * fs), color="#1E293B", ha="right", va="center", zorder=6)
                         for c_i, yc in enumerate(y_cols):
-                            try:
-                                fv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
+                            fv = _parse_float(str(rw.get(yc, "")))
+                            if fv is None:
                                 continue
                             fc, tc = _heatmap_color(fv, ymin_v, ymax_v)
                             ax.add_patch(FancyBboxPatch(
@@ -893,9 +1018,8 @@ def _export_matplotlib(
                         cy = y0 + (r_i + 0.5) * slot_h
                         ax.text(x0 - 4, cy, klbl, fontsize=max(5.0, 6.6 * fs), color="#111827", ha="right", va="center", zorder=6)
                         for s_i, yc in enumerate(y_cols):
-                            try:
-                                fv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
+                            fv = _parse_float(str(rw.get(yc, "")))
+                            if fv is None or (is_log_x and fv <= 0):
                                 continue
                             vx = _xpt(fv)
                             bx, bw = min(vx, zero_x), max(0.8, abs(vx - zero_x))
@@ -905,10 +1029,7 @@ def _export_matplotlib(
                                                         facecolor=col, edgecolor="#1E293B", linewidth=0.55 * fs, zorder=5))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                             if use_ec:
-                                try:
-                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
-                                except ValueError:
-                                    ev = 0.0
+                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
                                 if ev > 0:
                                     ex1, ex2 = _xpt(max(xmin_v, fv - ev)), _xpt(min(xmax_v, fv + ev))
                                     eyc = by + bh * 0.5
@@ -940,19 +1061,15 @@ def _export_matplotlib(
                         hi_pts, lo_pts = [], []
                         use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                         for idx_m, rw in enumerate(rows):
-                            try:
-                                yv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
+                            yv = _parse_float(str(rw.get(yc, "")))
+                            if yv is None or (is_log_y and yv <= 0):
                                 continue
                             cx = x0 + (idx_m + 0.5) * slot
                             cy = _ypt(yv)
                             lxs.append(cx)
                             lys.append(cy)
                             if use_ec:
-                                try:
-                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
-                                except ValueError:
-                                    ev = 0.0
+                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
                                 if ev > 0:
                                     ey1, ey2 = _ypt(min(ymax_v, yv + ev)), _ypt(max(ymin_v, yv - ev))
                                     hi_pts.append((cx, ey1))
@@ -968,12 +1085,7 @@ def _export_matplotlib(
                             ax.plot(lxs, lys, color=col, linewidth=1.15 * fs, marker=_mpl_markers[s_i % 4],
                                     markersize=3.2 * fs, markeredgewidth=0.0, zorder=6)
                 elif chart_kind == "scatter":
-                    raw_xs = []
-                    for rw in rows:
-                        try:
-                            raw_xs.append(float(str(rw.get(x_col, "")).replace(",", "")))
-                        except ValueError:
-                            raw_xs.append(None)
+                    raw_xs = [_parse_float(str(rw.get(x_col, ""))) for rw in rows]
                     vxs = [v for v in raw_xs if v is not None]
                     if vxs:
                         xlo, xhi = min(vxs), max(vxs)
@@ -985,9 +1097,8 @@ def _export_matplotlib(
                                 xv = raw_xs[r_i]
                                 if xv is None:
                                     continue
-                                try:
-                                    yv = float(str(rw.get(yc, "")).replace(",", ""))
-                                except ValueError:
+                                yv = _parse_float(str(rw.get(yc, "")))
+                                if yv is None or (is_log_y and yv <= 0):
                                     continue
                                 px = x0 + ((xv - xlo) / xsp) * (x1 - x0)
                                 py = _ypt(yv)
@@ -1018,7 +1129,13 @@ def _export_matplotlib(
                             bx = cx0 - (bw * n_s) * 0.5 + s_i * bw
                             cx = bx + bw * 0.5
                             if is_rep:
-                                vals = sorted(float(str(rw.get(yc, "")).replace(",", "")) for rw in rows if str(rw.get(x_col, "")).strip() == gk and str(rw.get(yc, "")).strip())
+                                vals = sorted(
+                                    fv
+                                    for rw in rows
+                                    if str(rw.get(x_col, "")).strip() == gk
+                                    for fv in [_parse_float(str(rw.get(yc, "")))]
+                                    if fv is not None and (not is_log_y or fv > 0)
+                                )
                                 if not vals:
                                     continue
                                 yq1, yq3, ymed = _ypt(_quantile(vals, 0.25)), _ypt(_quantile(vals, 0.75)), _ypt(_quantile(vals, 0.5))
@@ -1031,9 +1148,8 @@ def _export_matplotlib(
                                     ax.add_patch(Circle((cx + jit, _ypt(dv)), radius=1.75, facecolor=col, edgecolor="none", zorder=8))
                             else:
                                 rw = rows[g_i]
-                                try:
-                                    yv = float(str(rw.get(yc, "")).replace(",", ""))
-                                except ValueError:
+                                yv = _parse_float(str(rw.get(yc, "")))
+                                if yv is None or (is_log_y and yv <= 0):
                                     continue
                                 ax.add_patch(Circle((cx, _ypt(yv)), radius=2.2, facecolor=col, edgecolor="none", zorder=7))
                 else:
@@ -1045,9 +1161,8 @@ def _export_matplotlib(
                         cx = x0 + (idx_m + 0.5) * slot
                         ax.text(cx, y1 + 8, xlbl, fontsize=max(5.0, 6.6 * fs), color="#111827", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
-                            try:
-                                yv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
+                            yv = _parse_float(str(rw.get(yc, "")))
+                            if yv is None or (is_log_y and yv <= 0):
                                 continue
                             vy = _ypt(yv)
                             by = min(vy, zero_y)
@@ -1062,10 +1177,7 @@ def _export_matplotlib(
                             ))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else (err_cols_mp[0] if len(err_cols_mp) == 1 and n_s == 1 else "")
                             if use_ec:
-                                try:
-                                    ev = float(str(rw.get(use_ec, "")).replace(",", ""))
-                                except ValueError:
-                                    ev = 0.0
+                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
                                 if ev > 0:
                                     ex = bx + bw * 0.5
                                     ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
@@ -1429,6 +1541,28 @@ def export_figure(
                 if need_d.is_file():
                     need_d.unlink()
 
+    # Route 2b: CairoSVG / rsvg-convert full-SVG fallback when Chromium & PyMuPDF failed/disabled
+    if "svg_tools" not in disabled and ((png_target and not png_done) or (pdf_target and not pdf_done)):
+        need_p = png_target if (png_target and not png_done) else None
+        need_d = pdf_target if (pdf_target and not pdf_done) else None
+        p_ok, d_ok, ver, err = _export_svg_vector_tools(svg_path, need_p, need_d, w_mm, h_mm, dpi)
+        if need_p and p_ok:
+            if _validate_png(need_p):
+                attempts_png.append(f"{ver}:ok")
+                png_done = ExportItem("png", need_p, True, ver.split("-")[0], ver, False, "", list(attempts_png))
+            else:
+                attempts_png.append(f"{ver}:validation_failed")
+                if need_p.is_file():
+                    need_p.unlink()
+        if need_d and d_ok:
+            if _validate_pdf(need_d, require_embedded=True):
+                attempts_pdf.append(f"{ver}:ok")
+                pdf_done = ExportItem("pdf", need_d, True, ver.split("-")[0], ver, False, "", list(attempts_pdf))
+            else:
+                attempts_pdf.append(f"{ver}:pdf_validation_failed")
+                if need_d.is_file():
+                    need_d.unlink()
+
     # Route 3: matplotlib (direct vector drawing from FigureLayout; also handles TIFF & EPS)
     extra_fmts = [f for f in req_fmts if f in ("tiff", "tif", "eps")]
     if "matplotlib" not in disabled and layout is not None:
@@ -1467,7 +1601,35 @@ def export_figure(
                 )
     else:
         for ef in extra_fmts:
-            bundle.items[ef] = ExportItem(ef, None, False, "none", "", False, "matplotlib disabled or layout unavailable")
+            ef_dest = out_dir / f"{stem}.{ef}"
+            ok_ef = False
+            route_ef = "none"
+            err_ef = "matplotlib disabled or layout unavailable"
+            if ef in ("tiff", "tif") and png_done is not None and png_done.path is not None and png_done.path.is_file():
+                try:
+                    from PIL import Image  # type: ignore
+
+                    with Image.open(png_done.path) as im:
+                        im.convert("RGB").save(ef_dest, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
+                    ok_ef = ef_dest.is_file() and ef_dest.stat().st_size > 0
+                    route_ef = "pillow-from-png" if ok_ef else "none"
+                    err_ef = "" if ok_ef else "pillow_tiff_failed"
+                except Exception as exc:
+                    err_ef = f"pillow_tiff_error: {exc}"
+            elif ef == "eps" and pdf_done is not None and pdf_done.path is not None and pdf_done.path.is_file():
+                pdftops = shutil.which("pdftops")
+                if pdftops:
+                    try:
+                        subprocess.run(
+                            [pdftops, "-eps", str(pdf_done.path), str(ef_dest)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                        )
+                        ok_ef = ef_dest.is_file() and ef_dest.stat().st_size > 0
+                        route_ef = "pdftops" if ok_ef else "none"
+                        err_ef = "" if ok_ef else "pdftops_eps_failed"
+                    except Exception as exc:
+                        err_ef = f"pdftops_eps_error: {exc}"
+            bundle.items[ef] = ExportItem(ef, ef_dest if ok_ef else None, ok_ef, route_ef, "", False, err_ef)
 
     # Route 4: Pure-Python stdlib degraded fallback writers (generated layouts only)
     if "fallback" not in disabled and layout is not None:

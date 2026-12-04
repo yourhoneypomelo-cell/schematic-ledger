@@ -23,8 +23,8 @@ Each route's output is measured before acceptance; failures automatically fall t
 | Priority | Route | Supports | Output Characteristics |
 | --- | --- | --- | --- |
 | 1 | `chromium` (Playwright / system Chromium CLI) | Any SVG (generated or provided) | Exact 300 DPI PNG (`pHYs` chunk injected) + vector PDF with embedded TrueType fonts and selectable Unicode text. Launches with Linux container flags (`--no-sandbox`, `--disable-setuid-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`) and falls back to system `chromium`/`google-chrome` CLI if Playwright is absent. SVG XML is inlined into HTML so local rendering never fails on `file://` restrictions. |
-| 2 | `pymupdf` (`fitz`) | Any SVG | High-speed 300 DPI PNG (`pHYs` injected) + SVG-to-PDF conversion. |
-| 3 | `matplotlib` | Generated `FigureLayout` | Direct vector rendering (`pdf.fonttype=42`, `ps.fonttype=42`) producing embedded-font PDF, 300 DPI PNG, and optional TIFF/EPS. |
+| 2 | `pymupdf` (`fitz`) | Any SVG | High-speed 300 DPI PNG (`pHYs` injected) + SVG-to-PDF conversion with automatic `<linearGradient>`/`<radialGradient>` flattening so cards never darken to black under MuPDF's SVG parser. |
+| 3 | `matplotlib` | Generated `FigureLayout` | Direct vector rendering (`pdf.fonttype=42`, `ps.fonttype=42`) producing embedded-font PDF, 300 DPI PNG, and optional TIFF/EPS across all 6 chart types with CJK font fallback when Chinese text is present. |
 | 4 | `fallback` (Python stdlib) | Generated `FigureLayout` | Degraded PDF 1.4 (selectable Base14 Helvetica text, honestly flagged `EX4=fail`, `degraded=true`) and pure-Python `zlib` PNG with 5x7 bitmap labels (`degraded=true`). |
 | 5 | `none` | Any SVG | Editable SVG still delivered; missing exports recorded under `exceptions.run_failure`; dependent checks marked `not_run`; status `partial`. |
 
@@ -34,7 +34,7 @@ All routes deliver **RGB** artwork (`EX6=pass`). CMYK separation is out of scope
 
 ## Font Probing & Installation on Linux Sandboxes
 
-`fig.py scan` probes installed fonts via `fc-list` (Linux/macOS) or system font directories (Windows) and saves the result to `/app/work/tools.json`. SVG output uses the fallback stack `<requested>, Arial, Helvetica, DejaVu Sans, sans-serif`.
+`fig.py scan` probes installed fonts via `fc-list` (Linux/macOS) or matplotlib font discovery (Windows) and saves the result (`has_arial`, `has_helvetica`, `has_liberation_sans`, `has_dejavu_sans`, `has_cjk_font`, `fonts_all_lower`) to `/app/work/tools.json`. SVG output uses the universal Arial stack `Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif` (appending CJK sans-serif fallbacks when Chinese text is present).
 
 If Arial or Liberation Sans is missing in a Linux container, install metric-compatible sans-serif fonts and refresh fontconfig:
 

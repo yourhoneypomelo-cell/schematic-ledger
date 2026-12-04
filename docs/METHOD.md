@@ -25,17 +25,18 @@ Every entity (`node` or `group`) authored in `ledger.txt` is audited by `figkit/
 
 Scientific relations are modeled as typed, directed, condition-bearing ledger entries (`edge <src> <op> <dst> verb="..." basis=... cond="..." why="..." @<unit_id>`) governed by a strict 6-operator grammar (`->`, `-|`, `--`, `=>`, `..>`, `<->`) and a mandatory nesting rule (`in=<group_id>`).
 
-Six automated judgement checks (`JD1`-`JD6`) and two relation grammar checks (`RL1`-`RL2`) run against a bilingual English/Chinese lexicon (`presets/lexicon.json`):
+Seven automated judgement checks (`JD1`-`JD7`), cross-domain typing (`NT1`), and relation grammar checks (`RL1`-`RL7`) run against a bilingual English/Chinese lexicon (`presets/lexicon.json`):
 
-1. **`JD1` Trigger word**: verifies that `verb=` occurs in the cited sentence (or immediate page-adjacent neighbor) verbatim or via morphological stem family.
-2. **`JD2` Polarity & perturbation reversal**: verifies verb polarity against the drawn operator. Under `basis=perturbation`, a loss-of-function cue near the source entity (`knockout`, `knockdown`, `deletion`, `deficiency`, `loss of`, `inhibitor`, `敲除`, `敲低`, `缺失`) inverts the expected operator (loss raises target => `-|`; loss lowers target => `->`). Unknown or ambiguous verbs emit `warn` and enter `human_confirmation`. On the rendered SVG, inverted loss-of-function perturbation verbs display unambiguously (`inhibits (LOF)` / `promotes (LOF)`) while retaining the verbatim sentence verb in `data-verb` and `REPORT.md`.
-3. **`JD3` Direction & voice**: detects same-clause passive constructions (`X is inhibited by Y`, `X被Y抑制`) and hyphenated agent modifiers (`Y-induced X`) per cited sentence that contradict drawn endpoint order.
-4. **`JD4` Negation**: detects negation cues (`did not`, `no effect`, `independent of`, `未`, `不影响`) within a 60-character window around the trigger word.
-5. **`JD5` Hedging**: flags tentative language (`may`, `might`, `suggests`, `putative`, `可能`, `提示`) within a 75-character trigger-verb window when not marked `basis=hedged` / `..>`.
-6. **`JD6` Perturbation documentation**: requires `why="..."` on every `basis=perturbation` edge and flags loss-of-function cues near the source entity left as `basis=direct`.
-7. **`RL2` Containment rejection**: rejects containment verbs (`located in`, `part of`, `subunit of`, `位于`, `属于`) drawn as edges and requires nesting via `in=<group_id>`.
+1. **`JD1` Trigger word & participants**: verifies that `verb=` occurs in the cited sentence (or immediate page-adjacent neighbor) verbatim, via irregular verb family, or via leading-word-boundary stem family, and that edge participants appear in the cited window.
+2. **`JD2` Polarity & perturbation reversal**: verifies verb polarity against the drawn operator (including redox reduction and double-negative stabilization guards). Under `basis=perturbation`, a loss-of-function cue near a **wild-type** source entity (`knockout`, `knockdown`, `deletion`, `deficiency`, `loss of`, `inhibitor`, `sh<Gene>`, `si<Gene>`, `dko`, `tko`, `敲除`, `敲低`, `缺失`) inverts the expected operator (loss raises target => `-|`; loss lowers target => `->`), while a source node that **itself** represents a KO/depletion/inhibitor keeps its direct observed polarity without double-inversion.
+3. **`JD3` Direction & voice**: detects same-clause passive constructions (`X is inhibited by Y`, `X被Y抑制`, `X由Y激活`), hyphenated agent modifiers (`Y-induced X`), and active-voice subject-verb-object reversals per cited clause across all entity occurrences.
+4. **`JD4` Negation**: detects pre-verb negation cues and passive negations near the trigger word (excluding post-verb `"without affecting Y"` and emphatic `"not only"`/`"不仅"`), and hard-bans negated verbs drawn on positive `->`/`=>` arrows.
+5. **`JD5` Hedging**: flags tentative language (`may`, `might`, `suggests`, `putative`, `propose`, `hypothesize`, `可能`, `提示`) within a 75-character trigger-verb window with word-boundary precision (skipping dates like `"May 2024"` and substrings like `"inferior"`).
+6. **`JD6` Perturbation documentation & target correspondence**: requires substantive `why="..."` naming both perturbed entity and measured outcome on every `basis=perturbation` edge, verifies the actually perturbed target matches `edge.src`, and uses nearest cue distance for mixed gain/loss rescue passages.
+7. **`JD7` Rationale & override integrity / `NT1` Domain typing**: flags self-contradictory `why=` polarity, excessive `ok=` overrides, `basis=workorder` shortcuts when primary text units exist, and biological node types (`protein`/`kinase`) misapplied to inorganic/metal catalyst sites or electrodes (`NT1`).
+8. **`RL2` Containment rejection**: rejects containment verbs (`located in`, `part of`, `subunit of`, `位于`, `属于`) drawn as edges and requires nesting via `in=<group_id>`.
 
-Any conflict can be fixed in the ledger or explicitly overridden with `ok=<sign|direction|negation|hedge>` plus a recorded rationale in `why="..."`, preserving an auditable decision trail.
+Any conflict can be fixed in the ledger or explicitly overridden with `ok=<sign|direction|negation|hedge|perturbation>` plus a recorded rationale in `why="..."`, preserving an auditable decision trail.
 
 ---
 
@@ -56,7 +57,7 @@ Any conflict can be fixed in the ledger or explicitly overridden with `ok=<sign|
 Legends are generated deterministically from the actual operators and data categories present in the figure — never hard-coded from templates:
 
 - **Schematic visual grammar legend**: includes only operators actively used in `ledger.edges` — distinguishing solid edges from polarity-preserving dashed hedged edges (`-| basis=hedged` -> dashed T-bar, `-> basis=hedged` -> dashed arrow) so legend swatches match rendered lines exactly — plus a perturbation provenance note when any edge uses `basis=perturbation`. In multi-panel figures, the schematic grammar legend embeds inside Panel `a` directly below the schematic and above data Panel `b`.
-- **Categorical data legend**: built strictly from the distinct categories observed in the bound table using the colorblind-safe Okabe-Ito palette (`presets/palettes.json`).
+- **Categorical data legend**: built strictly from the distinct categories or series observed in the bound table using the restrained Nature-Portfolio / CNS colorblind-aware palette (`presets/palettes.json`) with shape+color encoding on multi-series curves and continuous colorbars on heatmaps.
 
 ---
 
@@ -87,10 +88,10 @@ The model reads `/app/work/brief.md`, runs `fig.py find` for any missing entity,
 
 ## Data-Table-Driven Legend and Panel Redrawing (数据表驱动图例重绘)
 
-`figkit/data.py` binds CSV, TSV, multi-sheet XLSX, or JSON tables directly to figure panels (`panel ... chart=bar|line`, positive and negative values) and schematic node fills (`data ... map=fill`):
-- Values and optional error bars are plotted strictly as recorded in the source table with zero unauthorized statistical transforms.
-- Each plotted mark carries `data-row`, `data-category`, `data-value`, and `data-color` attributes in SVG.
-- Six automated verification checks run on every build: `DT1` (legend categories equal plotted categories), `DT2` (plotted categories equal source rows), `DT3` (distinct colors per category), `DT4` (rendered bar height / point Y coordinate matches table cell within 1% tolerance, including negative values below `y=0`), `DT5` (single-cell propagation proof: mutating one cell automatically emits `versions/v2_data_update.svg` and an equal-scale `before_after.png` verifying only the target mark's geometry changes by the expected delta), and `DT6` (deterministic verification of declared non-statistical derived ratios, differences, folds, and percent changes via `calc` lines).
+`figkit/data.py` binds CSV, TSV, multi-sheet/multi-row grouped XLSX, or JSON tables directly to 2D multi-panel figure grids (`panel ... chart=bar|line|hbar|scatter|heatmap|box`, `scale=linear|log`, optional `fit=linear` OLS trendline, positive and negative values) and schematic node fills (`data ... map=fill`):
+- Values and paired error bars are plotted strictly as recorded in the source table with zero unauthorized statistical transforms.
+- Each plotted mark and error bar carries `data-row`, `data-category`, `data-value`, and `data-color` attributes in SVG plus table/cell provenance in `content_map.json`.
+- Seven automated verification checks run on every build: `DT1` (legend/colorbar equals plotted categories), `DT2` (plotted categories equal valid source rows), `DT3` (distinct colors per discrete category), `DT4` (paired error-column validation plus rendered bar/point/box/heatmap/error-bar endpoint geometry read-back against raw table cells in linear and log space), `DT5` (single-cell propagation proof: mutating one cell automatically emits `versions/v2_data_update.svg` and an equal-renderer `before_after.png` verifying only the target mark and its error bar move accurately), `DT6` (deterministic verification of declared non-statistical derived ratios, differences, folds, and percent changes via `calc` lines), and `DT7` (semantic X/Y axis title audit rejecting unresolved spreadsheet column placeholders).
 
 ---
 
@@ -98,5 +99,5 @@ The model reads `/app/work/brief.md`, runs `fig.py find` for any missing entity,
 
 Before finalizing `result.json`, `fig.py build` / `patch` / `check` compile a unified compliance profile (`compliance_report.json` and `result.json["compliance_checks"]`) where every check records `{id, target, target_source, method, expected, observed, verdict}` using the strict four-state verdict set `pass | warn | fail | not_run`:
 - Target parameters follow priority: `workorder` -> named journal `preset` (`presets/journals.json`) -> stated `default`.
-- Export routes (Chromium -> PyMuPDF -> matplotlib -> stdlib fallback) are accepted only after passing measurement; missing exports mark dependent checks `not_run` rather than `pass`.
-- `fig.py check` performs live file-truth verification directly against the deliverables on disk (`figure.svg`, `figure.png`, `figure.pdf`): hashes invalidate stale cached measurements, missing/0-byte exports fail `EX3`-`EX7`, missing error bars or 0-mark data panels fail `DT1`-`DT4`, physical PDF page width is verified strictly against workorder/preset `width_mm` (`EX3`), structure scale claims are checked against rendered height distortion (`SC1`), and the `< 10 s` 12-defect self-check (`figkit/selfcheck.py`) runs in the live sandbox before syncing `REPORT.md` and `result.json`.
+- Export routes (Playwright Chromium -> Chromium CLI -> PyMuPDF -> matplotlib -> stdlib fallback) are accepted only after passing measurement; missing exports mark dependent checks `not_run` rather than `pass`.
+- `fig.py check` performs live file-truth verification directly against the deliverables on disk (`figure.svg`, `figure.png`, `figure.pdf`): SHA-256 `artifact_hashes` invalidate stale cached measurements, missing/0-byte exports fail `EX3`-`EX7`, missing error bars or 0-mark data panels fail `DT1`-`DT4`, physical PDF page width/height are audited (`EX3`), workorder SHA-256 immutability is audited (`WO1`), structure scale claims are checked (`SC1`), and the `< 3 s` 20-defect self-check (`figkit/selfcheck.py`) runs in the live sandbox before syncing `REPORT.md` and `result.json` (using compact JSON before trimming so all checks remain intact under 32 KB).

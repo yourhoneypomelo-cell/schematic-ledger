@@ -227,15 +227,20 @@ def probe_environment() -> dict[str, Any]:
         except Exception:
             pass
 
+    fonts_lower = sorted({f.lower() for f in fonts})
+    cjk_markers = ("noto sans cjk", "noto serif cjk", "wenquanyi", "source han", "simhei", "microsoft yahei", "pingfang", "droid sans fallback", "cjk")
     return {
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "python_modules": py_mods,
         "cli_tools": cli_bins,
         "fonts_count": len(fonts),
-        "has_arial": any(f.lower() == "arial" for f in fonts),
-        "has_dejavu_sans": any("dejavu sans" in f.lower() for f in fonts),
-        "has_liberation_sans": any("liberation sans" in f.lower() for f in fonts),
+        "has_arial": any(f == "arial" for f in fonts_lower),
+        "has_helvetica": any("helvetica" in f for f in fonts_lower),
+        "has_dejavu_sans": any("dejavu sans" in f for f in fonts_lower),
+        "has_liberation_sans": any("liberation sans" in f for f in fonts_lower),
+        "has_cjk_font": any(any(m in f for m in cjk_markers) for f in fonts_lower),
+        "fonts_all_lower": fonts_lower,
         "fonts_sample": fonts[:25],
     }
 
@@ -528,6 +533,7 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
                         meta["row_count"] = len(blk.rows)
                         first_blk_set = True
 
+                    blk_preview: list[str] = []
                     for r_pos, row in enumerate(blk.rows[:40]):
                         r_idx = int(row.get("_row_idx", "0") or 0)
                         ex_row = row.get("_excel_row", str(r_idx))
@@ -540,6 +546,8 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
                                 pairs.append(f"{cref}[{c}]={v}" if cref else f"{c}={v}")
                         if not pairs:
                             continue
+                        if len(blk_preview) < 4:
+                            blk_preview.append("; ".join(pairs[:6]))
                         if s_idx == 1 and b_idx == 1 and len(meta["preview"]) < 5:
                             meta["preview"].append("; ".join(pairs[:6]))
                         ttl_tag = f"{blk.title} | " if blk.title else ""
@@ -568,6 +576,8 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
                                         page=0,
                                     )
                                 )
+                    meta["blocks"][-1]["columns_raw"] = list(blk.columns)
+                    meta["blocks"][-1]["preview"] = blk_preview
             return units, meta
 
         tbl = load_table(path, data_id=prefix)
@@ -735,10 +745,35 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
     return re.compile(pat, re.IGNORECASE)
 
 
-def _score_unit(u: EvidenceUnit, terms: list[str], fig_id: str, fig_re: Optional[re.Pattern[str]] = None) -> float:
+def _compile_subpanel_regex(wo: dict[str, Any], contract: CaseContract) -> Optional[re.Pattern[str]]:
+    """Build an exact sub-panel regex (e.g. Fig. 2b) when a specific panel letter is requested."""
+    raw_fig = str(wo.get("figure_id") or wo.get("target_figure") or wo.get("figure") or "").strip()
+    if raw_fig.lower().endswith(".svg"):
+        raw_fig = ""
+    search_blob = " ".join(x for x in (raw_fig, str(wo.get("title") or ""), contract.task_text[:400]) if x)
+    hits: list[tuple[str, str]] = []
+    for m in re.finditer(r"(?:\bfigs?\.?|\bfigure|图)[\s_\-]*0*(\d+)\s*([a-h])\b", search_blob, re.IGNORECASE):
+        pair = (str(int(m.group(1))), m.group(2).lower())
+        if pair not in hits:
+            hits.append(pair)
+    if not hits:
+        return None
+    alts = [rf"(?:\b(?:figs?\.?|figure)\s*0*{re.escape(n)}\s*{re.escape(l)}\b|图\s*0*{re.escape(n)}\s*{re.escape(l)})" for n, l in hits[:4]]
+    return re.compile("|".join(alts), re.IGNORECASE)
+
+
+def _score_unit(
+    u: EvidenceUnit,
+    terms: list[str],
+    fig_id: str,
+    fig_re: Optional[re.Pattern[str]] = None,
+    subpanel_re: Optional[re.Pattern[str]] = None,
+) -> float:
     low = u.text.lower()
     sc = 0.0
-    if (fig_re is not None and fig_re.search(u.text)) or (fig_id and fig_id in low):
+    if subpanel_re is not None and subpanel_re.search(u.text):
+        sc += 26.0
+    elif (fig_re is not None and fig_re.search(u.text)) or (fig_id and fig_id in low):
         sc += 18.0
     if u.is_caption:
         sc += 6.0
@@ -768,6 +803,7 @@ def retrieve_target_evidence(
     if fig_id.endswith(".svg"):
         fig_id = ""
     fig_re = _compile_fig_ref_regex(wo, contract)
+    subpanel_re = _compile_subpanel_regex(wo, contract)
     items = _workorder_items(wo, contract.task_text)
     all_terms = _tokenize_query(" ".join(items))
 
@@ -785,24 +821,31 @@ def retrieve_target_evidence(
             return True
         return False
 
-    # 1. Target figure captions, direct mentions, and concise relation prose on the target figure page
-    fig_pages: set[int] = set()
+    # 1. Target figure captions, direct mentions (preferring exact sub-panel), and concise relation prose on target figure page
+    fig_pages: set[tuple[str, int]] = set()
     if fig_re is not None or fig_id:
         fig_hits = [
             u for u in doc_units
             if (fig_re is not None and fig_re.search(u.text)) or (fig_id and fig_id in u.text.lower())
         ]
-        fig_hits.sort(key=lambda u: (0 if u.is_caption else 1, u.page, u.id))
+        fig_hits.sort(
+            key=lambda u: (
+                0 if (subpanel_re is not None and subpanel_re.search(u.text)) else 1,
+                0 if u.is_caption else 1,
+                u.page,
+                u.id,
+            )
+        )
         for u in fig_hits[:6]:
             add(u)
             if u.is_caption and u.page:
-                fig_pages.add(u.page)
+                fig_pages.add((u.source_file, u.page))
         if not fig_pages and fig_hits:
-            fig_pages.add(fig_hits[0].page)
+            fig_pages.add((fig_hits[0].source_file, fig_hits[0].page))
     if fig_pages:
         fp_scored = []
         for u in doc_units:
-            if u.page in fig_pages and u.id not in selected and len(u.text) <= 320:
+            if (u.source_file, u.page) in fig_pages and u.id not in selected and len(u.text) <= 320:
                 low = u.text.lower()
                 if any(rw in low for rw in _REL_CUES):
                     hits = sum(1 for t in all_terms if t in low)
@@ -830,7 +873,7 @@ def retrieve_target_evidence(
             continue
         ranked = []
         for u in doc_units:
-            sc = _score_unit(u, iterms, fig_id, fig_re)
+            sc = _score_unit(u, iterms, fig_id, fig_re, subpanel_re)
             if sc > 0:
                 ranked.append((sc, u.page, u.id, u))
         ranked.sort(key=lambda x: (-x[0], x[1], x[2]))
@@ -870,7 +913,7 @@ def retrieve_target_evidence(
         for nb_idx in (pos - 1, pos + 1):
             if 0 <= nb_idx < len(seq):
                 nb = seq[nb_idx]
-                if nb.id not in selected and _score_unit(nb, all_terms, fig_id, fig_re) >= 11.0:
+                if nb.id not in selected and _score_unit(nb, all_terms, fig_id, fig_re, subpanel_re) >= 11.0:
                     add(nb)
 
     # 6. Fill remaining slots by global relation-cue score
@@ -878,7 +921,7 @@ def retrieve_target_evidence(
     for u in doc_units:
         if u.id in selected:
             continue
-        sc = _score_unit(u, all_terms, fig_id, fig_re)
+        sc = _score_unit(u, all_terms, fig_id, fig_re, subpanel_re)
         if sc > 0:
             glob.append((sc, u.page, u.id, u))
     glob.sort(key=lambda x: (-x[0], x[1], x[2]))
@@ -887,18 +930,30 @@ def retrieve_target_evidence(
             break
         add(u)
 
-    # Always append concise table row summaries (up to 24, prioritizing target-figure & keyword-matched blocks)
+    # Always append concise table row summaries (up to 24 total, capped <= 10 rows per block so multi-block sheets stay balanced)
     all_trows = [u for u in units if u.kind == "table"]
     if len(all_trows) > 24:
         t_terms = all_terms or _tokenize_query(" ".join(u.text for u in doc_units[:10]))
         all_trows.sort(
             key=lambda u: (
-                0 if (fig_re is not None and fig_re.search(u.locator)) else 1,
+                0 if (subpanel_re is not None and subpanel_re.search(u.locator + " " + u.text)) else 1,
+                0 if (fig_re is not None and fig_re.search(u.locator + " " + u.text)) else 1,
                 -sum(1 for t in t_terms if t in (u.locator + " " + u.text).lower()),
                 u.id,
             )
         )
-    table_rows = all_trows[:24]
+        table_rows: list[EvidenceUnit] = []
+        per_blk: dict[str, int] = {}
+        for u in all_trows:
+            blk_pref = u.id.split(":", 1)[0]
+            if per_blk.get(blk_pref, 0) >= 10:
+                continue
+            per_blk[blk_pref] = per_blk.get(blk_pref, 0) + 1
+            table_rows.append(u)
+            if len(table_rows) >= 24:
+                break
+    else:
+        table_rows = all_trows
     return list(selected.values()) + table_rows
 
 
@@ -963,15 +1018,17 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     units: list[EvidenceUnit] = []
     missing_material: list[dict[str, Any]] = []
 
-    # Extract PDFs (A, A2, ...)
-    for idx, rel in enumerate(inventory["pdfs"]):
+    # Extract PDFs (A, A2, ...) — put primary workorder source_files first when named
+    wo_sources = [str(s).replace("\\", "/") for s in (contract.workorder.get("source_files") or [])]
+    pdfs_ordered = sorted(inventory["pdfs"], key=lambda r: (wo_sources.index(r) if r in wo_sources else 999, r))
+    for idx, rel in enumerate(pdfs_ordered):
         pref = "A" if idx == 0 else f"A{idx + 1}"
         u_list, miss = extract_pdf_units(input_dir / rel, pref, rel, tools)
         units.extend(u_list)
         missing_material.extend(miss)
 
     # Extract plain text / markdown (excluding task.md which gets prefix T, and example ref files)
-    txt_idx = len(inventory["pdfs"])
+    txt_idx = len(pdfs_ordered)
     for rel in inventory["texts"]:
         p = input_dir / rel
         if p.name.lower() in ("expected.md", "ledger.txt", "patch.txt"):
@@ -987,9 +1044,31 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             txt_idx += 1
             units.extend(extract_text_units(p, pref, rel, kind="text"))
 
+    # OCR standalone raster images when tesseract is available (gives citable R:p1.sN units for raster rebuilds)
+    tess_info_r = (tools.get("cli_tools") or {}).get("tesseract") or {}
+    if inventory["rasters"] and tess_info_r.get("available"):
+        tess_bin_r = str(tess_info_r.get("path") or "tesseract")
+        for r_idx, rel in enumerate(inventory["rasters"][:4]):
+            r_pref = "R" if r_idx == 0 else f"R{r_idx + 1}"
+            try:
+                proc_r = subprocess.run(
+                    [tess_bin_r, str(input_dir / rel), "stdout"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=20.0, check=False,
+                )
+                if proc_r.returncode == 0 and proc_r.stdout.strip():
+                    for s_i, sent in enumerate(split_sentences(proc_r.stdout), 1):
+                        units.append(
+                            EvidenceUnit(
+                                id=f"{r_pref}:p1.s{s_i}", source_file=rel, kind="text",
+                                locator=f"p1.s{s_i}", text=sent, page=1,
+                            )
+                        )
+            except Exception:
+                pass
+
     # Extract CSV/TSV/XLSX tables (B, B2, ...) — put primary workorder table first when named
     tables_ordered = list(inventory["tables"])
-    wo_sources = [str(s).replace("\\", "/") for s in (contract.workorder.get("source_files") or [])]
     tables_ordered.sort(key=lambda r: (wo_sources.index(r) if r in wo_sources else 999, r))
     table_metas: list[dict[str, Any]] = []
     for idx, rel in enumerate(tables_ordered):
@@ -1055,6 +1134,27 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
+            # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text
+            inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in (svg_inv.get("texts") or [])}
+            req_eds = wo.get("required_edits")
+            if isinstance(req_eds, list) and req_eds:
+                p_lines.append("# Workorder required_edits stubs (verify values & uncomment or edit):")
+                for r_i, item in enumerate(req_eds):
+                    if not isinstance(item, dict):
+                        continue
+                    eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").lstrip("#").strip()
+                    op_s = str(item.get("op") or item.get("action") or "").strip().lower()
+                    prop_s = str(item.get("property") or item.get("prop") or item.get("attr") or "").strip().lower()
+                    new_v = item.get("new") or item.get("to") or item.get("after") or item.get("value") or item.get("new_text")
+                    old_v = item.get("old") or item.get("from") or inv_txt_map.get(eid, "")
+                    if eid and (op_s in ("set", "set_text", "rename", "relabel", "replace", "") and prop_s in ("", "text", "label") and new_v is not None and not str(new_v).startswith("#")):
+                        o_esc = str(old_v).replace('"', '\\"')
+                        n_esc = str(new_v).replace('"', '\\"')
+                        p_lines.append(f'#   set   {eid} old="{o_esc}" new="{n_esc}" @W:/required_edits/{r_i}')
+                    elif eid and (prop_s in ("fill", "stroke", "font-weight", "font-size", "opacity", "color") or op_s in ("style", "set_style", "recolor")):
+                        pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
+                        nv = new_v if new_v is not None else item.get(pk, "")
+                        p_lines.append(f'#   style {eid} {pk}={nv} @W:/required_edits/{r_i}')
             p_lines.append("# Detected live <text> IDs (workorder-mentioned first; full list in svg_inventory.json):")
             wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
             texts_sorted = sorted(
@@ -1117,30 +1217,36 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         er_str = json.dumps(er_raw, ensure_ascii=False).lower()
         is_node_locked = (
             (isinstance(er_raw, dict) and str(er_raw.get("mode", "")).lower() == "locked_edit_v2")
-            or any(k in er_str for k in ("rename node", "recolor node", "relabel node", "retype node", "locked_edit_v2"))
+            or (
+                any(k in er_str for k in ("rename", "relabel", "recolor", "retype", "locked_edit_v2", "重命名", "更名"))
+                and not re.search(r"(?:from\s+-?\d+(?:\.\d+)?\s+to\s+-?\d|改为\s*-?\d|row_key|data_update|table)", er_str)
+            )
         )
         if is_node_locked:
             brief_lines.append(
                 "  - **How `fig.py build` handles this**: add `edit rename|recolor|retype|relabel <node_id> \"<new_value>\" @W:/edit_request` "
-                "at the end of your ledger; `fig.py build` automatically locks v1 coordinates and writes `output/versions/v2_locked_edit.svg` + `output/before_after.png`."
+                "at the end of your ledger; `fig.py build` automatically locks v1 coordinates and writes `output/versions/v2.svg` + `output/before_after.png`."
             )
         elif table_metas:
             brief_lines.append(
                 "  - **How `fig.py build` handles this**: numeric data-table v2 value updates in `W:/edit_request` are applied **AUTOMATICALLY** "
-                "by `fig.py build` (via `work/edit_request_parse.json`, writing `output/versions/v2_data_update.svg` + `output/before_after.png`). "
+                "by `fig.py build` (writing `output/versions/v2_data_update.svg` + `output/before_after.png`). "
                 "Do NOT add an `edit` line for numeric table updates and NEVER modify `/input` tables."
             )
     if wo.get("required_edits"):
         brief_lines.append(f"- Provided SVG edits (`W:/required_edits`): {json.dumps(wo['required_edits'], ensure_ascii=False)}")
         brief_lines.append(f"- Protected SVG IDs: {wo.get('protected_ids', [])}")
+    top_ranked_blocks: dict[str, dict[str, Any]] = {}
     if table_metas:
         brief_lines.append("")
         brief_lines.append("## Data Tables (for `data` / `panel` / `calc` binding)")
         brief_lines.append(
-            "- Binding syntax: `data B file=\"<rel_path>\" [sheet=\"<name>\"] [cols=\"A:C\"] key=\"<x_col>\" value=\"<y_col>\" [err=\"<paired_err_col>\"] unit=\"<unit>\" map=fill legend=\"<title>\"` "
+            "- Binding syntax (quote comma-separated multi-series `y=\"c1,c2\"` / `err=\"e1,e2\"`): "
+            "`data B file=\"<rel_path>\" [sheet=\"<name>\"] [cols=\"A:C\"] key=\"<x_col>\" value=\"<y_col>\" [err=\"<paired_err_col>\"] unit=\"<unit>\" map=fill legend=\"<title>\"` "
             "| `panel b chart=bar|line data=B x=\"<x_col>\" y=\"<y_col>\" [err=\"<paired_err_col>\"] unit=\"<unit>\" ylabel=\"<label>\" title=\"<title>\" @<prefix>:r1-rN`"
         )
         brief_fig_re = _compile_fig_ref_regex(wo, contract)
+        brief_sub_re = _compile_subpanel_regex(wo, contract)
         brief_qterms = _tokenize_query(
             " ".join(_workorder_items(wo, contract.task_text))
             + " "
@@ -1150,24 +1256,32 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             sh_info = f" sheets={tm['sheets']}" if tm.get("sheets") else ""
             brief_lines.append(f"- `{tm['id']}` file=`{tm['file']}` ({tm['row_count']} rows{sh_info}) columns={tm['columns']}")
             if tm.get("blocks"):
-                def _blk_rank(b: dict[str, Any]) -> tuple[int, int, int]:
-                    blob = f"{b.get('sheet', '')} {b.get('title', '')} {' '.join(b.get('headers') or [])} {' '.join(b.get('sample_keys') or [])}".lower()
-                    f_hit = 0 if (brief_fig_re is not None and brief_fig_re.search(f"{b.get('sheet', '')} {b.get('title', '')}")) else 1
+                def _blk_rank(b: dict[str, Any]) -> tuple[int, int, int, int]:
+                    hdr_blob = f"{b.get('sheet', '')} {b.get('title', '')} {b.get('shared_y_label', '')}"
+                    blob = f"{hdr_blob} {' '.join(b.get('headers') or [])} {' '.join(b.get('sample_keys') or [])}".lower()
+                    s_hit = 0 if (brief_sub_re is not None and brief_sub_re.search(hdr_blob)) else 1
+                    f_hit = 0 if (brief_fig_re is not None and brief_fig_re.search(hdr_blob)) else 1
                     q_hits = sum(1 for t in brief_qterms if t in blob)
-                    return (f_hit, -q_hits, 0)
+                    return (s_hit, f_hit, -q_hits, 0)
 
                 ranked_blks = sorted(tm["blocks"], key=_blk_rank)
-                for blk in ranked_blks[:40]:
+                if ranked_blks:
+                    top_ranked_blocks[tm["id"]] = ranked_blks[0]
+                for b_i, blk in enumerate(ranked_blks[:40]):
                     ttl = f' title="{blk["title"]}"' if blk.get("title") else ""
+                    yl = f' y_label="{blk["shared_y_label"]}"' if blk.get("shared_y_label") else ""
                     sk = f" keys={blk['sample_keys'][:5]}" if blk.get("sample_keys") else ""
                     brief_lines.append(
-                        f"  - block `{blk['prefix']}` sheet=`{blk['sheet']}` cols=`{blk['cols']}`{ttl} ({blk['rows']} rows) headers={blk['headers']}{sk}"
+                        f"  - block `{blk['prefix']}` sheet=`{blk['sheet']}` cols=`{blk['cols']}`{ttl}{yl} ({blk['rows']} rows) headers={blk['headers']}{sk}"
                     )
+                    if b_i < 2 and blk.get("preview"):
+                        for bpv in blk["preview"][:3]:
+                            brief_lines.append(f"    * {bpv}")
             else:
                 for sd in tm.get("sheet_details", [])[1:6]:
                     brief_lines.append(f"  - sheet `{sd['sheet']}` (`{sd['prefix']}`: {sd['rows']} rows) columns={sd['columns'][:8]}")
-            for pv in tm.get("preview", []):
-                brief_lines.append(f"  - {pv}")
+                for pv in tm.get("preview", []):
+                    brief_lines.append(f"  - {pv}")
     if svg_inv:
         brief_lines.append("")
         brief_lines.append(
@@ -1200,15 +1314,31 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         scale = "none"
         extra_hints: list[str] = []
         for tm in table_metas:
-            cols = tm.get("columns") or []
-            if len(cols) >= 2 and tm.get("row_count", 0) > 0:
+            top_b = top_ranked_blocks.get(tm["id"])
+            if top_b and len(top_b.get("columns_raw") or []) >= 2 and top_b.get("rows", 0) > 0:
+                bcols = list(top_b["columns_raw"])
+                x_c = bcols[0]
+                val_cs = [c for c in bcols[1:] if not re.search(r"(?:^|\b)(?:err|error|sd|sem|std|stdev)\b", c, re.IGNORECASE)]
+                err_cs = [c for c in bcols[1:] if re.search(r"(?:^|\b)(?:err|error|sd|sem|std|stdev)\b", c, re.IGNORECASE)]
+                y_str = ",".join(val_cs[:4] if val_cs else bcols[1:2])
+                err_part = f' err="{",".join(err_cs[:len(val_cs[:4])])}"' if err_cs else ""
+                yl_part = f' ylabel="{top_b["shared_y_label"]}"' if top_b.get("shared_y_label") else ""
                 extra_hints.append(
-                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}" key={cols[0]} value={cols[1]} unit="" map=fill legend="{cols[0]}"'
+                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}" sheet="{top_b["sheet"]}" cols="{top_b["cols"]}" key="{x_c}" value="{y_str}"{err_part} unit="" map=fill legend="{x_c}"'
                 )
                 extra_hints.append(
-                    f'# Panel hint: panel b chart=bar data={tm["id"]} x={cols[0]} y={cols[1]} unit="" title="{cols[1]} by {cols[0]}" @{tm["id"]}:r1-r{tm["row_count"]}'
+                    f'# Panel hint: panel b chart={"line" if len(val_cs) > 1 else "bar"} data={tm["id"]} x="{x_c}" y="{y_str}"{err_part}{yl_part} unit="" title="{top_b.get("title") or y_str}" @{top_b["prefix"]}:r1-r{top_b["rows"]}'
                 )
-        if wo.get("edit_request"):
+            else:
+                cols = tm.get("columns") or []
+                if len(cols) >= 2 and tm.get("row_count", 0) > 0:
+                    extra_hints.append(
+                        f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}" key="{cols[0]}" value="{cols[1]}" unit="" map=fill legend="{cols[0]}"'
+                    )
+                    extra_hints.append(
+                        f'# Panel hint: panel b chart=bar data={tm["id"]} x="{cols[0]}" y="{cols[1]}" unit="" title="{cols[1]} by {cols[0]}" @{tm["id"]}:r1-r{tm["row_count"]}'
+                    )
+        if wo.get("edit_request") and case_mode == "locked_edit_v2":
             extra_hints.append(
                 f'# Edit hint (`W:/edit_request`): edit rename <node_id> "<new_label>" @W:/edit_request'
             )

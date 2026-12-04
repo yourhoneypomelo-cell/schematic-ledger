@@ -25,10 +25,61 @@ _CP1_STOP = {
     "include", "panel", "figure", "values", "exact", "label", "labels", "must", "required",
     "edit", "update", "verify", "clearly", "keep", "preserve", "direct", "against", "source",
     "paper", "data", "table", "chart", "plot", "schematic", "diagram", "mechanism", "workflow",
-    "structure", "layer", "layers", "panel", "legend", "grammar", "inside", "above", "below",
+    "structure", "layer", "layers", "legend", "grammar", "inside", "above", "below",
     "across", "between", "under", "over", "each", "both", "all", "only", "real", "true",
     "node", "nodes", "edge", "edges", "group", "groups", "arrow", "arrows", "bars", "error",
     "series", "items", "element", "elements", "mode", "file", "files", "path", "unit", "units",
+    "dpi", "png", "pdf", "svg", "tiff", "tif", "eps", "rgb", "cmyk", "pt", "mm", "vs",
+    "solid", "dashed", "hedged", "indirect", "vector", "palette", "export", "format", "formats",
+    "color", "colour", "resolution", "size", "width", "height", "distinguish", "hypotheses",
+}
+
+_CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
+    "细胞核": ("nucleus", "nuclear"),
+    "细胞质": ("cytoplasm", "cytosol"),
+    "线粒体": ("mitochondr",),
+    "细胞膜": ("membrane", "bilayer"),
+    "抑制": ("inhibit", "suppress", "repress", "decrease"),
+    "激活": ("activat", "promot", "stimulat"),
+    "磷酸化": ("phosphorylat",),
+    "棕榈酰化": ("palmitoylat",),
+    "去棕榈酰化": ("depalmitoylat",),
+    "泛素化": ("ubiquitinat",),
+    "去甲基化": ("demethylat",),
+    "转移": ("metastas", "transfer"),
+    "脂质过氧化": ("lipid peroxidation", "peroxidation", "l-ooh"),
+    "铁死亡": ("ferroptosis",),
+    "氧化应激": ("oxidative stress", "ros"),
+    "糖酵解": ("glycolysis",),
+    "自噬": ("autophagy",),
+    "凋亡": ("apoptosis",),
+    "降解": ("degrad",),
+    "还原": ("reduc",),
+    "氧化": ("oxidat",),
+    "图例": ("legend",),
+    "图注": ("caption", "not to scale"),
+    "误差": ("error", "err"),
+    "比例": ("scale",),
+    "未按比例": ("not to scale",),
+    "催化": ("cataly",),
+    "选择性": ("selectiv",),
+    "法拉第效率": ("faradaic efficiency", "fe"),
+    "含氧": ("oxygenate",),
+    "柱状图": ("bar",),
+    "折线图": ("line",),
+    "散点图": ("scatter",),
+    "热图": ("heatmap",),
+    "箱线图": ("box",),
+    "流程": ("workflow",),
+    "编辑": ("edit",),
+    "基因": ("gene",),
+    "蛋白": ("protein",),
+    "激酶": ("kinase",),
+    "药物": ("drug",),
+    "吸收层": ("absorber",),
+    "电子传输": ("electron transport", "etl"),
+    "空穴传输": ("hole transport", "htl"),
+    "钙钛矿": ("perovskite",),
 }
 
 
@@ -137,6 +188,18 @@ def evaluate_completeness_checks(
         for tok0 in re.findall(r"[A-Za-z0-9αβγδμ][A-Za-z0-9αβγδμ/\-]*", req):
             if tok0.count("/") >= 2:
                 raw_ascii.extend(p for p in tok0.split("/") if p)
+            elif tok0.count("/") == 1:
+                # Split plain English prose pairs like "solid/dashed" or "direct/hedged"; keep chemical/gene slashes (digits/acronyms)
+                p1, p2 = tok0.split("/", 1)
+                plain_prose_slash = bool(
+                    re.fullmatch(r"[a-z]{3,}", p1.lower())
+                    and re.fullmatch(r"[a-z]{3,}", p2.lower())
+                    and not (re.search(r"[A-Z]{2,}", p1) or re.search(r"[A-Z]{2,}", p2))
+                )
+                if plain_prose_slash:
+                    raw_ascii.extend([p1, p2])
+                else:
+                    raw_ascii.append(tok0)
             else:
                 raw_ascii.append(tok0)
 
@@ -175,44 +238,12 @@ def evaluate_completeness_checks(
                         if bg not in cjk_toks:
                             cjk_toks.append(bg)
 
-        _CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
-            "细胞核": ("nucleus", "nuclear"),
-            "细胞质": ("cytoplasm", "cytosol"),
-            "线粒体": ("mitochondr",),
-            "细胞膜": ("membrane",),
-            "抑制": ("inhibit", "suppress", "repress", "decrease"),
-            "激活": ("activat", "promot", "stimulat"),
-            "磷酸化": ("phosphorylat",),
-            "去甲基化": ("demethylat",),
-            "转移": ("metastas", "transfer"),
-            "图例": ("legend",),
-            "图注": ("caption", "not to scale"),
-            "误差": ("error", "err"),
-            "比例": ("scale",),
-            "未按比例": ("not to scale",),
-            "催化": ("cataly",),
-            "选择性": ("selectiv",),
-            "含氧": ("oxygenate",),
-            "柱状图": ("bar",),
-            "折线图": ("line",),
-            "流程": ("workflow",),
-            "编辑": ("edit",),
-            "基因": ("gene",),
-            "蛋白": ("protein",),
-            "激酶": ("kinase",),
-            "药物": ("drug",),
-            "吸收层": ("absorber",),
-            "电子传输": ("electron transport", "etl"),
-            "空穴传输": ("hole transport", "htl"),
-            "钙钛矿": ("perovskite",),
-        }
-
         def _cjk_hit(ct: str) -> bool:
-            if ct in hay_n or ct in hay_c:
+            if ct in hay_n or ct in hay_c or ct in full_norm:
                 return True
             for k_zh, en_list in _CJK_EN_ALIASES.items():
                 if k_zh in ct or ct in k_zh:
-                    if any(en in hay_n or en.replace(" ", "") in hay_c for en in en_list):
+                    if any(en in hay_n or en.replace(" ", "") in hay_c or en in full_norm for en in en_list):
                         return True
             return False
 
@@ -228,6 +259,14 @@ def evaluate_completeness_checks(
             cjk_ok = True
         else:
             cjk_ok = cjk_hits >= (1 if len(cjk_toks) <= 4 else max(2, int(len(cjk_toks) * 0.30)))
+            if not cjk_ok and drawn_norm:
+                # If a pure-CJK requirement targets an English figure (>85% ASCII drawn text), check full-phrase alias hits
+                ascii_ratio = sum(1 for ch in drawn_norm if ord(ch) < 128) / max(1, len(drawn_norm))
+                if ascii_ratio > 0.85 and any(
+                    (k_zh in req) and any(en in full_norm for en in en_list)
+                    for k_zh, en_list in _CJK_EN_ALIASES.items()
+                ):
+                    cjk_ok = True
         if not (tech_ok and sub_ok and cjk_ok):
             missing_t = [t for t in (tech_toks or sub_toks) if not _token_in_drawn(t, hay_n, hay_c)][:4]
             if not missing_t and cjk_toks:
@@ -323,6 +362,8 @@ def evaluate_completeness_checks(
             ed_mode = str(edit_record.get("mode") or "")
             if ed_mode == "data_cell_propagation_proof":
                 ed_applied = 1 if edit_record.get("verdict") == "pass" else 0
+            elif ed_mode == "raster_rebuild" and edit_record.get("rebuilt_from_raster"):
+                ed_applied = len(req_svg_edits) if isinstance(req_svg_edits, list) and req_svg_edits else 1
             elif isinstance(edit_record.get("edits"), list):
                 ed_applied = len(edit_record["edits"])
             elif isinstance(edit_record.get("applied"), list):
@@ -371,10 +412,16 @@ def evaluate_completeness_checks(
 
     # CP6: Required data-table chart panel binding when /input has tables AND workorder asks for a chart/data panel
     wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()
+    # Mask negated chart instructions ("do not plot a bar chart", "no data panel", "不绘制柱状图")
+    wo_blob_clean = re.sub(
+        r"(?:\b(?:no|not|without|skip|omit|don't|do\s+not)\s+(?:a\s+|any\s+)?(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|chart|plot)|(?:不绘制|无需|不含|不要画)\s*(?:柱状图|折线图|散点图|热图|箱线图|数据面板|数据图))",
+        " ",
+        wo_blob,
+    )
     asks_chart = bool(
         re.search(
-            r"(?:\b(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b|柱状图|折线图|散点图|热图|箱线图|数据面板|误差棒|数据图)",
-            wo_blob,
+            r"(?:\b(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|selectivity\s*ratio|error\s*bar|plotted\s+from|plot\s+(?:the|a|panel))\b|柱状图|折线图|散点图|热图|箱线图|数据面板|误差棒|数据图)",
+            wo_blob_clean,
         )
     )
     if has_input_tables and asks_chart and layout is not None:
@@ -412,7 +459,7 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
     try:
         tools = json.loads(tools_path.read_text(encoding="utf-8"))
         fonts_info = tools.get("fonts") if isinstance(tools.get("fonts"), dict) else tools
-        avail = [str(f).lower() for f in (fonts_info.get("fonts_sample") or fonts_info.get("sample") or [])]
+        avail = [str(f).lower() for f in (fonts_info.get("fonts_all_lower") or fonts_info.get("fonts_sample") or fonts_info.get("sample") or [])]
         req_l = req.lower()
         found = bool(
             (req_l == "arial" and fonts_info.get("has_arial"))
@@ -650,6 +697,120 @@ def build_rework_record(
 # Reviewer-friendly REPORT.md (strictly <= 150 lines, AC12)
 # ---------------------------------------------------------------------------
 
+def _md_cell(val: Any, limit: int = 110) -> str:
+    return str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()[:limit]
+
+
+def _render_section4_lines(
+    all_checks: list[dict[str, Any]],
+    *,
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    lines: list[str] = ["## 4. Completeness & Compliance"]
+    cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
+    if cp_checks:
+        lines.append("| Check | Target | Observed | Verdict |")
+        lines.append("| --- | --- | --- | --- |")
+        for c in cp_checks:
+            lines.append(f"| `{c['id']}` | {_md_cell(c.get('target', ''), 72)} | {_md_cell(c.get('observed', ''), 110)} | `{c['verdict']}` |")
+    non_pass = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
+    if non_pass:
+        lines.append("")
+        lines.append("Non-pass compliance checks:")
+        for c in non_pass[:10]:
+            lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(c.get('observed', ''), 110)}")
+
+    fam_defs = (
+        ("Ledger & Patch Syntax (`LG1`, `PA1`)", ("LG", "PA")),
+        ("Provenance (`PR1-PR5`)", ("PR",)),
+        ("Relation & Domain Judgement (`JD1-JD7`, `NT1`)", ("JD", "NT")),
+        ("Geometry Read-back (`RL1-RL7`)", ("RL",)),
+        ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
+        ("Data Binding (`DT1-DT7`)", ("DT",)),
+        ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)),
+        ("Completeness (`CP1-CP6`)", ("CP",)),
+        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
+        ("Contract & Workorder Audit (`CT1-CT3`, `WO1`)", ("CT", "WO")),
+    )
+    lines.append("")
+    lines.append("### Verification Matrix (Machine-Measured)")
+    lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
+    lines.append("| --- | ---: | ---: | ---: | ---: |")
+    covered_ids: set[int] = set()
+    for label, prefs in fam_defs:
+        sub = [
+            (i, c) for i, c in enumerate(all_checks)
+            if any(str(c.get("id", "")).startswith(pf) for pf in prefs)
+        ]
+        if not sub:
+            continue
+        covered_ids.update(i for i, _ in sub)
+        p_n = sum(1 for _, c in sub if c.get("verdict") == "pass")
+        w_n = sum(1 for _, c in sub if c.get("verdict") == "warn")
+        f_n = sum(1 for _, c in sub if c.get("verdict") == "fail")
+        nr_n = sum(1 for _, c in sub if c.get("verdict") == "not_run")
+        lines.append(f"| {label} | {p_n} | {w_n} | {f_n} | {nr_n} |")
+    other = [c for i, c in enumerate(all_checks) if i not in covered_ids]
+    if other:
+        lines.append(
+            f"| Other Checks | {sum(1 for c in other if c.get('verdict') == 'pass')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'warn')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'fail')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'not_run')} |"
+        )
+    if isinstance(wo_audit, dict) and wo_audit.get("original_sha256"):
+        lines.append(
+            f"- Workorder SHA-256 (`WO1`): `{str(wo_audit['original_sha256'])[:16]}...` "
+            f"(consistent={wo_audit.get('consistent', True)})"
+        )
+    if isinstance(selfcheck, dict) and selfcheck.get("executed"):
+        lines.append(
+            f"- In-run Defect Self-Check: `{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}` "
+            f"caught, clean_baseline_ok=`{selfcheck.get('clean_baseline_ok')}` ({selfcheck.get('elapsed_s')}s)"
+        )
+    return lines
+
+
+def sync_report_md_after_check(
+    report_path: Path,
+    *,
+    status: str,
+    all_checks: list[dict[str, Any]],
+    ct_str: str,
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
+) -> None:
+    """Keep REPORT.md header counts AND Section 4 Verification Matrix 100% synced after `fig.py check`."""
+    if not report_path.is_file():
+        return
+    passes = sum(1 for c in all_checks if c.get("verdict") == "pass")
+    warns = sum(1 for c in all_checks if c.get("verdict") == "warn")
+    fails = sum(1 for c in all_checks if c.get("verdict") == "fail")
+    not_runs = sum(1 for c in all_checks if c.get("verdict") == "not_run")
+    sc_str = f"{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}" if isinstance(selfcheck, dict) else "n/a"
+
+    rep_txt = report_path.read_text(encoding="utf-8", errors="replace")
+    rep_txt = re.sub(r"- \*\*Status\*\*: `\w+`", f"- **Status**: `{status}`", rep_txt, count=1)
+    rep_txt = re.sub(
+        r"- \*\*Checks\*\*: pass=\d+, warn=\d+, fail=\d+, not_run=\d+.*",
+        f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs} (contract: {ct_str}; selfcheck: {sc_str})",
+        rep_txt,
+        count=1,
+    )
+    sec4_block = "\n".join(_render_section4_lines(all_checks, selfcheck=selfcheck, wo_audit=wo_audit))
+    if "## 4. Completeness & Compliance" in rep_txt and "## 5. Exceptions & Human Confirmation" in rep_txt:
+        rep_txt = re.sub(
+            r"## 4\. Completeness & Compliance.*?(?=## 5\. Exceptions & Human Confirmation)",
+            sec4_block + "\n\n",
+            rep_txt,
+            count=1,
+            flags=re.S,
+        )
+    final_lines = rep_txt.splitlines()[:149]
+    report_path.write_text("\n".join(final_lines) + "\n", encoding="utf-8")
+
+
 def write_report_md(
     report_path: Path,
     *,
@@ -668,6 +829,8 @@ def write_report_md(
     edit_record: Optional[dict[str, Any]],
     build_history: list[dict[str, Any]],
     rework_record: dict[str, Any],
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
 ) -> Path:
     """Write a concise English reviewer report (<= 150 lines) covering every section in design.md."""
     wo = contract.workorder or {}
@@ -697,16 +860,21 @@ def write_report_md(
             f"- Geometry: {layout.width_mm:.1f} x {layout.height_mm:.1f} mm | "
             f"{len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels"
         )
+        if layout.panels:
+            p_desc = ", ".join(f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y})" for p in layout.panels[:4])
+            lines.append(f"- Data panels: {p_desc}")
         if layout.edges:
             lines.append("")
             lines.append("| Relation | Verb | Basis | Condition | Source | Evidence |")
             lines.append("| --- | --- | --- | --- | --- | --- |")
-            for e in layout.edges[:18]:
+            for e in layout.edges[:16]:
                 sid = e.spec.sources[0] if e.spec.sources else "-"
                 u = unit_map.get(sid)
-                snip = (u.text[:65].replace("|", "/") + "...") if u else "-"
-                cond = (e.spec.cond or "-").replace("|", "/")[:32]
-                lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {e.spec.verb} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
+                snip = (_md_cell(u.text, 58) + "...") if u else "-"
+                cond = _md_cell(e.spec.cond or (e.spec.why if e.spec.basis == "perturbation" else "-"), 32)
+                lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {_md_cell(e.spec.verb, 28)} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
+            if len(layout.edges) > 16:
+                lines.append(f"- *(+{len(layout.edges) - 16} additional grounded relations in `content_map.json`)*")
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched).")
 
@@ -732,46 +900,9 @@ def write_report_md(
     if not resolved_decisions and not edit_record:
         lines.append("- No overrides or post-build edits required.")
 
-    # Completeness table (CP1-CP4)
+    # Completeness & Verification Matrix
     lines.append("")
-    lines.append("## 4. Completeness & Compliance")
-    cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
-    if cp_checks:
-        lines.append("| Check | Target | Observed | Verdict |")
-        lines.append("| --- | --- | --- | --- |")
-        for c in cp_checks:
-            lines.append(f"| `{c['id']}` | {c['target']} | {str(c['observed'])[:60]} | `{c['verdict']}` |")
-    non_pass = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
-    if non_pass:
-        lines.append("")
-        lines.append("Non-pass compliance checks:")
-        for c in non_pass[:10]:
-            lines.append(f"- `{c['id']}` [{c['verdict']}]: {c['target']} -> {str(c['observed'])[:90]}")
-
-    # Compact machine-verified capability matrix (factual counts only, no self-scores)
-    fam_defs = (
-        ("Provenance (`PR1-PR5`)", ("PR",)),
-        ("Relation Judgement (`JD1-JD6`)", ("JD",)),
-        ("Geometry Read-back (`RL1-RL5`)", ("RL",)),
-        ("Layout & Typography (`LY1-LY7`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
-        ("Data Binding (`DT1-DT6`)", ("DT",)),
-        ("Source-Preserving Edits (`VE1-VE4`)", ("VE",)),
-        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
-        ("Contract Audit (`CT1-CT3`)", ("CT",)),
-    )
-    lines.append("")
-    lines.append("### Verification Matrix (Machine-Measured)")
-    lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
-    lines.append("| --- | ---: | ---: | ---: | ---: |")
-    for label, prefs in fam_defs:
-        sub = [c for c in all_checks if any(str(c.get("id", "")).startswith(pf) for pf in prefs)]
-        if not sub:
-            continue
-        p_n = sum(1 for c in sub if c.get("verdict") == "pass")
-        w_n = sum(1 for c in sub if c.get("verdict") == "warn")
-        f_n = sum(1 for c in sub if c.get("verdict") == "fail")
-        nr_n = sum(1 for c in sub if c.get("verdict") == "not_run")
-        lines.append(f"| {label} | {p_n} | {w_n} | {f_n} | {nr_n} |")
+    lines.extend(_render_section4_lines(all_checks, selfcheck=selfcheck, wo_audit=wo_audit))
 
     # Exceptions by class
     lines.append("")

@@ -25,3 +25,9 @@ Re-serializing a third-party SVG through `ElementTree.tostring()` rewrites names
 
 ## 8. Keep Tool Output Short with Conclusions & Next Action Last
 Agent harnesses truncate long stdout to its tail. Capping command output to `<= 40` lines (`<= 80` for `scan`), writing detailed tables to disk (`/app/work/brief.md`, `/app/output/REPORT.md`), and printing `Elapsed:` and `Next:` in the final line prevents critical failures from being clipped.
+
+## 9. Flatten SVG Gradients Before PyMuPDF Fallback & Serialize Compact JSON Before Trimming
+When headless Chromium is absent on minimal Linux containers, PyMuPDF (`fitz`) parses SVG `<linearGradient>` fills inconsistently, turning cards dark/black and tripping `EX2`. Flattening `<defs>` gradients to crisp solid editorial colors strictly in-memory for the PyMuPDF route preserves bright, legible fallback exports without altering `figure.svg`. Similarly, attempting compact JSON serialization (`separators=(",", ":")`) BEFORE truncating `result.json` keeps full `compliance_checks` (~60 items) and rich `content_map` intact under the 32 KB ceiling.
+
+## 10. Keep `SKILL.md` Lean & Single-File to Avoid Token Exhaustion in Dense Mechanisms
+Because `SKILL.md` is re-injected on every model turn, bloating the prompt with long exhaustive attribute lists or mandatory multi-file ledger splitting increases context pressure and drives `max-tokens` turn failures on dense multi-relation mechanisms. Keeping `SKILL.md` concise (`~9 KB`, single `/app/work/ledger.txt`) while offloading optional advanced syntax (`shape=`, `ptm=`, `icon=`, 2D `at=`) to on-demand `docs/GRAMMAR.md` preserves scientific recall and execution reliability.

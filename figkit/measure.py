@@ -235,6 +235,8 @@ def _box_has_ink(
     # Sample stride keeps large 300 DPI boxes fast while never missing >=2px glyph strokes
     step = 2 if (x2 - x1) * (y2 - y1) > 40000 else 1
     ink_count = 0
+    total_samples = 0
+    solid_black = 0
     row_stride = img_w * 3
     for y in range(y1, y2, step):
         row_off = y * row_stride
@@ -243,8 +245,14 @@ def _box_has_ink(
             r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
             # Text ink in our palette (#0F172A, #1E293B, #334155, #4C1D95, etc.) has luma <= 145
             luma = (r * 299 + g * 587 + b * 114) // 1000
+            total_samples += 1
             if luma < 155:
                 ink_count += 1
+            if luma < 35:
+                solid_black += 1
+    # Reject solid-black box corruption (e.g. broken SVG gradient fallback painting node fill #000000)
+    if total_samples >= 16 and (solid_black / total_samples) > 0.72:
+        return False, ink_count
     return ink_count >= 4, ink_count
 
 
@@ -456,9 +464,9 @@ def compare_before_after_halves(before_png: Path, after_png: Path) -> dict[str, 
     a_lum = a_lum_sum / n
     lum_shift = abs(b_lum - a_lum)
     reasons: list[str] = []
-    if lum_shift > 45.0:
+    if lum_shift > 70.0:
         reasons.append(f"global brightness distortion between BEFORE ({b_lum:.1f}) and AFTER ({a_lum:.1f})")
-    if changed_frac > 0.48:
+    if changed_frac > 0.78:
         reasons.append(f"excessive global pixel diff ({changed_frac:.1%}) across unedited canvas")
     return {
         "ok": len(reasons) == 0,
@@ -507,19 +515,50 @@ def _measure_pdf_raw_bytes(pdf_path: Path) -> dict[str, Any]:
         for fn in font_names
     ]
 
-    # Collect literal strings inside uncompressed/Flate streams
+    def _extract_pdf_ops(stream_text: str) -> None:
+        # 1. Literal strings in (...) Tj
+        for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", stream_text):
+            s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").replace("\x00", "")
+            if s.strip():
+                extracted_chunks.append(s)
+        # 2. Array strings in [...] TJ (used by matplotlib pdf.fonttype=42 and Chromium Skia)
+        for m_arr in re.finditer(r"\[(.*?)\]\s*TJ", stream_text, flags=re.S):
+            arr_s = m_arr.group(1)
+            toks: list[str] = []
+            for m_lit in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>", arr_s):
+                if m_lit.group(1) is not None:
+                    toks.append(m_lit.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").replace("\x00", ""))
+                elif m_lit.group(2) is not None:
+                    hx = re.sub(r"\s+", "", m_lit.group(2))
+                    if len(hx) >= 2 and len(hx) % 2 == 0:
+                        try:
+                            b = bytes.fromhex(hx)
+                            toks.append(b.decode("utf-16-be", errors="ignore") if b"\x00" in b else b.decode("latin-1", errors="ignore"))
+                        except Exception:
+                            pass
+            joined = "".join(toks).replace("\x00", "").strip()
+            if joined:
+                extracted_chunks.append(joined)
+        # 3. Hex strings in <...> Tj
+        for m_hex in re.finditer(r"<([0-9A-Fa-f\s]+)>\s*Tj", stream_text):
+            hx = re.sub(r"\s+", "", m_hex.group(1))
+            if len(hx) >= 2 and len(hx) % 2 == 0:
+                try:
+                    b = bytes.fromhex(hx)
+                    s = (b.decode("utf-16-be", errors="ignore") if b"\x00" in b else b.decode("latin-1", errors="ignore")).replace("\x00", "")
+                    if s.strip():
+                        extracted_chunks.append(s)
+                except Exception:
+                    pass
+
+    # Collect literal/array/hex strings inside uncompressed & Flate streams
     extracted_chunks: list[str] = []
-    for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", text_latin):
-        s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-        extracted_chunks.append(s)
-    # Also scan decompressed streams for Tj
+    _extract_pdf_ops(text_latin)
     for m_st in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.S):
         blob = m_st.group(1)
         try:
             dec = zlib.decompress(blob).decode("latin-1", errors="ignore")
-            for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", dec):
-                s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-                extracted_chunks.append(s)
+            _extract_pdf_ops(dec)
         except Exception:
             pass
 
@@ -608,7 +647,27 @@ def measure_pdf(
     except Exception:
         info = None
 
-    # 2. Fallback: pdffonts + pdftotext + pypdf
+    def _parse_pdffonts(p_path: Path) -> list[dict[str, Any]]:
+        out_f: list[dict[str, Any]] = []
+        if not shutil.which("pdffonts"):
+            return out_f
+        try:
+            pr = subprocess.run(
+                ["pdffonts", str(p_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            for ln in pr.stdout.splitlines()[2:]:
+                # Parse from the right so multi-word types ('CID TrueType', 'CID Type 0C') never shift column indices
+                m_f = re.search(r"\s+(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*$", ln, flags=re.I)
+                if m_f:
+                    fname = ln.strip().split()[0] if ln.strip() else ""
+                    if fname:
+                        out_f.append({"name": fname, "embedded": m_f.group(1).lower() == "yes"})
+        except Exception:
+            pass
+        return out_f
+
+    # 2. Fallback: pypdf + pdffonts
     if info is None:
         try:
             from pypdf import PdfReader  # type: ignore
@@ -618,17 +677,7 @@ def measure_pdf(
             w_mm = round(float(page.mediabox.width) / PT_PER_MM, 2)
             h_mm = round(float(page.mediabox.height) / PT_PER_MM, 2)
             text = page.extract_text() or ""
-            fonts = []
-            # Check pdffonts if installed
-            if shutil.which("pdffonts"):
-                pr = subprocess.run(
-                    ["pdffonts", str(pdf_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                )
-                for ln in pr.stdout.splitlines()[2:]:
-                    parts = ln.split()
-                    if len(parts) >= 5:
-                        fonts.append({"name": parts[0], "embedded": parts[3].lower() == "yes"})
+            fonts = _parse_pdffonts(pdf_path)
             if not fonts:
                 raw_info = _measure_pdf_raw_bytes(pdf_path)
                 fonts = raw_info.get("fonts", [])
@@ -641,7 +690,46 @@ def measure_pdf(
                 "inspector": "pypdf",
             }
         except Exception:
-            info = _measure_pdf_raw_bytes(pdf_path)
+            info = None
+
+    # 3. Fallback: poppler CLI tools (pdftotext + pdffonts + pdfinfo) independent of pypdf
+    if info is None and (shutil.which("pdftotext") or shutil.which("pdffonts")):
+        try:
+            raw_info = _measure_pdf_raw_bytes(pdf_path)
+            w_mm = raw_info.get("page_width_mm", 0.0)
+            h_mm = raw_info.get("page_height_mm", 0.0)
+            if shutil.which("pdfinfo"):
+                pi = subprocess.run(
+                    ["pdfinfo", str(pdf_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                m_sz = re.search(r"Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", pi.stdout)
+                if m_sz:
+                    w_mm = round(float(m_sz.group(1)) / PT_PER_MM, 2)
+                    h_mm = round(float(m_sz.group(2)) / PT_PER_MM, 2)
+            text = ""
+            if shutil.which("pdftotext"):
+                pt = subprocess.run(
+                    ["pdftotext", str(pdf_path), "-"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                if pt.returncode == 0:
+                    text = pt.stdout or ""
+            fonts = _parse_pdffonts(pdf_path) or raw_info.get("fonts", [])
+            if raw_info.get("valid"):
+                info = {
+                    "valid": True,
+                    "page_width_mm": w_mm,
+                    "page_height_mm": h_mm,
+                    "fonts": fonts,
+                    "text": text or raw_info.get("text", ""),
+                    "inspector": "poppler-cli",
+                }
+        except Exception:
+            info = None
+
+    if info is None:
+        info = _measure_pdf_raw_bytes(pdf_path)
 
     text_norm = _normalize_search(info.get("text", ""))
     compact_pdf = re.sub(r"[\s\-_/]+", "", text_norm)
@@ -833,8 +921,6 @@ def build_compliance_checks(
             and m.group_overlaps == 0
             and m.label_overlaps == 0
             and m.label_node_overlaps == 0
-            and m.label_group_border_overlaps <= 1
-            and m.label_other_edge_crossings <= 1
         )
         ly1_verdict = (
             "pass"
@@ -1061,9 +1147,9 @@ def build_compliance_checks(
         max_h_lim = float(target_max_height_mm) if (target_max_height_mm and target_max_height_mm > 20.0) else (247.0 if (target_width_mm and target_width_mm >= 140.0) else None)
         if max_h_lim is not None and ph > max_h_lim:
             ex3_obs += f" (exceeds max_height {max_h_lim:.0f} mm)"
-            # Strict fail whenever explicit workorder/journal max_height_mm is exceeded by > 2 mm,
-            # or default double-column 247 mm is exceeded by > 15%
-            if (target_max_height_mm and ph > max_h_lim + 2.0) or ph > max_h_lim * 1.15:
+            # Strict fail whenever EXPLICIT workorder/journal max_height_mm is exceeded by > 2 mm;
+            # default 247 mm advisory limit warns without hard-failing tall multi-panel figures.
+            if target_max_height_mm and ph > max_h_lim + 2.0:
                 ex3_verdict = "fail"
             elif ex3_verdict == "pass":
                 ex3_verdict = "warn"

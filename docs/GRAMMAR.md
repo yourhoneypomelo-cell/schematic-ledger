@@ -27,7 +27,9 @@ Calibrated directly against 443 real published *Nature*, *Science*, *Cell*, *Nat
 ## Containment, Vector Iconography, Sculpted Motifs & Routing
 
 Compartment membership, cellular localization, device stack layers, and multi-subunit complexes MUST be encoded as nested containers (`group <gid> "..."` + `in=<gid>`), NEVER as edges (`RL2`, `RL5`).
-- **22 Deterministic Pure-SVG Scientific Vector Icons (`figkit/icons.py`)**: nodes automatically receive a crisp left-aligned vector glyph matched by discipline and form (`molecule`, `catalyst`, `enzyme`, `receptor`, `dna`, `complex`, `drug`, `ferroptosis`, `cell`, `clinical`, `redox`, `tube`, `antibody`, `scissors`, `column`, `tag`, `spectrum`, `electrode`, `absorber`, `transport`, `nanosheet`, `metric`, `defect`, `gear`) with subtle vertical editorial `<linearGradient>` card fills, overridable via `icon=<name|none>`.
+- **24 Deterministic Pure-SVG Scientific Vector Icons (`figkit/icons.py`)**: nodes automatically receive a crisp left-aligned vector glyph matched by discipline and form (`molecule`, `catalyst`, `enzyme`, `receptor`, `dna`, `complex`, `drug`, `ferroptosis`, `cell`, `clinical`, `redox`, `tube`, `antibody`, `scissors`, `column`, `tag`, `spectrum`, `electrode`, `absorber`, `transport`, `nanosheet`, `metric`, `defect`, `gear`) with subtle vertical editorial `<linearGradient>` card fills, overridable via `icon=<name|none>`.
+- **Semantic Shapes, PTM Badges & Exact Perimeter Anchoring**: nodes support `shape=pill|capsule|hexagon|diamond|ellipse` and top-right post-translational modification badges (`ptm="P,Palm,Ub,Ac,Me"`). Connectors entering/leaving non-rectangular shapes terminate flush on the exact visible shape boundary (with sharp-vertex preference on diamonds) verified by `LY3` and `RL3`.
+- **6 Chart Types & 2D Multi-Panel Grids**: `panel` supports `chart=bar|line|hbar|scatter|heatmap|box`, multi-series quoted `y="c1,c2"` / `err="e1,e2"`, `scale=log` (with minor decade ticks), optional `fit=linear` OLS trendline on `scatter`, and arbitrary 2D grid composition via `at=r1-r2,c1-c2` (e.g., `a / (b | c)`).
 - **Sculpted Compartment Motifs**:
   - `style=membrane` / `bilayer` renders an authentic repeating phospholipid bilayer ribbon (hydrophilic head beads + paired wavy hydrophobic tails aligned directly behind transmembrane proteins), with edge labels automatically routed clear of the head-bead band.
   - Nuclear compartments (`Nucleus`, `Chromatin`) render as double-walled dashed nuclear-pore envelopes with a subtle corner DNA double-helix motif.
@@ -44,7 +46,7 @@ Compartment membership, cellular localization, device stack layers, and multi-su
 - Chemical formulas — including parenthesized stoichiometry with italic variables (`Ni(OH)x`, `Ni(OH)2`, `Co(OH)2`, `(NH4)2S2O8`) and ionic charges (`NO3-`, `NO2-`, `OH-`, `NH4+`, `Ca2+`, `Fe3+`, `SO42-`, `H+`, `e-`) — physical symbols (`Eg`), unit exponents (`cm-2`, `min-1`, `mL-1`), and explicit `_{...}`/`^{...}` tokens render with true relative-`dy` `<tspan>` subscripts and superscripts.
 - Inline ASCII arrows (`->`, `-->`, `<->`, `=>`) automatically normalize to solid typographic Unicode arrows (`→`, `↔`, `⇒`).
 - Biological gene/protein/site identifiers (`H3K9me2`, `AMPKα2`, `PHF2`, `CDH1`, `GPX4`, `Cys66`, `S655`, `STAT3,5`, `PI3K`, `Cu/30Ag`) stay unsplit on the baseline.
-- Universal Arial font stack (`Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif`); minimum printed font stays `>= 5.0 pt` (`>= 6.0 pt` target).
+- Universal Arial font stack (`Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif`, automatically appending CJK sans-serif fallbacks when Chinese characters are present); minimum printed font stays `>= 5.0 pt` (`>= 6.0 pt` target).
 
 ## Legend Placement Rules
 

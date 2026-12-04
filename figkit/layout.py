@@ -153,6 +153,7 @@ class LegendItem:
     stroke: str
     dash: str
     rect: Rect
+    lines: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -226,6 +227,7 @@ class FigureLayout:
     scale_true_ratio: float = 0.0
     scale_drawn_ratio: float = 0.0
     scale_distortion: float = 1.0
+    legend_font_size: float = 7.4
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -267,6 +269,49 @@ def measure_text_pt(text: str, font_size: float, bold: bool = False) -> float:
     return total * font_size * scale
 
 
+_CJK_PUNCT_NO_LEAD = set("，。；：、）】》」』！？,.);:!?")
+_CJK_PUNCT_NO_TRAIL = set("（【《「『“‘(")
+
+
+def _has_cjk(text: str) -> bool:
+    return any(0x2E80 <= ord(ch) <= 0x9FFF for ch in text)
+
+
+def _split_wrappable_tokens(text: str) -> list[str]:
+    """Split text into wrappable tokens: whitespace-delimited for ASCII, character/chunk-aware for CJK."""
+    if not _has_cjk(text):
+        return text.split()
+    raw_chunks = re.findall(r"[\u2e80-\u9fff]|[^\s\u2e80-\u9fff]+", text)
+    out: list[str] = []
+    pending_prefix = ""
+    for ch in raw_chunks:
+        if len(ch) == 1 and ch in _CJK_PUNCT_NO_TRAIL:
+            pending_prefix += ch
+            continue
+        if pending_prefix:
+            ch = pending_prefix + ch
+            pending_prefix = ""
+        if out and len(ch) == 1 and ch in _CJK_PUNCT_NO_LEAD:
+            out[-1] = out[-1] + ch
+        else:
+            out.append(ch)
+    if pending_prefix:
+        if out:
+            out[-1] = out[-1] + pending_prefix
+        else:
+            out.append(pending_prefix)
+    return out
+
+
+def _join_tokens(cur: str, tok: str) -> str:
+    if not cur:
+        return tok
+    # Omit artificial space between two CJK tokens or around fullwidth CJK punctuation
+    if ord(cur[-1]) >= 0x2E80 or ord(tok[0]) >= 0x2E80:
+        return f"{cur}{tok}"
+    return f"{cur} {tok}"
+
+
 def _wrap_segment(
     text: str,
     font_size: float,
@@ -275,7 +320,7 @@ def _wrap_segment(
     cont_font_size: Optional[float] = None,
     cont_bold: Optional[bool] = None,
 ) -> list[str]:
-    words = text.split()
+    words = _split_wrappable_tokens(text)
     if not words:
         return []
     lines: list[str] = []
@@ -283,7 +328,7 @@ def _wrap_segment(
     for word in words:
         use_fs = font_size if not lines else (cont_font_size if cont_font_size is not None else font_size)
         use_b = bold if not lines else (cont_bold if cont_bold is not None else bold)
-        cand = f"{cur} {word}".strip() if cur else word
+        cand = _join_tokens(cur, word) if cur else word
         if measure_text_pt(cand, use_fs, bold=use_b) <= max_w:
             cur = cand
             continue
@@ -334,11 +379,19 @@ def wrap_node_label(
     if measure_text_pt(clean, title_font, bold=True) <= max_w:
         return [clean]
 
-    # Prefer breaking cleanly before '(' when both parts are meaningful
+    # Prefer breaking cleanly before '(' or fullwidth '（' when both parts are meaningful
     paren_idx = clean.find(" (")
     if paren_idx > 1 and clean.endswith(")"):
         head = clean[:paren_idx].strip()
         tail = clean[paren_idx + 1:].strip()
+        head_lines = _wrap_segment(head, title_font, max_w, bold=True, cont_font_size=detail_font, cont_bold=False)
+        tail_lines = _wrap_segment(tail, detail_font, max_w, bold=False)
+        if head_lines and tail_lines:
+            return head_lines + tail_lines
+    fw_idx = clean.find("（")
+    if fw_idx > 1 and clean.endswith("）"):
+        head = clean[:fw_idx].strip()
+        tail = clean[fw_idx:].strip()
         head_lines = _wrap_segment(head, title_font, max_w, bold=True, cont_font_size=detail_font, cont_bold=False)
         tail_lines = _wrap_segment(tail, detail_font, max_w, bold=False)
         if head_lines and tail_lines:
@@ -853,6 +906,7 @@ def layout_figure(
     locked_canvas_w: Optional[float] = None,
     locked_schematic_y2: Optional[float] = None,
     target_max_height_mm: Optional[float] = None,
+    target_min_font_pt: float = 6.0,
     _compact_level: int = 0,
 ) -> FigureLayout:
     """Compute a complete, deterministic FigureLayout from a parsed Ledger."""
@@ -1049,14 +1103,14 @@ def layout_figure(
                     return ic_est_pad if infer_node_icon(nd.ntype, nd.label, nd.shape, getattr(nd, "icon", "")) else 0.0
 
                 def _word_w(nd: NodeSpec) -> float:
-                    toks = nd.label.split()
+                    toks = _split_wrappable_tokens(nd.label)
                     if not toks:
                         return 40.0
                     icp = _node_ic_pad(nd)
                     best = 40.0
                     in_detail = False
                     for ti, w in enumerate(toks):
-                        if w.startswith("(") or ti >= 2:
+                        if w.startswith("(") or w.startswith("（") or ti >= 2:
                             in_detail = True
                         fs = node_detail_font if in_detail else node_title_font
                         best = max(best, measure_text_pt(w, fs, bold=(not in_detail)) + icp)
@@ -1223,9 +1277,9 @@ def layout_figure(
                 else:
                     gap = base_row_gap
                     if r in group_ends_at:
-                        gap += 14.0 * v_scale
+                        gap += max(14.0, 14.0 * v_scale)
                     if (r + 1) in group_starts_at:
-                        gap += 22.0 * v_scale
+                        gap += max(16.0, 22.0 * v_scale)
                     # Give multi-line vertical edge labels between row r and r+1 generous breathing room (P14)
                     for e in ledger.edges:
                         if e.src in grid_pos and e.dst in grid_pos:
@@ -1285,9 +1339,14 @@ def layout_figure(
                 slabs_in_col = [p for p in c_list if p.is_slab]
                 if len(slabs_in_col) >= 2:
                     cur_sy = slabs_in_col[0].rect.y
+                    prev_slab: Optional[PlacedNode] = None
                     for p in slabs_in_col:
+                        if prev_slab is not None and p.spec.group != prev_slab.spec.group:
+                            # Preserve vertical separation between slabs belonging to different device groups
+                            cur_sy = max(cur_sy + 20.0, p.rect.y)
                         p.rect = Rect(p.rect.x, cur_sy, p.rect.w, p.rect.h)
                         cur_sy += p.rect.h
+                        prev_slab = p
                 non_slabs = [p for p in c_list if not p.is_slab]
                 if len(non_slabs) >= 2:
                     min_card_gap = 18.0
@@ -1414,7 +1473,8 @@ def layout_figure(
         if not any_panel_at:
             for idx, pspec in enumerate(ledger.panels):
                 letter = pspec.id.lower() if len(pspec.id) == 1 else chr(base_letter_ord + idx)
-                panel_h = (174.0 if not is_narrow else 138.0) * (1.0 if _compact_level == 0 else 0.88)
+                p_sf = 1.0 if _compact_level == 0 else (0.86 if _compact_level == 1 else 0.74)
+                panel_h = (174.0 if not is_narrow else 138.0) * p_sf
                 prect = Rect(margin_x, cursor_y, usable_w, panel_h)
                 ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
                 placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=ptitle))
@@ -1450,7 +1510,8 @@ def layout_figure(
             for gr in all_grid_rows:
                 nc_r = row_max_c[gr]
                 base_h = (150.0 if nc_r >= 2 else 166.0) if not is_narrow else 132.0
-                row_h = base_h * (1.0 if _compact_level == 0 else 0.86)
+                p_sf = 1.0 if _compact_level == 0 else (0.86 if _compact_level == 1 else 0.74)
+                row_h = base_h * p_sf
                 row_top[gr] = cursor_y
                 row_bot[gr] = cursor_y + row_h
                 cursor_y = row_bot[gr] + panel_gutter
@@ -1501,7 +1562,8 @@ def layout_figure(
 
     scale_note = ""
     raw_caption = ledger.caption_text()
-    if fig.scale == "none" and "not to scale" not in raw_caption.lower():
+    has_scale_phrase = any(k in raw_caption.lower() for k in ("not to scale", "未按比例", "非按比例"))
+    if fig.scale == "none" and not has_scale_phrase:
         scale_note = "Schematic, not to scale."
         raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
     elif fig.scale == "proportional":
@@ -1510,7 +1572,7 @@ def layout_figure(
                 f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
                 f"{scale_drawn_ratio:.1f}:1; nominal values labeled)."
             )
-            if "not to scale" not in raw_caption.lower():
+            if not has_scale_phrase:
                 raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
         else:
             scale_note = "Layer heights drawn proportional to nominal values."
@@ -1568,6 +1630,7 @@ def layout_figure(
         scale_true_ratio=round(scale_true_ratio, 3),
         scale_drawn_ratio=round(scale_drawn_ratio, 3),
         scale_distortion=round(scale_distortion, 3),
+        legend_font_size=legend_font,
     )
 
     # Height-aware vertical compaction when explicit journal/workorder target_max_height_mm is exceeded
@@ -1582,6 +1645,7 @@ def layout_figure(
         if eff_h_mm > target_max_height_mm - 1.0:
             best = result
             best_h = eff_h_mm
+            min_f_floor = max(5.2, float(target_min_font_pt or 6.0) - 0.15)
             for lvl in (1, 2):
                 cand = layout_figure(
                     ledger,
@@ -1589,15 +1653,19 @@ def layout_figure(
                     locked_canvas_w=locked_canvas_w,
                     locked_schematic_y2=locked_schematic_y2,
                     target_max_height_mm=None,
+                    target_min_font_pt=target_min_font_pt,
                     _compact_level=lvl,
                 )
                 c_scale = base_width_mm / max(1.0, cand.width_mm)
                 c_h = cand.height_mm * c_scale
                 c_clean = (
                     cand.metrics.node_overlaps <= best.metrics.node_overlaps
+                    and cand.metrics.group_overlaps <= best.metrics.group_overlaps
                     and cand.metrics.label_overlaps <= best.metrics.label_overlaps
                     and cand.metrics.label_node_overlaps <= best.metrics.label_node_overlaps
-                    and cand.metrics.min_font_pt * c_scale >= 5.2
+                    and cand.metrics.edges_through_nodes <= best.metrics.edges_through_nodes
+                    and cand.metrics.bounds_violations <= best.metrics.bounds_violations
+                    and cand.metrics.min_font_pt * c_scale >= min_f_floor
                 )
                 if c_clean and c_h < best_h:
                     best = cand
@@ -1949,7 +2017,11 @@ def _route_edges(
     # Pre-choose sides so we can distribute ports evenly on multi-edge faces
     occupied_cells = {(n.row, n.col) for n in placed_nodes}
     edge_sides: list[tuple[str, str]] = []
-    port_buckets: dict[tuple[str, str], list[tuple[float, int, str]]] = {}
+    port_buckets: dict[tuple[str, str], list[tuple[tuple[float, float], int, str]]] = {}
+
+    def _shape_of(eid: str) -> str:
+        pn_s = node_by_id.get(eid)
+        return _resolve_shape_kind(pn_s.spec) if pn_s is not None else "rect"
 
     for idx, e in enumerate(ledger.edges):
         sr, srow, scol = get_rect_and_rc(e.src)
@@ -1957,11 +2029,19 @@ def _route_edges(
         if sr is None or dr is None:
             edge_sides.append(("right", "left"))
             continue
+        if e.src == e.dst:
+            edge_sides.append(("right", "top"))
+            continue
         ss, ds = _pick_sides(sr, dr, kind, srow, scol, drow, dcol, occupied_cells)
-        # If non-adjacent in same column (skipping intermediate node), use side bypass ports
+        # Only switch same-column multi-row edges to side bypass when an intermediate cell is ACTUALLY occupied
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
-            side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
-            ss, ds = side, side
+            has_mid_blocker = any(
+                (rm, scol) in occupied_cells
+                for rm in range(min(srow, drow) + 1, max(srow, drow))
+            )
+            if has_mid_blocker:
+                side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
+                ss, ds = side, side
         # Only redirect vertical top entry to a horizontal side if ALL 3 header alignments block dr.cx (narrow 1-col group)
         if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
@@ -1977,27 +2057,30 @@ def _route_edges(
                     ds = "left" if sr.cx <= dr.cx else "right"
         edge_sides.append((ss, ds))
 
-        # Sort key along the face axis so ports don't twist/cross
-        s_sort = dr.cx if ss in ("top", "bottom") else dr.cy
-        d_sort = sr.cx if ds in ("top", "bottom") else sr.cy
+        # Sort key along the face axis with secondary perpendicular tie-breaker so nested corners don't cross
+        s_sort = (dr.cx, dr.cy) if ss in ("top", "bottom") else (dr.cy, dr.cx)
+        d_sort = (sr.cx, sr.cy) if ds in ("top", "bottom") else (sr.cy, sr.cx)
         port_buckets.setdefault((e.src, ss), []).append((s_sort, idx, "src"))
         port_buckets.setdefault((e.dst, ds), []).append((d_sort, idx, "dst"))
 
     # Assign fraction along each face for every (edge_idx, end)
     port_frac: dict[tuple[int, str], float] = {}
-    for (_, _side), items in port_buckets.items():
+    for (nid_b, _side), items in port_buckets.items():
         items.sort(key=lambda t: (t[0], t[1]))
         k = len(items)
+        is_diam_b = (_shape_of(nid_b) == "diamond")
         for pos_i, (_, eidx, end_kind) in enumerate(items):
-            frac = 0.5 if k == 1 else (0.24 + 0.52 * (pos_i / (k - 1)))
+            if k == 1:
+                frac = 0.5
+            elif is_diam_b:
+                frac = 0.36 + 0.28 * (pos_i / (k - 1))
+            else:
+                frac = 0.24 + 0.52 * (pos_i / (k - 1))
             port_frac[(eidx, end_kind)] = frac
 
     # Straighten opposing adjacent edges when one side has a single port so arrows stay laser-straight.
     # For pointed/curved shapes (diamond, ellipse), NEVER shift a single-port vertex off 0.5; instead align
     # the opposite flat box port to the vertex center whenever it stays >= 14 pt clear of sibling ports (P23).
-    def _shape_of(eid: str) -> str:
-        pn_s = node_by_id.get(eid)
-        return _resolve_shape_kind(pn_s.spec) if pn_s is not None else "rect"
 
     def _can_shift_sibling_port(eid: str, side: str, edge_idx: int, end_kind: str, new_f: float, span: float) -> bool:
         if not (0.18 <= new_f <= 0.82):
@@ -2120,9 +2203,18 @@ def _route_edges(
 
     routed_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
     group_hdr_avail: dict[str, set[str]] = {g.spec.id: {"start", "end", "middle"} for g in placed_groups}
-    placed_edges: list[PlacedEdge] = []
+    placed_edges_by_idx: dict[int, PlacedEdge] = {}
 
-    for idx, e in enumerate(ledger.edges):
+    # Route shorter-span edges first so direct inner links claim clean rails and long jumps detour cleanly
+    def _edge_span_key(item: tuple[int, EdgeSpec]) -> tuple[int, int]:
+        i_e, ee = item
+        sr_k, r1_k, c1_k = get_rect_and_rc(ee.src)
+        dr_k, r2_k, c2_k = get_rect_and_rc(ee.dst)
+        if sr_k is None or dr_k is None:
+            return (999, i_e)
+        return (abs(r2_k - r1_k) + abs(c2_k - c1_k), i_e)
+
+    for idx, e in sorted(enumerate(ledger.edges), key=_edge_span_key):
         sr, _, _ = get_rect_and_rc(e.src)
         dr, _, _ = get_rect_and_rc(e.dst)
         if sr is None or dr is None:
@@ -2130,6 +2222,37 @@ def _route_edges(
         ss, ds = edge_sides[idx]
         s_sh = _shape_of(e.src)
         d_sh = _shape_of(e.dst)
+        if e.src == e.dst:
+            p_start = _anchor_on_side(sr, "right", 0.35, s_sh)
+            p_end = _anchor_on_side(sr, "top", 0.65, s_sh)
+            chosen = [
+                p_start,
+                (sr.x2 + 16.0, p_start[1]),
+                (sr.x2 + 16.0, sr.y - 14.0),
+                (p_end[0], sr.y - 14.0),
+                p_end,
+            ]
+            for seg in zip(chosen[:-1], chosen[1:]):
+                routed_segments.append(seg)
+            estyle = EDGE_STYLES.get(e.op, EDGE_STYLES["->"])
+            dash = estyle["dash"]
+            if e.basis == "hedged" and not dash:
+                dash = "4,3"
+            lbl_text = _format_edge_label(e, src_node=node_spec_by_id.get(e.src))
+            placed_edges_by_idx[idx] = PlacedEdge(
+                spec=e,
+                points=chosen,
+                src_side="right",
+                dst_side="top",
+                label_text=lbl_text,
+                label_lines=[],
+                label_rect=None,
+                label_font_size=edge_font,
+                stroke=estyle["stroke"],
+                stroke_width=float(estyle["width"]),
+                dash=dash,
+            )
+            continue
         p_start = _anchor_on_side(sr, ss, port_frac.get((idx, "src"), 0.5), s_sh)
         p_end = _anchor_on_side(dr, ds, port_frac.get((idx, "dst"), 0.5), d_sh)
 
@@ -2401,22 +2524,21 @@ def _route_edges(
             dash = "4,3"
 
         lbl_text = _format_edge_label(e, src_node=node_spec_by_id.get(e.src))
-        placed_edges.append(
-            PlacedEdge(
-                spec=e,
-                points=chosen,
-                src_side=ss,
-                dst_side=ds,
-                label_text=lbl_text,
-                label_lines=[],
-                label_rect=None,
-                label_font_size=edge_font,
-                stroke=estyle["stroke"],
-                stroke_width=float(estyle["width"]),
-                dash=dash,
-            )
+        placed_edges_by_idx[idx] = PlacedEdge(
+            spec=e,
+            points=chosen,
+            src_side=ss,
+            dst_side=ds,
+            label_text=lbl_text,
+            label_lines=[],
+            label_rect=None,
+            label_font_size=edge_font,
+            stroke=estyle["stroke"],
+            stroke_width=float(estyle["width"]),
+            dash=dash,
         )
 
+    placed_edges = [placed_edges_by_idx[i] for i in sorted(placed_edges_by_idx)]
     _align_group_headers(placed_groups, placed_edges)
     _place_edge_labels(placed_edges, placed_nodes, placed_groups)
     return placed_edges
@@ -2619,9 +2741,9 @@ def _place_edge_labels(
             continue
 
         # Never split single words mid-word (e.g. "crosslin/king", "ubiquitin/ates") when generating wrap widths
-        words = pe.label_text.split()
+        words = _split_wrappable_tokens(pe.label_text)
         min_word_w = max((measure_text_pt(w, pe.label_font_size) for w in words), default=20.0)
-        word_floor = min(98.0, min_word_w + 1.5)
+        word_floor = min(32.0 if _has_cjk(pe.label_text) else 98.0, min_word_w + 1.5)
 
         wrap_variants: list[list[str]] = []
         seen_variants: set[tuple[str, ...]] = set()
@@ -2723,8 +2845,35 @@ def _place_edge_labels(
                     ]
                 orient_passes.append((False, lw, lh, h_shifts))
 
+                # Also compute open inter-group gutter midpoints along this segment when it crosses group borders
+                gutter_ts: list[float] = []
+                if group_border_segs and seg_len >= 18.0:
+                    cross_ts: list[float] = []
+                    if is_horiz and abs(b[0] - a[0]) > 1e-4:
+                        seg_y = a[1]
+                        for g in placed_groups:
+                            if g.rect.y <= seg_y <= g.rect.y2:
+                                for gx in (g.rect.x, g.rect.x2):
+                                    t_c = (gx - a[0]) / (b[0] - a[0])
+                                    if 0.04 < t_c < 0.96:
+                                        cross_ts.append(t_c)
+                    elif (not is_horiz) and abs(b[1] - a[1]) > 1e-4:
+                        seg_x = a[0]
+                        for g in placed_groups:
+                            if g.rect.x <= seg_x <= g.rect.x2:
+                                for gy in (g.rect.y, g.rect.y2):
+                                    t_c = (gy - a[1]) / (b[1] - a[1])
+                                    if 0.04 < t_c < 0.96:
+                                        cross_ts.append(t_c)
+                    if len(cross_ts) >= 2:
+                        cross_ts.sort()
+                        for ci in range(len(cross_ts) - 1):
+                            if cross_ts[ci + 1] - cross_ts[ci] >= 0.05:
+                                gutter_ts.append(0.5 * (cross_ts[ci] + cross_ts[ci + 1]))
+
                 for is_vert, bw, bh, shifts in orient_passes:
-                    t_samples = (0.50, 0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.18, 0.82) if is_vert else (0.50, 0.44, 0.56, 0.38, 0.62, 0.30, 0.70, 0.22, 0.78, 0.14, 0.86)
+                    base_ts = (0.50, 0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.18, 0.82) if is_vert else (0.50, 0.44, 0.56, 0.38, 0.62, 0.30, 0.70, 0.22, 0.78, 0.14, 0.86)
+                    t_samples = tuple(gutter_ts) + base_ts if gutter_ts else base_ts
                     for t in t_samples:
                         mx = a[0] + (b[0] - a[0]) * t
                         my = a[1] + (b[1] - a[1]) * t
@@ -2893,24 +3042,49 @@ def _layout_legend(
 
     pad_x = 8.0
     pad_y = 6.0
-    row_h = font_size * 1.45 + 4.0
+    base_row_h = font_size * 1.45 + 4.0
+    line_step = font_size * 1.2
     swatch_w = 22.0
     item_gap = 12.0
+    inner_w = max(60.0, usable_w - 2.0 * pad_x)
 
     cur_x = x0 + pad_x
     cur_y = y0 + pad_y
+    cur_row_h = base_row_h
     items: list[LegendItem] = []
 
     for kind_i, op, lbl, stroke, dash in entries:
-        text_w = measure_text_pt(lbl, font_size)
-        iw = (swatch_w if kind_i == "edge" else 10.0) + text_w + 6.0
+        sw = swatch_w if kind_i == "edge" else 10.0
+        max_lbl_w = max(40.0, inner_w - sw - 6.0)
+        raw_text_w = measure_text_pt(lbl, font_size)
+        if raw_text_w <= max_lbl_w:
+            item_lines = [lbl]
+            text_w = raw_text_w
+        else:
+            item_lines = wrap_plain_text(lbl, font_size, max_lbl_w, bold=False) or [lbl]
+            text_w = max(measure_text_pt(ln, font_size) for ln in item_lines)
+        iw = sw + text_w + 6.0
+        ih = max(base_row_h, len(item_lines) * line_step + 4.0)
         if cur_x > x0 + pad_x and cur_x + iw > x0 + usable_w - pad_x:
             cur_x = x0 + pad_x
-            cur_y += row_h
-        items.append(LegendItem(kind=kind_i, op=op, label=lbl, stroke=stroke, dash=dash, rect=Rect(cur_x, cur_y, iw, row_h)))
+            cur_y += cur_row_h
+            cur_row_h = ih
+        else:
+            cur_row_h = max(cur_row_h, ih)
+        items.append(
+            LegendItem(
+                kind=kind_i,
+                op=op,
+                label=lbl,
+                stroke=stroke,
+                dash=dash,
+                rect=Rect(cur_x, cur_y, iw, ih),
+                lines=item_lines,
+            )
+        )
         cur_x += iw + item_gap
 
-    total_h = (cur_y - y0) + row_h + pad_y
+    total_h = (cur_y - y0) + cur_row_h + pad_y
     return Rect(x0, y0, usable_w, total_h), items
 
 

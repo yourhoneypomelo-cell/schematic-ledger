@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 from xml.sax.saxutils import escape, unescape
 
-from .svgin import inspect_svg
+from .svgin import inspect_svg, parse_svg_css_classes as _parse_svg_css_classes
 
 
 @dataclass
@@ -138,7 +138,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             cmd = "move"
         elif cmd in ("swap_marker", "flip-marker", "flip_marker", "reverse_arrow", "reverse-arrow"):
             cmd = "swap-marker"
-        elif cmd in ("resize-bar", "resize_bar", "scale-bar", "scale_bar"):
+        elif cmd in ("resize-bar", "resize_bar", "scale-bar", "scale_bar", "rescale-bar", "rescale_bar"):
             cmd = "rebar"
 
         if cmd == "protect":
@@ -621,7 +621,7 @@ def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
         op_raw = "move"
     elif op_raw in ("swap-marker", "swap_marker", "flip-marker", "flip_marker", "reverse_arrow", "reverse-arrow"):
         op_raw = "swap-marker"
-    elif op_raw in ("rebar", "resize-bar", "resize_bar", "scale-bar", "scale_bar"):
+    elif op_raw in ("rebar", "resize-bar", "resize_bar", "scale-bar", "scale_bar", "rescale-bar", "rescale_bar"):
         op_raw = "rebar"
 
     raw_prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip().lower()
@@ -741,9 +741,14 @@ def classify_applied_edits(
                     })
         elif op_k == "set":
             hit_idx = next(
-                (idx for idx, rid, rop, _ in req_slots if rid == eid and rop == "set"),
+                (idx for idx, rid, rop, _ in req_slots if idx not in matched_req_indices and rid == eid and rop == "set"),
                 None,
             )
+            if hit_idx is None:
+                hit_idx = next(
+                    (idx for idx, rid, rop, _ in req_slots if rid == eid and rop == "set"),
+                    None,
+                )
             if hit_idx is not None:
                 matched_req_indices.add(hit_idx)
             else:
@@ -763,15 +768,30 @@ def classify_applied_edits(
                 m_aid = re.search(r'(?<=\s)id=["\']([^"\']+)["\']', after)
                 if m_aid:
                     eff_eids.add(m_aid.group(1))
+
+            def _op_matches_slot(rop: str, rprop: str) -> bool:
+                if rop == op_k:
+                    return rprop == "*" or rprop == prop_lbl.lower()
+                if op_k == "attr" and rop == "style":
+                    return rprop == "*" or rprop == prop_lbl.lower()
+                if op_k == "swap-marker" and rop == "style":
+                    return rprop in ("*", "marker-start", "marker-end")
+                if op_k == "rebar" and rop == "style":
+                    return rprop in ("*", "height", "width", "y", "x", "data-value")
+                return False
+
             hit_idx = next(
                 (
                     idx for idx, rid, rop, rprop in req_slots
-                    if rid in eff_eids
-                    and (rop == op_k or (op_k == "attr" and rop == "style"))
-                    and (rprop == "*" or rprop == prop_lbl.lower())
+                    if idx not in matched_req_indices and rid in eff_eids and _op_matches_slot(rop, rprop)
                 ),
                 None,
             )
+            if hit_idx is None:
+                hit_idx = next(
+                    (idx for idx, rid, rop, rprop in req_slots if rid in eff_eids and _op_matches_slot(rop, rprop)),
+                    None,
+                )
             if hit_idx is not None:
                 matched_req_indices.add(hit_idx)
             else:
@@ -1495,6 +1515,12 @@ def apply_svg_patch(
                 })
                 continue
             new_open, before_m, after_m = swapped
+            if before_m == after_m:
+                refused.append({
+                    "line_no": op.line_no, "op": "swap-marker", "id": op.target_id,
+                    "reason": f"symmetric_markers: marker-start and marker-end are identical ({before_m}); swap is a no-op",
+                })
+                continue
             new_frag = new_open + current[open_end:end]
             nxt = prefix + new_frag + suffix
             if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
@@ -1583,6 +1609,12 @@ def apply_svg_patch(
                         "reason": f"non_positive_bar_height: height={h_old}",
                     })
                     continue
+                if min(abs(y_old - base_v), abs((y_old + h_old) - base_v)) > max(8.0, 0.5 * h_old):
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"baseline_detached: baseline={base_v} must be SVG y-coord near top ({y_old}) or bottom ({y_old + h_old}), not data-zero",
+                    })
+                    continue
                 h_new = max(0.0, abs(h_old * ratio))
                 upward = abs((y_old + h_old) - base_v) <= abs(y_old - base_v)
                 if upward:
@@ -1622,6 +1654,12 @@ def apply_svg_patch(
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
                         "reason": f"non_positive_bar_width: width={w_old}",
+                    })
+                    continue
+                if min(abs(x_old - base_v), abs((x_old + w_old) - base_v)) > max(8.0, 0.5 * w_old):
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"baseline_detached: baseline={base_v} must be SVG x-coord near left ({x_old}) or right ({x_old + w_old}), not data-zero",
                     })
                     continue
                 w_new = max(0.0, abs(w_old * ratio))
@@ -1831,36 +1869,6 @@ def _norm_css_val(prop: str, val: str) -> str:
     return v
 
 
-def _parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
-    """Extract `.classname { prop: val; }` rules from `<style>` blocks for accurate effective-style audit."""
-    rules: dict[str, dict[str, str]] = {}
-    for el in root.iter():
-        if el.tag.split("}", 1)[-1].lower() != "style":
-            continue
-        css_txt = re.sub(r"/\*.*?\*/", "", "".join(el.itertext()), flags=re.S)
-        for m in re.finditer(r"([^{}]+)\{([^}]*)\}", css_txt):
-            sel_block = m.group(1)
-            body = m.group(2)
-            decls: list[tuple[str, str]] = []
-            for decl in body.split(";"):
-                if ":" in decl:
-                    k, v = decl.split(":", 1)
-                    decls.append((k.strip().lower(), v.strip()))
-            if not decls:
-                continue
-            for sel in sel_block.split(","):
-                parts_sel = [p for p in re.split(r"[\s>+~]+", sel.strip()) if p]
-                if not parts_sel:
-                    continue
-                # Apply rules only to classes in the target (rightmost) compound selector, never ancestors (.dark-box .label)
-                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", parts_sel[-1]):
-                    cls = cm.group(1).strip()
-                    d = rules.setdefault(cls, {})
-                    for k, v in decls:
-                        d[k] = v
-    return rules
-
-
 def _read_effective_svg_prop(el: Any, prop: str, css_classes: Optional[dict[str, dict[str, str]]] = None) -> str:
     """Read an element's true rendered CSS property (child `<tspan>` override > inline `style=` > `<style>` class > XML attr)."""
     p_low = _norm_css_prop_name(prop)
@@ -1879,10 +1887,11 @@ def _read_effective_svg_prop(el: Any, prop: str, css_classes: Optional[dict[str,
     def _class_style(node: Any) -> str:
         if not css_classes:
             return ""
+        found_c = ""
         for cls in (node.attrib.get("class") or "").split():
             if cls in css_classes and p_low in css_classes[cls]:
-                return css_classes[cls][p_low]
-        return ""
+                found_c = css_classes[cls][p_low]
+        return found_c
 
     def _xml_attr(node: Any) -> str:
         for ak, av in node.attrib.items():
@@ -2127,8 +2136,17 @@ def verify_workorder_edits_on_svg(
                             try:
                                 f_old, f_new = float(str(old_w)), float(str(new_v))
                                 if abs(f_old) >= 1e-12:
-                                    orient_w = str(item.get("orientation") or item.get("orient") or "v").strip().lower()
-                                    dim_k = "width" if orient_w in ("h", "horizontal") else "height"
+                                    orient_raw = str(item.get("orientation") or item.get("orient") or "").strip().lower()
+                                    if orient_raw in ("h", "horizontal"):
+                                        dim_k = "width"
+                                    elif orient_raw in ("v", "vertical"):
+                                        dim_k = "height"
+                                    else:
+                                        h_o = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get("height", "0")).strip()) or 0)
+                                        h_n = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get("height", "0")).strip()) or 0)
+                                        w_o = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get("width", "0")).strip()) or 0)
+                                        w_n = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get("width", "0")).strip()) or 0)
+                                        dim_k = "width" if (abs(w_n - w_o) > 0.1 and abs(h_n - h_o) <= 0.1) else "height"
                                     d_org = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get(dim_k, "")).strip()))
                                     d_now = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get(dim_k, "")).strip()))
                                     exp_d = abs(d_org * (f_new / f_old))

@@ -1207,9 +1207,11 @@ def cmd_svg(args: argparse.Namespace, t0: float) -> int:
     _write_json(inv_path, inv)
     lines = format_svg_inventory(inv).splitlines()
     elapsed = _elapsed_seconds(work_dir, t0)
-    lines.append(f"Full inventory: {inv_path}")
-    lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: write {work_dir / 'patch.txt'} and run `fig.py patch`")
-    print("\n".join(lines[:40]))
+    tail = [
+        f"Full inventory: {inv_path}",
+        f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: write {work_dir / 'patch.txt'} and run `fig.py patch`",
+    ]
+    print("\n".join(lines[:38] + tail))
     return 0
 
 
@@ -2126,24 +2128,29 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
     res_path = out_dir / "result.json"
     pre_stage = ""
+    pre_svg_sha = ""
     if res_path.is_file():
         try:
             _pre_obj = json.loads(res_path.read_text(encoding="utf-8"))
             _pre_rr = _pre_obj.get("run_record") if isinstance(_pre_obj.get("run_record"), dict) else {}
             pre_stage = str(_pre_rr.get("stage") or "")
+            _pre_ah = _pre_rr.get("artifact_hashes") if isinstance(_pre_rr.get("artifact_hashes"), dict) else {}
+            _pre_svg_rec = _pre_ah.get("figure.svg") if isinstance(_pre_ah.get("figure.svg"), dict) else {}
+            pre_svg_sha = str(_pre_svg_rec.get("sha256") or "")
         except Exception:
             pre_stage = ""
+            pre_svg_sha = ""
 
     custom_svg_arg = getattr(args, "custom_svg", None)
     already_audited = bool(getattr(args, "_already_audited", False))
-    auto_custom = (
+    svg_out_exists = (out_dir / "figure.svg").is_file() and (out_dir / "figure.svg").stat().st_size > 0
+    audit_svg_dirty = bool(
         (not already_audited)
-        and (not res_path.is_file() or pre_stage in ("", "scan"))
-        and (out_dir / "figure.svg").is_file()
-        and (out_dir / "figure.svg").stat().st_size > 0
-        and not _has_authored_ledger_or_patch(work_dir)
+        and pre_stage == "audit"
+        and svg_out_exists
+        and (not pre_svg_sha or _file_sha256(out_dir / "figure.svg") != pre_svg_sha)
     )
-    if (custom_svg_arg or auto_custom) and not already_audited:
+    if (custom_svg_arg or audit_svg_dirty) and not already_audited:
         svg_src_c = Path(custom_svg_arg) if custom_svg_arg else (out_dir / "figure.svg")
         ok_ca, msg_ca = _prepare_custom_svg_audit(
             svg_src_c,

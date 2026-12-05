@@ -340,6 +340,8 @@ def mirror_contract_deliverables(
     Returns `{contract_key: str(dest_path)}` for keys present in `contract.required_fields`.
     """
     src_map: dict[str, Path] = dict(format_paths)
+    if "tif" in src_map and "tiff" not in src_map:
+        src_map["tiff"] = src_map["tif"]
     if aux_paths:
         src_map.update({k: v for k, v in aux_paths.items() if v is not None})
 

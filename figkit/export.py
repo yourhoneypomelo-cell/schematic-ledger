@@ -1702,7 +1702,11 @@ def export_figure(
 
             dest.parent.mkdir(parents=True, exist_ok=True)
             with Image.open(src_item.path) as im:
-                im.convert("RGB").save(dest, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
+                rgb_im = im.convert("RGB")
+                try:
+                    rgb_im.save(dest, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
+                except Exception:
+                    rgb_im.save(dest, format="TIFF", dpi=(dpi, dpi))
             if dest.is_file() and dest.stat().st_size > 8:
                 hdr = dest.read_bytes()[:4]
                 if hdr in (b"II*\x00", b"MM\x00*"):

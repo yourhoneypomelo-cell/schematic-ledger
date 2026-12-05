@@ -386,6 +386,179 @@ def _ocr_pdf_page(
         return ""
 
 
+_FIG_REF_RE = re.compile(
+    r"(?:\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\b"
+    r"|(?:补充|附)?图\s*S?\d+[a-z]?)",
+    re.IGNORECASE,
+)
+
+_CAPTION_RE = re.compile(
+    r"(?:^\s*(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[A-Z](?![a-z]*\s+(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?)\b))"
+    r"|^\s*(?:补充|附)?图\s*S?\d+[a-z]?\s*(?:[\|:：.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[\u4e00-\u9fffA-Z])"
+    r"|\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig\.?\s*S?\d+\s*[\|\u2014\u2013\u2022\xb7]|Figure\s*S?\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Scheme\s*\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Fig\.\s*S?\d+\s+[A-Z]))"
+)
+
+_RAW_CAP_LINE_RE = re.compile(
+    r"(?m)^\s*((?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?|(?:补充|附)?图\s*S?\d+[a-z]?)\s*(?:[\|:：.\u2013\u2014\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|$)",
+    re.IGNORECASE,
+)
+
+_PROSE_AFTER_FIG_RE = re.compile(
+    r"^(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?|is|was|are|were|has|have|had)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_figure_bbox(
+    page: Any,
+    fig_re: Optional[re.Pattern[str]] = None,
+) -> Optional[tuple[float, float, float, float]]:
+    """Detect the tight bounding box (in rotated display PDF points) of the main graphic/figure on a PyMuPDF page."""
+    try:
+        pr = page.rect
+        pw = float(pr.width)
+        ph = float(pr.height)
+    except Exception:
+        return None
+    if pw <= 40.0 or ph <= 40.0:
+        return None
+
+    rot_deg = int(getattr(page, "rotation", 0) or 0) % 360
+    rot_mat = getattr(page, "rotation_matrix", None) if rot_deg else None
+
+    def _to_display(r_obj: Any) -> tuple[float, float, float, float]:
+        if rot_mat is not None:
+            try:
+                import fitz  # type: ignore
+
+                rr = (r_obj if isinstance(r_obj, fitz.Rect) else fitz.Rect(*r_obj)) * rot_mat
+                return (float(rr.x0), float(rr.y0), float(rr.x1), float(rr.y1))
+            except Exception:
+                pass
+        if isinstance(r_obj, (tuple, list)):
+            return (float(r_obj[0]), float(r_obj[1]), float(r_obj[2]), float(r_obj[3]))
+        return (float(r_obj.x0), float(r_obj.y0), float(r_obj.x1), float(r_obj.y1))
+
+    page_area = pw * ph
+    raw_rects: list[tuple[float, float, float, float]] = []
+
+    try:
+        for im in page.get_images(full=True) or []:
+            try:
+                for r in page.get_image_rects(im[0]) or []:
+                    x0, y0, x1, y1 = _to_display(r)
+                    rw, rh = x1 - x0, y1 - y0
+                    if rw >= 18.0 and rh >= 18.0 and (rw * rh) < 0.96 * page_area:
+                        raw_rects.append((x0, y0, x1, y1))
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    try:
+        for dr in page.get_drawings() or []:
+            r = dr.get("rect")
+            if r is None:
+                continue
+            x0, y0, x1, y1 = _to_display(r)
+            rw, rh = x1 - x0, y1 - y0
+            if rw < 2.0 and rh < 2.0:
+                continue
+            if rw >= 0.95 * pw and rh >= 0.95 * ph:
+                continue
+            if (rh <= 2.5 and rw >= 0.65 * pw) or (rw <= 2.5 and rh >= 0.65 * ph):
+                continue
+            raw_rects.append((x0, y0, x1, y1))
+    except Exception:
+        pass
+
+    if not raw_rects:
+        return None
+
+    non_margin = [r for r in raw_rects if r[3] >= 36.0 and r[1] <= ph - 36.0]
+    g_rects = non_margin if non_margin else raw_rects
+
+    # Cluster graphic rects into vertical bands (24 pt merge gap)
+    g_rects.sort(key=lambda r: (r[1], r[0]))
+    bands: list[list[float]] = []
+    for x0, y0, x1, y1 in g_rects:
+        if bands and y0 <= bands[-1][3] + 24.0:
+            b = bands[-1]
+            b[0] = min(b[0], x0)
+            b[1] = min(b[1], y0)
+            b[2] = max(b[2], x1)
+            b[3] = max(b[3], y1)
+        else:
+            bands.append([x0, y0, x1, y1])
+
+    valid_bands = [b for b in bands if (b[2] - b[0]) >= 40.0 and (b[3] - b[1]) >= 40.0]
+    if not valid_bands:
+        return None
+
+    text_blocks: list[tuple[float, float, float, float, str]] = []
+    cap_blocks: list[tuple[float, float, float, float, str, bool]] = []
+    try:
+        for blk in page.get_text("blocks") or []:
+            if len(blk) >= 7 and blk[6] == 0:
+                bx0, by0, bx1, by1 = _to_display((blk[0], blk[1], blk[2], blk[3]))
+                btxt = str(blk[4] or "").strip()
+                if not btxt:
+                    continue
+                text_blocks.append((bx0, by0, bx1, by1, btxt))
+                if _CAPTION_RE.search(btxt) or _RAW_CAP_LINE_RE.search(btxt):
+                    hit_target = bool(fig_re is not None and fig_re.search(btxt))
+                    cap_blocks.append((bx0, by0, bx1, by1, btxt, hit_target))
+    except Exception:
+        pass
+
+    target_caps = [c for c in cap_blocks if c[5]] or cap_blocks
+    cap_spans = {(round(c[0], 1), round(c[1], 1), round(c[2], 1), round(c[3], 1)) for c in cap_blocks}
+
+    def _band_area(b: list[float]) -> float:
+        return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+    max_area = max(_band_area(b) for b in valid_bands)
+    chosen = max(valid_bands, key=_band_area)
+    if target_caps:
+        best_score = -1.0
+        for b in valid_bands:
+            area = _band_area(b)
+            if area < 0.12 * max_area:
+                continue
+            for _cx0, cy0, _cx1, cy1, _, _ in target_caps:
+                if b[3] <= cy0 + 36.0:
+                    dist = max(0.0, cy0 - b[3])
+                    sc = area * (1.6 if dist <= 80.0 else 1.1) - dist * 120.0
+                elif abs(b[1] - cy1) <= 48.0:
+                    sc = area * 1.15 - abs(b[1] - cy1) * 100.0
+                else:
+                    sc = area * 0.5
+                if sc > best_score:
+                    best_score = sc
+                    chosen = b
+
+    bx0, by0, bx1, by1 = chosen[0], chosen[1], chosen[2], chosen[3]
+    for tx0, ty0, tx1, ty1, ttxt in text_blocks:
+        if (round(tx0, 1), round(ty0, 1), round(tx1, 1), round(ty1, 1)) in cap_spans:
+            continue
+        if len(ttxt) > 80 or ty1 < 36.0 or ty0 > ph - 36.0:
+            continue
+        if (tx1 >= bx0 - 18.0 and tx0 <= bx1 + 18.0) and (ty1 >= by0 - 18.0 and ty0 <= by1 + 18.0):
+            bx0 = min(bx0, tx0)
+            by0 = min(by0, ty0)
+            bx1 = max(bx1, tx1)
+            by1 = max(by1, ty1)
+
+    pad = 10.0
+    fx0 = max(0.0, bx0 - pad)
+    fy0 = max(0.0, by0 - pad)
+    fx1 = min(pw, bx1 + pad)
+    fy1 = min(ph, by1 + pad)
+    if (fx1 - fx0) < 40.0 or (fy1 - fy0) < 40.0:
+        return None
+    return (round(fx0, 1), round(fy0, 1), round(fx1, 1), round(fy1, 1))
+
+
 def extract_pdf_units(
     pdf_path: Path,
     prefix: str,
@@ -411,11 +584,23 @@ def extract_pdf_units(
         })
 
     for pno, ptxt in pages:
+        raw_cap_heads: set[str] = set()
+        for cm in _RAW_CAP_LINE_RE.finditer(ptxt or ""):
+            raw_cap_heads.add(re.sub(r"\s+", " ", cm.group(1)).strip().lower())
         sents = split_sentences(ptxt)
         for s_idx, sent in enumerate(sents, 1):
             uid = f"{prefix}:p{pno}.s{s_idx}"
-            m_fig = re.search(r"\b(Figs?\.?\s*\d+[a-z]?|Figure\s*\d+[a-z]?)\b", sent, re.IGNORECASE)
-            is_cap = bool(re.search(r"\b(Fig\.?\s*\d+\s*\||Figure\s*\d+\s*[\|:.]|Fig\.\s*\d+\s+[A-Z])", sent))
+            m_fig = _FIG_REF_RE.search(sent)
+            is_cap = bool(_CAPTION_RE.search(sent))
+            if not is_cap and raw_cap_heads:
+                s_norm = re.sub(r"\s+", " ", sent.strip()).lower()
+                for hd in raw_cap_heads:
+                    m_hd = re.match(rf"^(?:(?:panel\s+)?[a-h]\s+){{0,2}}{re.escape(hd)}(?=$|\W)", s_norm)
+                    if m_hd:
+                        tail = s_norm[m_hd.end():].lstrip(" \t|:：.-–—•·")
+                        if not _PROSE_AFTER_FIG_RE.match(tail):
+                            is_cap = True
+                            break
             units.append(
                 EvidenceUnit(
                     id=uid,
@@ -425,7 +610,7 @@ def extract_pdf_units(
                     text=sent,
                     page=pno,
                     is_caption=is_cap,
-                    fig_ref=m_fig.group(1) if m_fig else "",
+                    fig_ref=m_fig.group(0) if m_fig else "",
                 )
             )
     return units, missing
@@ -691,29 +876,122 @@ def extract_json_units(obj: dict[str, Any], prefix: str, rel_name: str) -> list[
 
 
 def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[EvidenceUnit]:
+    """Extract searchable SVG evidence units for <text>, <marker>, named <g>, connectors, and shapes."""
+    from .svgin import inspect_svg
+
     units: list[EvidenceUnit] = []
     try:
-        root = ET.fromstring(svg_path.read_text(encoding="utf-8", errors="replace"))
+        inv = inspect_svg(svg_path)
     except Exception:
         return units
-    for el in root.iter():
-        eid = el.attrib.get("id")
-        if not eid:
+
+    seen_ids: set[str] = set()
+
+    for t in inv.get("texts") or []:
+        eid = str(t.get("id") or "").strip()
+        txt = str(t.get("text") or "").strip()
+        if not eid or not txt or eid in seen_ids:
             continue
-        tag = el.tag.split("}", 1)[-1] if "}" in el.tag else el.tag
-        if tag == "text":
-            txt = " ".join("".join(el.itertext()).split())
-            if txt:
-                units.append(
-                    EvidenceUnit(
-                        id=f"{prefix}:#{eid}",
-                        source_file=rel_name,
-                        kind="svg",
-                        locator=f"#{eid}",
-                        text=f'<text id="{eid}"> {txt}',
-                        page=0,
-                    )
-                )
+        seen_ids.add(eid)
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:#{eid}",
+                source_file=rel_name,
+                kind="svg",
+                locator=f"#{eid}",
+                text=f'<text id="{eid}"> {txt}',
+                page=0,
+            )
+        )
+
+    for m in (inv.get("markers") or [])[:150]:
+        mid = str(m.get("id") or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:#{mid}",
+                source_file=rel_name,
+                kind="svg",
+                locator=f"#{mid}",
+                text=f'<marker id="{mid}" orient="{m.get("orient", "")}" refX="{m.get("refX", "")}" refY="{m.get("refY", "")}">',
+                page=0,
+            )
+        )
+
+    for g in (inv.get("groups") or [])[:150]:
+        gid = str(g.get("id") or "").strip()
+        if not gid or gid in seen_ids:
+            continue
+        seen_ids.add(gid)
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:#{gid}",
+                source_file=rel_name,
+                kind="svg",
+                locator=f"#{gid}",
+                text=f'<g id="{gid}" label="{g.get("label", gid)}" children={g.get("children", 0)}>',
+                page=0,
+            )
+        )
+
+    conns_sorted = sorted(
+        [c for c in (inv.get("connectors") or []) if str(c.get("id") or "").strip()],
+        key=lambda c: (0 if (c.get("marker_start") or c.get("marker_end")) else 1, str(c.get("id") or "")),
+    )
+    for c in conns_sorted[:200]:
+        cid = str(c["id"]).strip()
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        parts = [f'<{c.get("tag", "path")} id="{cid}" start={c.get("start")} end={c.get("end")}']
+        if c.get("marker_start"):
+            parts.append(f'marker-start="{c["marker_start"]}"')
+        if c.get("marker_end"):
+            parts.append(f'marker-end="{c["marker_end"]}"')
+        if c.get("stroke"):
+            parts.append(f'stroke="{c["stroke"]}"')
+        if c.get("group"):
+            parts.append(f'group="{c["group"]}"')
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:#{cid}",
+                source_file=rel_name,
+                kind="svg",
+                locator=f"#{cid}",
+                text=" ".join(parts) + ">",
+                page=0,
+            )
+        )
+
+    shapes_sorted = sorted(
+        [s for s in (inv.get("shapes") or []) if str(s.get("id") or "").strip()],
+        key=lambda s: (0 if s.get("data-value") else 1, str(s.get("id") or "")),
+    )
+    for s in shapes_sorted[:200]:
+        sid = str(s["id"]).strip()
+        if sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        parts = [f'<{s.get("tag", "rect")} id="{sid}" x={s.get("x", 0)} y={s.get("y", 0)} w={s.get("w", 0)} h={s.get("h", 0)}']
+        if s.get("fill"):
+            parts.append(f'fill="{s["fill"]}"')
+        if s.get("data-value"):
+            parts.append(f'data-value="{s["data-value"]}"')
+        if s.get("group"):
+            parts.append(f'group="{s["group"]}"')
+        units.append(
+            EvidenceUnit(
+                id=f"{prefix}:#{sid}",
+                source_file=rel_name,
+                kind="svg",
+                locator=f"#{sid}",
+                text=" ".join(parts) + ">",
+                page=0,
+            )
+        )
+
     return units
 
 
@@ -731,12 +1009,46 @@ def _tokenize_query(text: str) -> list[str]:
     return out
 
 
+_TASK_BOILERPLATE_RE = re.compile(
+    r"(?:deliver\s+editable\s+svg|editable\s+svg,\s*png,\s*pdf|/app/output/result\.json|output_contract|do\s+not\s+modify\s+/input|source-preserving\s+edit\s*\(v1\s+kept\)|before_after\.png|typography\s+and\s+alignment|cite\s+sentence\s+ids|^requirements?:?$|^deliverables?:?$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_task_items(task_text: str, limit: int) -> list[str]:
+    """Extract substantive requirement lines/sentences from task.md, deprioritizing pure deliverable boilerplate."""
+    if not task_text or limit <= 0:
+        return []
+    substantive: list[str] = []
+    fallback: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in task_text.splitlines():
+        ln = re.sub(r"^\s*(?:#+\s*|[-*•]\s*|\d+[.)、]\s*)", "", raw_ln).strip()
+        if len(ln) < 10:
+            continue
+        chunks = split_sentences(ln) if len(ln) > 220 else [ln]
+        for ch in chunks:
+            ch_s = ch.strip()
+            if len(ch_s) < 10:
+                continue
+            key = ch_s.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if _TASK_BOILERPLATE_RE.search(ch_s) and len(ch_s) < 160:
+                fallback.append(ch_s)
+            else:
+                substantive.append(ch_s)
+    return (substantive + fallback)[:limit]
+
+
 def _workorder_items(wo: dict[str, Any], task_text: str) -> list[str]:
     items: list[str] = []
     if wo.get("title"):
         items.append(str(wo["title"]))
     _req_elems = wo.get("required_elements")
-    if isinstance(_req_elems, list):
+    has_req = bool(isinstance(_req_elems, list) and _req_elems)
+    if has_req:
         for e in _req_elems:
             items.append(str(e))
     _req_edits = wo.get("required_edits")
@@ -747,20 +1059,36 @@ def _workorder_items(wo: dict[str, Any], task_text: str) -> list[str]:
     if isinstance(wo.get("edit_request"), dict):
         er = wo["edit_request"]
         items.append(" ".join(str(er.get(k, "")) for k in ("target", "new_label", "reason")))
-    if not items and task_text:
-        items.extend(split_sentences(task_text)[:8])
+    if task_text:
+        seen_low = {i.strip().lower() for i in items if i.strip()}
+        for t_it in _extract_task_items(task_text, limit=4 if has_req else 28):
+            if t_it.lower() not in seen_low:
+                seen_low.add(t_it.lower())
+                items.append(t_it)
     return [i for i in items if i.strip()]
 
 
 def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Optional[re.Pattern[str]]:
-    """Build a normalized target-figure regex so `figure03`, `Fig. 03`, `Figure 3`, and `图3` all match PDF captions."""
+    """Build a normalized target-figure regex so `figure03`, `Fig. S2`, `Scheme 1`, `Figure 3`, `图3`, and `附图1` match."""
     raw_fig = str(wo.get("figure_id") or wo.get("target_figure") or wo.get("figure") or "").strip()
     if raw_fig.lower().endswith(".svg"):
         raw_fig = ""
-    search_blob = " ".join(x for x in (raw_fig, contract.case_id, contract.task_text[:600]) if x)
+    title_s = str(wo.get("title") or "").strip()
+    task_head = contract.task_text[:1800]
+    search_blob = " ".join(x for x in (raw_fig, title_s, contract.case_id, task_head) if x)
     nums: list[str] = []
-    want_supp = bool(re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+)\b", raw_fig, re.IGNORECASE))
-    for m in re.finditer(r"(?:\bfigs?\.?|\bfigure|图)[\s_\-]*0*(\d+)", search_blob, re.IGNORECASE):
+    supp_blob = " ".join(x for x in (raw_fig, title_s, task_head) if x)
+    want_supp = bool(
+        re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
+        or re.search(
+            r"(?:\b(?:supplementary|extended\s+data)\s+(?:figs?\.?|figure|scheme)"
+            r"|(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S\d+[a-z]?(?![A-Za-z])"
+            r"|附图|补充图)",
+            supp_blob,
+            re.IGNORECASE,
+        )
+    )
+    for m in re.finditer(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)", search_blob, re.IGNORECASE):
         n = str(int(m.group(1)))
         if n not in nums:
             nums.append(n)
@@ -768,26 +1096,36 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
         return None
     n_alt = "|".join(re.escape(n) for n in nums[:3])
     if want_supp:
-        pat = rf"(?:\b(?:supplementary\s+figs?\.?|extended\s+data\s+figs?\.?|figs?\.?|figure)\s*0*(?:{n_alt})[a-z]?\b|图\s*0*(?:{n_alt}))"
+        pat = (
+            rf"(?:\b(?:supplementary\s+figs?\.?|supplementary\s+figure|extended\s+data\s+figs?\.?"
+            rf"|figs?\.?|figure|scheme)\s*S?0*(?:{n_alt})[a-z]?\b"
+            rf"|(?:补充|附)?图\s*S?0*(?:{n_alt})[a-z]?)"
+        )
     else:
-        pat = rf"(?:(?<!supplementary\s)(?<!extended\sdata\s)\b(?:figs?\.?|figure)\s*0*(?:{n_alt})[a-z]?\b|图\s*0*(?:{n_alt}))"
+        pat = (
+            rf"(?:(?<!supplementary\s)(?<!extended\sdata\s)\b(?:figs?\.?|figure|scheme)\s*0*(?:{n_alt})[a-z]?\b"
+            rf"|(?<!附)(?<!补充)图\s*0*(?:{n_alt})[a-z]?)"
+        )
     return re.compile(pat, re.IGNORECASE)
 
 
 def _compile_subpanel_regex(wo: dict[str, Any], contract: CaseContract) -> Optional[re.Pattern[str]]:
-    """Build an exact sub-panel regex (e.g. Fig. 2b) when a specific panel letter is requested."""
+    """Build an exact sub-panel regex (e.g. Fig. 2b, 图1a) when a specific panel letter is requested."""
     raw_fig = str(wo.get("figure_id") or wo.get("target_figure") or wo.get("figure") or "").strip()
     if raw_fig.lower().endswith(".svg"):
         raw_fig = ""
-    search_blob = " ".join(x for x in (raw_fig, str(wo.get("title") or ""), contract.task_text[:400]) if x)
+    search_blob = " ".join(x for x in (raw_fig, str(wo.get("title") or ""), contract.task_text[:1200]) if x)
     hits: list[tuple[str, str]] = []
-    for m in re.finditer(r"(?:\bfigs?\.?|\bfigure|图)[\s_\-]*0*(\d+)\s*([a-h])\b", search_blob, re.IGNORECASE):
+    for m in re.finditer(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)\s*([a-h])(?![A-Za-z])", search_blob, re.IGNORECASE):
         pair = (str(int(m.group(1))), m.group(2).lower())
         if pair not in hits:
             hits.append(pair)
     if not hits:
         return None
-    alts = [rf"(?:\b(?:figs?\.?|figure)\s*0*{re.escape(n)}\s*{re.escape(l)}\b|图\s*0*{re.escape(n)}\s*{re.escape(l)})" for n, l in hits[:4]]
+    alts = [
+        rf"(?:\b(?:figs?\.?|figure|scheme)\s*S?0*{re.escape(n)}\s*{re.escape(l)}\b|(?:补充|附)?图\s*S?0*{re.escape(n)}\s*{re.escape(l)}(?![A-Za-z]))"
+        for n, l in hits[:4]
+    ]
     return re.compile("|".join(alts), re.IGNORECASE)
 
 
@@ -1160,7 +1498,11 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                 "#   protect <id1> <id2>",
                 "#   set   <id> old=\"<exact_old>\" new=\"<new_text>\" @W:/required_edits",
                 "#   style <id> fill=#HEX stroke=#HEX font-weight=bold @W:/required_edits",
-                "#   move  <id> dx=10 dy=0 @W:/required_edits",
+                "#   move  <id> dx=10 dy=0 [reattach=true] @W:/required_edits",
+                "#   attr  <id> name=<k> value=\"<v>\" @W:/required_edits",
+                "#   remove <id> [old=\"...\"] @W:/required_edits",
+                "#   swap-marker <conn_id> @W:/required_edits",
+                "#   rebar <rect_id> baseline=<b0> old=<v0> new=<v1> [orientation=v|h] @W:/required_edits",
                 "#   add   <new_id> tag=text text=\"...\" x=10 y=20 @W:/required_edits",
             ]
             prot = wo.get("protected_ids") or []
@@ -1177,24 +1519,80 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").lstrip("#").strip()
                     op_s = str(item.get("op") or item.get("action") or "").strip().lower()
                     prop_s = str(item.get("property") or item.get("prop") or item.get("attr") or "").strip().lower()
-                    new_v = item.get("new") or item.get("to") or item.get("after") or item.get("value") or item.get("new_text")
-                    old_v = item.get("old") or item.get("from") or inv_txt_map.get(eid, "")
-                    if eid and (op_s in ("set", "set_text", "rename", "relabel", "replace", "") and prop_s in ("", "text", "label") and new_v is not None and not str(new_v).startswith("#")):
-                        o_esc = str(old_v).replace('"', '\\"')
-                        n_esc = str(new_v).replace('"', '\\"')
-                        p_lines.append(f'#   set   {eid} old="{o_esc}" new="{n_esc}" @W:/required_edits/{r_i}')
-                    elif eid and (prop_s in ("fill", "stroke", "font-weight", "font-size", "opacity", "color") or op_s in ("style", "set_style", "recolor")):
+                    def _esc_stub(val: Any) -> str:
+                        s_v = re.sub(r"[\r\n]+", " ", str(val))
+                        return s_v.replace("\\", "\\\\").replace('"', '\\"')
+
+                    new_v = next((item[k] for k in ("new", "to", "after", "value", "new_text") if item.get(k) is not None), None)
+                    old_v = next((item[k] for k in ("old", "from") if item.get(k) is not None), inv_txt_map.get(eid, ""))
+                    if eid and op_s in ("swap-marker", "swap_marker", "flip-marker", "reverse-arrow", "reverse_arrow"):
+                        p_lines.append(f"#   swap-marker {eid} @W:/required_edits/{r_i}")
+                    elif eid and op_s in ("rebar", "rescale-bar", "rescale_bar", "resize-bar", "resize_bar", "scale-bar", "scale_bar"):
+                        b0 = item["baseline"] if item.get("baseline") is not None else 0
+                        ori = item.get("orientation") or item.get("orient") or "v"
+                        ov_rb = old_v if (old_v is not None and str(old_v) != "") else 1
+                        nv_rb = new_v if new_v is not None else 1
+                        p_lines.append(f"#   rebar {eid} baseline={b0} old={ov_rb} new={nv_rb} orientation={ori} @W:/required_edits/{r_i}")
+                    elif eid and op_s in ("move", "translate", "shift"):
+                        dx_v = item["dx"] if item.get("dx") is not None else 0
+                        dy_v = item["dy"] if item.get("dy") is not None else 0
+                        ra = " reattach=true" if item.get("reattach") else ""
+                        p_lines.append(f"#   move  {eid} dx={dx_v} dy={dy_v}{ra} @W:/required_edits/{r_i}")
+                    elif eid and op_s in ("remove", "delete", "drop"):
+                        p_lines.append(f"#   remove {eid} @W:/required_edits/{r_i}")
+                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color")):
                         pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
-                        nv = new_v if new_v is not None else item.get(pk, "")
-                        p_lines.append(f'#   style {eid} {pk}={nv} @W:/required_edits/{r_i}')
+                        nv = new_v if new_v is not None else (item[pk] if item.get(pk) is not None else "")
+                        p_lines.append(f"#   style {eid} {pk}={_esc_stub(nv)} @W:/required_edits/{r_i}")
+                    elif eid and (op_s in ("attr", "set_attr") or (prop_s and prop_s not in ("text", "label"))):
+                        ak = prop_s or str(item.get("name") or "data-value")
+                        nv_esc = _esc_stub(new_v if new_v is not None else "")
+                        p_lines.append(f'#   attr  {eid} name={ak} value="{nv_esc}" @W:/required_edits/{r_i}')
+                    elif eid and (op_s in ("set", "set_text", "rename", "relabel", "replace", "") and prop_s in ("", "text", "label") and new_v is not None and not str(new_v).startswith("#")):
+                        p_lines.append(f'#   set   {eid} old="{_esc_stub(old_v)}" new="{_esc_stub(new_v)}" @W:/required_edits/{r_i}')
             p_lines.append("# Detected live <text> IDs (workorder-mentioned first; full list in svg_inventory.json):")
             wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
+            named_texts_p = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
             texts_sorted = sorted(
-                svg_inv.get("texts") or [],
+                named_texts_p,
                 key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
             )
             for t in texts_sorted[:18]:
                 p_lines.append(f"#   #{t['id']}: \"{t['text'][:70]}\"")
+            inv_markers = svg_inv.get("markers") or []
+            if inv_markers:
+                m_list = ", ".join(m["id"] for m in inv_markers[:12])
+                p_lines.append(f"# Detected <marker> IDs ({len(inv_markers)}): {m_list}")
+            inv_conns = [c for c in (svg_inv.get("connectors") or []) if c.get("id")]
+            if inv_conns:
+                conns_sorted = sorted(
+                    inv_conns,
+                    key=lambda c: (
+                        0 if str(c["id"]).lower() in wo_blob else 1,
+                        0 if (c.get("marker_start") or c.get("marker_end")) else 1,
+                        str(c["id"]),
+                    ),
+                )
+                p_lines.append(f"# Detected connectors ({len(inv_conns)}, marked/mentioned first):")
+                for cn in conns_sorted[:8]:
+                    ms = f" ms={cn['marker_start']}" if cn.get("marker_start") else ""
+                    me = f" me={cn['marker_end']}" if cn.get("marker_end") else ""
+                    p_lines.append(f"#   #{cn['id']} ({cn['tag']}) {cn['start']}->{cn['end']}{ms}{me}")
+            inv_shapes = [s for s in (svg_inv.get("shapes") or []) if s.get("id")]
+            if inv_shapes:
+                shapes_sorted = sorted(
+                    inv_shapes,
+                    key=lambda s: (
+                        0 if str(s["id"]).lower() in wo_blob else 1,
+                        0 if s.get("data-value") else 1,
+                        str(s["id"]),
+                    ),
+                )
+                p_lines.append(f"# Detected shapes ({len(inv_shapes)}, data-value/mentioned first):")
+                for sh in shapes_sorted[:8]:
+                    dv = f" data-value={sh['data-value']}" if sh.get("data-value") else ""
+                    fl = f" fill={sh['fill']}" if sh.get("fill") else ""
+                    p_lines.append(f"#   #{sh['id']} ({sh['tag']}) ({sh['x']},{sh['y']},{sh['w']}x{sh['h']}){fl}{dv}")
             patch_starter_path.write_text("\n".join(p_lines) + "\n", encoding="utf-8")
     elif (
         str(wo.get("mode", "")).lower() == "raster_rebuild"
@@ -1219,37 +1617,115 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
 
     ranked = retrieve_target_evidence(units, contract, top_k=65)
 
-    # Render <= 2 target-figure PDF page previews (150 DPI) when PyMuPDF is available
-    source_page_pngs: list[str] = []
+    # Render up to 6 target-figure PDF page previews (150 DPI) + 200 DPI tight figure crops across ALL PDFs
+    source_page_entries: list[dict[str, Any]] = []
     if tools["python_modules"]["fitz"]["available"] and pdfs_ordered:
         try:
             fig_re_pg = _compile_fig_ref_regex(wo, contract)
-            cand_pages: list[int] = []
-            primary_pdf_rel = pdfs_ordered[0]
-            for u in ranked[:25]:
-                if u.kind == "pdf" and u.source_file == primary_pdf_rel and u.page > 0 and u.is_caption:
-                    if fig_re_pg is None or fig_re_pg.search(u.text) or fig_re_pg.search(u.fig_ref):
-                        if u.page not in cand_pages:
-                            cand_pages.append(u.page)
-                if len(cand_pages) >= 2:
+            per_pdf_pages: dict[str, list[int]] = {rel: [] for rel in pdfs_ordered}
+            for pool in (ranked[:40], units):
+                for u in pool:
+                    if u.kind == "pdf" and u.source_file in per_pdf_pages and u.page > 0 and u.is_caption:
+                        if fig_re_pg is None or fig_re_pg.search(u.text) or fig_re_pg.search(u.fig_ref):
+                            if u.page not in per_pdf_pages[u.source_file]:
+                                per_pdf_pages[u.source_file].append(u.page)
+            # Round-robin across all PDFs in pdfs_ordered so secondary/supplementary PDFs are never starved
+            max_sp_pages = 2 if (case_mode == "provided_svg_patch" and fig_re_pg is None) else 6
+            cand_pairs: list[tuple[str, int]] = []
+            max_len = max((len(v) for v in per_pdf_pages.values()), default=0)
+            for idx_p in range(max_len):
+                for rel in pdfs_ordered:
+                    plist = per_pdf_pages[rel]
+                    if idx_p < len(plist):
+                        cand_pairs.append((rel, plist[idx_p]))
+                        if len(cand_pairs) >= max_sp_pages:
+                            break
+                if len(cand_pairs) >= max_sp_pages:
                     break
-            if cand_pages:
+            if not cand_pairs and fig_re_pg is not None:
+                # Fallback: top ranked PDF pages mentioning target figure when caption formatting was unusual
+                seen_fb: set[tuple[str, int]] = set()
+                for u in ranked[:12]:
+                    if u.kind == "pdf" and u.source_file in per_pdf_pages and u.page > 0:
+                        if fig_re_pg.search(u.text) or fig_re_pg.search(u.fig_ref):
+                            pair = (u.source_file, u.page)
+                            if pair not in seen_fb:
+                                seen_fb.add(pair)
+                                cand_pairs.append(pair)
+                                if len(cand_pairs) >= 2:
+                                    break
+            if cand_pairs:
                 import fitz  # type: ignore
 
                 sp_dir = work_dir / "source_pages"
                 sp_dir.mkdir(parents=True, exist_ok=True)
-                doc_p = fitz.open(str(input_dir / primary_pdf_rel))
+                t_sp0 = time.time()
+                stem_map: dict[str, str] = {}
+                used_stems: set[str] = set()
+                for rel in pdfs_ordered:
+                    base_st = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(rel).stem).strip("_")[:32] or "doc"
+                    cand_st = base_st
+                    suf_i = 2
+                    while cand_st in used_stems:
+                        cand_st = f"{base_st[:28]}_{suf_i}"
+                        suf_i += 1
+                    used_stems.add(cand_st)
+                    stem_map[rel] = cand_st
+
+                # Iterate in true round-robin order using a per-PDF open-doc cache & per-item error isolation
+                docs_cache: dict[str, Any] = {}
+                failed_pdfs: set[str] = set()
                 try:
-                    for pno in cand_pages[:2]:
-                        if 1 <= pno <= len(doc_p):
-                            pix = doc_p[pno - 1].get_pixmap(dpi=150)
-                            out_png = sp_dir / f"p{pno}.png"
+                    for rel, pno in cand_pairs[:max_sp_pages]:
+                        if (time.time() - t_sp0) > 8.0:
+                            break
+                        if rel in failed_pdfs:
+                            continue
+                        doc_p = docs_cache.get(rel)
+                        if doc_p is None:
+                            try:
+                                doc_p = fitz.open(str(input_dir / rel))
+                                docs_cache[rel] = doc_p
+                            except Exception:
+                                failed_pdfs.add(rel)
+                                continue
+                        if not (1 <= pno <= len(doc_p)):
+                            continue
+                        try:
+                            st_name = stem_map[rel]
+                            page_obj = doc_p[pno - 1]
+                            pix = page_obj.get_pixmap(dpi=150)
+                            out_png = sp_dir / f"{st_name}_p{pno}.png"
                             pix.save(str(out_png))
-                            source_page_pngs.append(f"source_pages/p{pno}.png")
+                            ent: dict[str, Any] = {
+                                "pdf": rel,
+                                "page": pno,
+                                "page_png": f"source_pages/{out_png.name}",
+                            }
+                            try:
+                                bbox = _detect_figure_bbox(page_obj, fig_re_pg)
+                                if bbox is not None:
+                                    bw = max(1.0, bbox[2] - bbox[0])
+                                    bh = max(1.0, bbox[3] - bbox[1])
+                                    crop_dpi = min(200, max(100, int((4000.0 * 72.0) / max(bw, bh))))
+                                    cpix = page_obj.get_pixmap(clip=fitz.Rect(*bbox), dpi=crop_dpi)
+                                    crop_png = sp_dir / f"{st_name}_p{pno}_crop.png"
+                                    cpix.save(str(crop_png))
+                                    ent["crop_png"] = f"source_pages/{crop_png.name}"
+                                    ent["box_display_pt"] = list(bbox)
+                            except Exception:
+                                pass
+                            source_page_entries.append(ent)
+                        except Exception:
+                            continue
                 finally:
-                    doc_p.close()
+                    for _d in docs_cache.values():
+                        try:
+                            _d.close()
+                        except Exception:
+                            pass
         except Exception:
-            source_page_pngs = []
+            pass
 
     # Save machine artifacts in /app/work
     tools_path = work_dir / "tools.json"
@@ -1390,20 +1866,44 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         f"- Sources: pdfs={inventory['pdfs']} tables={inventory['tables']} svgs={inventory['svgs']} rasters={inventory['rasters']}",
         f"- Units: {len(units)} total | {len(ranked)} ranked",
     ]
-    if source_page_pngs:
-        hdr_common.append(f"- Target PDF page preview(s): {', '.join(source_page_pngs)}")
-
     full_lines = list(hdr_common)
     compact_lines = list(hdr_common)
+    if source_page_entries:
+        sp_full_parts = []
+        for ent in source_page_entries:
+            if ent.get("crop_png"):
+                sp_full_parts.append(f"{ent['page_png']} | crop={ent['crop_png']} box_display_pt={ent['box_display_pt']}")
+            else:
+                sp_full_parts.append(ent["page_png"])
+        full_lines.append("- Target PDF page/crop previews: " + "; ".join(sp_full_parts))
+        sp_cmp_parts = []
+        for ent in source_page_entries[:3]:
+            if ent.get("crop_png"):
+                sp_cmp_parts.append(f"{ent['crop_png']} box_display_pt={ent['box_display_pt']}")
+            else:
+                sp_cmp_parts.append(ent["page_png"])
+        more_sp = f" (+{len(source_page_entries) - 3} in brief_full.md)" if len(source_page_entries) > 3 else ""
+        compact_lines.append("- Target PDF previews: " + "; ".join(sp_cmp_parts) + more_sp)
+
+    has_req_elems = bool(isinstance(wo.get("required_elements"), list) and wo["required_elements"])
     if contract.task_text.strip():
         full_lines.extend(["", "## Task Instructions (`task.md`)"])
         t_all = contract.task_text.strip().splitlines()
-        full_lines.extend(t_all[:30])
+        full_lines.extend(t_all[:120])
         compact_lines.extend(["", "## Task (`task.md`)"])
-        for tln in t_all[:12]:
-            compact_lines.append(tln[:180] + ("..." if len(tln) > 180 else ""))
-        if len(t_all) > 12:
-            compact_lines.append(f"*(+{len(t_all) - 12} more lines in brief_full.md)*")
+        t_lim = 12 if has_req_elems else 40
+        t_bytes = 0
+        t_shown = 0
+        for tln in t_all[:t_lim]:
+            clipped = tln[:180] + ("..." if len(tln) > 180 else "")
+            cb = len((clipped + "\n").encode("utf-8"))
+            if t_bytes + cb > 2600:
+                break
+            compact_lines.append(clipped)
+            t_bytes += cb
+            t_shown += 1
+        if len(t_all) > t_shown:
+            compact_lines.append(f"*(+{len(t_all) - t_shown} more lines in brief_full.md)*")
 
     full_lines.extend(["", "## Work Order Requirements"])
     compact_lines.extend(["", "## Work Order Requirements"])
@@ -1551,22 +2051,105 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             compact_lines.append("```")
 
     if svg_inv:
+        sv_cnt = svg_inv.get("counts") or {}
+        n_m = sv_cnt.get("markers", len(svg_inv.get("markers") or []))
+        n_g = sv_cnt.get("groups", len(svg_inv.get("groups") or []))
+        n_c = sv_cnt.get("connectors", len(svg_inv.get("connectors") or []))
+        n_s = sv_cnt.get("shapes", len(svg_inv.get("shapes") or []))
         inv_hdr = (
             f"## Provided SVG Inventory (`{svg_inv_path.name if svg_inv_path else 'svg_inventory.json'}`): "
-            f"live_texts={len(svg_inv.get('texts', []))} raster_only={svg_inv.get('is_raster_only')}"
+            f"size={svg_inv.get('width', '')}x{svg_inv.get('height', '')} vb={svg_inv.get('viewBox') or 'none'} "
+            f"live_texts={len(svg_inv.get('texts', []))} markers={n_m} groups={n_g} connectors={n_c} shapes={n_s} "
+            f"raster_only={svg_inv.get('is_raster_only')}"
         )
         full_lines.extend(["", inv_hdr])
-        compact_lines.extend(["", inv_hdr])
         wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
+
+        named_texts_b = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
         texts_pri = sorted(
-            svg_inv.get("texts") or [],
+            named_texts_b,
             key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
         )
-        for ti, t in enumerate(texts_pri[:28]):
+        markers_all = svg_inv.get("markers") or []
+        groups_pri = sorted(
+            svg_inv.get("groups") or [],
+            key=lambda g: (0 if str(g.get("id", "")).lower() in wo_blob else 1, str(g.get("id", ""))),
+        )
+        conns_pri = sorted(
+            [c for c in (svg_inv.get("connectors") or []) if c.get("id")],
+            key=lambda c: (
+                0 if str(c["id"]).lower() in wo_blob else 1,
+                0 if (c.get("marker_start") or c.get("marker_end")) else 1,
+                str(c["id"]),
+            ),
+        )
+        shapes_pri = sorted(
+            [s for s in (svg_inv.get("shapes") or []) if s.get("id")],
+            key=lambda s: (
+                0 if str(s["id"]).lower() in wo_blob else 1,
+                0 if s.get("data-value") else 1,
+                str(s["id"]),
+            ),
+        )
+
+        # Full inventory into brief_full.md
+        for t in texts_pri[:80]:
+            full_lines.append(f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})")
+        if markers_all:
+            full_lines.append("- Markers: " + ", ".join(f"`#{m['id']}`(orient={m.get('orient', '')})" for m in markers_all[:60]))
+        if groups_pri:
+            full_lines.append("- Groups: " + ", ".join(f"`#{g['id']}`({g.get('children', 0)})" for g in groups_pri[:60]))
+        for cn in conns_pri[:80]:
+            ms = f" ms={cn['marker_start']}" if cn.get("marker_start") else ""
+            me = f" me={cn['marker_end']}" if cn.get("marker_end") else ""
+            st = f" stroke={cn['stroke']}" if cn.get("stroke") else ""
+            full_lines.append(f"- Conn `S:#{cn['id']}` ({cn['tag']}): {cn['start']}->{cn['end']}{ms}{me}{st}")
+        for sh in shapes_pri[:80]:
+            dv = f" data-value={sh['data-value']}" if sh.get("data-value") else ""
+            fl = f" fill={sh['fill']}" if sh.get("fill") else ""
+            full_lines.append(f"- Shape `S:#{sh['id']}` ({sh['tag']}): ({sh['x']},{sh['y']},{sh['w']}x{sh['h']}){fl}{dv}")
+
+        # Compact inventory into brief.md strictly capped <= 2,400 UTF-8 bytes
+        svg_cmp_lines: list[str] = ["", inv_hdr]
+        svg_cmp_b = sum(len((ln + "\n").encode("utf-8")) for ln in svg_cmp_lines)
+
+        def _add_svg_cmp(line_s: str) -> bool:
+            nonlocal svg_cmp_b
+            b = len((line_s + "\n").encode("utf-8"))
+            if svg_cmp_b + b > 2400:
+                return False
+            svg_cmp_lines.append(line_s)
+            svg_cmp_b += b
+            return True
+
+        for t in texts_pri[:10]:
             t_str = f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
-            full_lines.append(t_str)
-            if ti < 16:
-                compact_lines.append(t_str[:140])
+            if not _add_svg_cmp(t_str[:135]):
+                break
+        if markers_all:
+            m_str = "- Markers: " + ", ".join(f"`#{m['id']}`" for m in markers_all[:10])
+            if len(markers_all) > 10:
+                m_str += f" (+{len(markers_all) - 10})"
+            _add_svg_cmp(m_str[:160])
+        if groups_pri:
+            g_str = "- Groups: " + ", ".join(f"`#{g['id']}`({g.get('children', 0)})" for g in groups_pri[:8])
+            if len(groups_pri) > 8:
+                g_str += f" (+{len(groups_pri) - 8})"
+            _add_svg_cmp(g_str[:160])
+        for cn in conns_pri[:6]:
+            ms = f" ms={cn['marker_start']}" if cn.get("marker_start") else ""
+            me = f" me={cn['marker_end']}" if cn.get("marker_end") else ""
+            st = f" stroke={cn['stroke']}" if cn.get("stroke") else ""
+            c_str = f"- Conn `S:#{cn['id']}` ({cn['tag']}): {cn['start']}->{cn['end']}{ms}{me}{st}"
+            if not _add_svg_cmp(c_str[:150]):
+                break
+        for sh in shapes_pri[:6]:
+            dv = f" val={sh['data-value']}" if sh.get("data-value") else ""
+            fl = f" fill={sh['fill']}" if sh.get("fill") else ""
+            s_str = f"- Shape `S:#{sh['id']}` ({sh['tag']}): ({sh['x']},{sh['y']},{sh['w']}x{sh['h']}){fl}{dv}"
+            if not _add_svg_cmp(s_str[:150]):
+                break
+        compact_lines.extend(svg_cmp_lines)
 
     full_lines.extend(["", "## Ranked Evidence Units (cite by ID after @)"])
     for u in ranked:
@@ -1599,7 +2182,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     b_gen: list[EvidenceUnit] = []
     for u in ranked:
         low_u = u.text.lower()
-        if getattr(u, "is_caption", False) or re.match(r"^(?:fig(?:ure)?\.?\s*\d|图\s*\d)", u.text.strip(), re.I):
+        if getattr(u, "is_caption", False) or re.match(r"^(?:(?:extended\s+data\s+|supplementary\s+)?(?:fig(?:ure)?\.?|scheme)\s*s?\d|(?:补充|附)?图\s*s?\d)", u.text.strip(), re.I):
             b_cap.append(u)
         elif any(pc in low_u for pc in _PERTURB_CUES):
             b_pert.append(u)
@@ -1643,6 +2226,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                 break
         base_text += eline
         ev_added += 1
+    base_text = base_text.replace("\r\n", "\n").replace("\r", "\n")
     if len(base_text.encode("utf-8")) + footer_b > _BRIEF_MAX_BYTES:
         # Rare extreme-workorder guard: byte-safe line trim preserving header
         trimmed_lns: list[str] = []
@@ -1655,7 +2239,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             acc_b += lb
         base_text = "\n".join(trimmed_lns)
     brief_path = work_dir / "brief.md"
-    brief_path.write_bytes((base_text + footer_note).encode("utf-8"))
+    final_brief = (base_text + footer_note).replace("\r\n", "\n").replace("\r", "\n")
+    brief_path.write_bytes(final_brief.encode("utf-8"))
 
     # Write ledger starter if not already authored (pre-seeded with table/edit hints)
     starter_path = work_dir / "ledger.txt"

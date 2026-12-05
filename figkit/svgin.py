@@ -34,6 +34,63 @@ def _parse_style(style_str: str) -> dict[str, str]:
     return out
 
 
+def parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
+    """Extract `.classname { prop: val; }` rules from `<style>` blocks (rightmost compound selector only)."""
+    rules: dict[str, dict[str, str]] = {}
+    for el in root.iter():
+        if el.tag.split("}", 1)[-1].lower() != "style":
+            continue
+        css_txt = re.sub(r"/\*.*?\*/", "", "".join(el.itertext()), flags=re.S)
+        for m in re.finditer(r"([^{}]+)\{([^}]*)\}", css_txt):
+            sel_block = m.group(1)
+            body = m.group(2)
+            decls: list[tuple[str, str]] = []
+            for decl in body.split(";"):
+                if ":" in decl:
+                    k, v = decl.split(":", 1)
+                    decls.append((k.strip().lower(), v.strip()))
+            if not decls:
+                continue
+            for sel in sel_block.split(","):
+                parts_sel = [p for p in re.split(r"[\s>+~]+", sel.strip()) if p]
+                if not parts_sel:
+                    continue
+                if ":" in parts_sel[-1]:
+                    continue
+                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", parts_sel[-1]):
+                    cls = cm.group(1).strip()
+                    d = rules.setdefault(cls, {})
+                    for k, v in decls:
+                        d[k] = v
+    return rules
+
+
+def _eff_prop(
+    el: ET.Element,
+    prop: str,
+    st: dict[str, str],
+    css_classes: dict[str, dict[str, str]],
+) -> str:
+    """Resolve effective SVG property with CSS precedence: inline `style` > `<style>` class > XML attr."""
+    pl = prop.strip().lower()
+    v = (st.get(pl) or "").strip()
+    if v:
+        return v
+    cls_str = (el.attrib.get("class") or "").strip()
+    if cls_str and css_classes:
+        css_v = ""
+        for cls in cls_str.split():
+            cv = (css_classes.get(cls) or {}).get(pl, "").strip()
+            if cv:
+                css_v = cv
+        if css_v:
+            return css_v
+    return (el.attrib.get(prop) or el.attrib.get(pl) or "").strip()
+
+
+_DEFS_CONTAINER_TAGS = frozenset({"defs", "marker", "clipPath", "mask", "pattern", "symbol"})
+
+
 def _parse_path_points(d: str) -> list[tuple[float, float]]:
     """Extract ordered anchor/endpoint coordinates from an SVG path `d` attribute (M/L/H/V/C/Q/Z)."""
     if not d:
@@ -131,11 +188,13 @@ def _parse_path_points(d: str) -> list[tuple[float, float]]:
 # ---------------------------------------------------------------------------
 
 def inspect_svg(svg_path: Path) -> dict[str, Any]:
-    """Inventory IDs, texts, groups, shapes, connectors, and raster status of any SVG."""
+    """Inventory IDs, texts, markers, groups, shapes, connectors, and raster status of any SVG."""
     tree = ET.parse(svg_path)
     root = tree.getroot()
+    css_classes = parse_svg_css_classes(root)
 
     texts: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
     groups: list[dict[str, Any]] = []
     connectors: list[dict[str, Any]] = []
     shapes: list[dict[str, Any]] = []
@@ -152,11 +211,37 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
             cur = parent_map.get(cur)
         return ""
 
+    def _in_defs(el: ET.Element) -> bool:
+        cur = parent_map.get(el)
+        while cur is not None:
+            if _ltag(cur.tag) in _DEFS_CONTAINER_TAGS:
+                return True
+            cur = parent_map.get(cur)
+        return False
+
+    def _active_marker(val: str) -> str:
+        v = (val or "").strip()
+        return "" if v.lower() == "none" else v
+
     for el in root.iter():
         tag = _ltag(el.tag)
         eid = el.attrib.get("id", "")
         if eid:
             all_ids.append(eid)
+
+        if tag == "marker":
+            if eid:
+                markers.append({
+                    "id": eid,
+                    "orient": el.attrib.get("orient", ""),
+                    "refX": el.attrib.get("refX", ""),
+                    "refY": el.attrib.get("refY", ""),
+                })
+            continue
+
+        if _in_defs(el):
+            continue
+
         st = _parse_style(el.attrib.get("style", ""))
 
         if tag == "g" and eid:
@@ -176,7 +261,7 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                         x = _parse_float(ts.attrib.get("x"), x)
                         y = _parse_float(ts.attrib.get("y"), y)
                         break
-            fill = st.get("fill") or el.attrib.get("fill") or ""
+            fill = _eff_prop(el, "fill", st, css_classes)
             texts.append({
                 "id": eid, "text": txt, "x": round(x, 2), "y": round(y, 2),
                 "fill": fill, "group": _parent_group_id(el),
@@ -190,24 +275,41 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
         elif tag == "path":
             d = el.attrib.get("d", "")
             pts = _parse_path_points(d)
-            m_end = st.get("marker-end") or el.attrib.get("marker-end") or ""
+            m_start = _active_marker(_eff_prop(el, "marker-start", st, css_classes))
+            m_end = _active_marker(_eff_prop(el, "marker-end", st, css_classes))
             is_open = not d.strip().endswith(("Z", "z"))
-            if len(pts) >= 2 and (m_end or is_open):
+            if len(pts) >= 2 and (m_start or m_end or is_open):
                 connectors.append({
                     "id": eid, "tag": "path",
                     "start": [round(pts[0][0], 2), round(pts[0][1], 2)],
                     "end": [round(pts[-1][0], 2), round(pts[-1][1], 2)],
+                    "marker_start": m_start,
                     "marker_end": m_end,
-                    "stroke": st.get("stroke") or el.attrib.get("stroke") or "",
+                    "stroke": _eff_prop(el, "stroke", st, css_classes),
+                    "group": _parent_group_id(el),
                 })
         elif tag == "line":
             connectors.append({
                 "id": eid, "tag": "line",
                 "start": [round(_parse_float(el.attrib.get("x1")), 2), round(_parse_float(el.attrib.get("y1")), 2)],
                 "end": [round(_parse_float(el.attrib.get("x2")), 2), round(_parse_float(el.attrib.get("y2")), 2)],
-                "marker_end": st.get("marker-end") or el.attrib.get("marker-end") or "",
-                "stroke": st.get("stroke") or el.attrib.get("stroke") or "",
+                "marker_start": _active_marker(_eff_prop(el, "marker-start", st, css_classes)),
+                "marker_end": _active_marker(_eff_prop(el, "marker-end", st, css_classes)),
+                "stroke": _eff_prop(el, "stroke", st, css_classes),
+                "group": _parent_group_id(el),
             })
+        elif tag == "polyline":
+            pts = _parse_polyline_points(el.attrib.get("points", ""))
+            if len(pts) >= 2:
+                connectors.append({
+                    "id": eid, "tag": "polyline",
+                    "start": [round(pts[0][0], 2), round(pts[0][1], 2)],
+                    "end": [round(pts[-1][0], 2), round(pts[-1][1], 2)],
+                    "marker_start": _active_marker(_eff_prop(el, "marker-start", st, css_classes)),
+                    "marker_end": _active_marker(_eff_prop(el, "marker-end", st, css_classes)),
+                    "stroke": _eff_prop(el, "stroke", st, css_classes),
+                    "group": _parent_group_id(el),
+                })
         elif tag == "rect" and eid:
             shapes.append({
                 "id": eid, "tag": "rect",
@@ -215,6 +317,38 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                 "y": round(_parse_float(el.attrib.get("y")), 2),
                 "w": round(_parse_float(el.attrib.get("width")), 2),
                 "h": round(_parse_float(el.attrib.get("height")), 2),
+                "fill": _eff_prop(el, "fill", st, css_classes),
+                "data-value": el.attrib.get("data-value", ""),
+                "group": _parent_group_id(el),
+            })
+        elif tag == "circle" and eid:
+            cx = _parse_float(el.attrib.get("cx"))
+            cy = _parse_float(el.attrib.get("cy"))
+            r = abs(_parse_float(el.attrib.get("r")))
+            shapes.append({
+                "id": eid, "tag": "circle",
+                "x": round(cx - r, 2),
+                "y": round(cy - r, 2),
+                "w": round(2.0 * r, 2),
+                "h": round(2.0 * r, 2),
+                "fill": _eff_prop(el, "fill", st, css_classes),
+                "data-value": el.attrib.get("data-value", ""),
+                "group": _parent_group_id(el),
+            })
+        elif tag == "ellipse" and eid:
+            cx = _parse_float(el.attrib.get("cx"))
+            cy = _parse_float(el.attrib.get("cy"))
+            rx = abs(_parse_float(el.attrib.get("rx")))
+            ry = abs(_parse_float(el.attrib.get("ry")))
+            shapes.append({
+                "id": eid, "tag": "ellipse",
+                "x": round(cx - rx, 2),
+                "y": round(cy - ry, 2),
+                "w": round(2.0 * rx, 2),
+                "h": round(2.0 * ry, 2),
+                "fill": _eff_prop(el, "fill", st, css_classes),
+                "data-value": el.attrib.get("data-value", ""),
+                "group": _parent_group_id(el),
             })
 
     return {
@@ -226,11 +360,13 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
         "counts": {
             "ids": len(all_ids),
             "texts": len(texts),
+            "markers": len(markers),
             "groups": len(groups),
             "connectors": len(connectors),
             "shapes": len(shapes),
             "images": len(images),
         },
+        "markers": markers,
         "groups": groups,
         "texts": texts,
         "connectors": connectors,
@@ -240,15 +376,58 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
 
 def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
     c = inv["counts"]
+    n_markers = c.get("markers", len(inv.get("markers") or []))
+    n_shapes = c.get("shapes", len(inv.get("shapes") or []))
     lines = [
         f"SVG: {Path(inv['file']).name} ({inv['width']}x{inv['height']} vb={inv['viewBox'] or 'none'})",
-        f"Counts: ids={c['ids']} texts={c['texts']} groups={c['groups']} connectors={c['connectors']} images={c['images']} raster_only={inv['is_raster_only']}",
-        "Texts (sample id | text | pos | fill):",
+        f"Counts: ids={c['ids']} texts={c['texts']} markers={n_markers} groups={c['groups']} connectors={c['connectors']} shapes={n_shapes} images={c['images']} raster_only={inv['is_raster_only']}",
     ]
-    for t in inv["texts"][:limit]:
+    markers = inv.get("markers") or []
+    groups = inv.get("groups") or []
+    conns = inv.get("connectors") or []
+    shapes = inv.get("shapes") or []
+    has_nontext = bool(markers or groups or conns or shapes)
+    txt_lim = min(limit, 12 if has_nontext else 24)
+
+    lines.append("Texts (sample id | text | pos | fill):")
+    for t in inv["texts"][:txt_lim]:
         lines.append(f"  {t['id']}: \"{t['text'][:55]}\" @({t['x']},{t['y']}) fill={t['fill'] or 'inherit'}")
-    if len(inv["texts"]) > limit:
-        lines.append(f"  ... ({len(inv['texts']) - limit} more in svg_inventory.json)")
+    if len(inv["texts"]) > txt_lim:
+        lines.append(f"  ... ({len(inv['texts']) - txt_lim} more texts in svg_inventory.json)")
+
+    if markers:
+        m_ids = ", ".join(m["id"] for m in markers[:10])
+        m_more = f" (+{len(markers) - 10} more)" if len(markers) > 10 else ""
+        lines.append(f"Markers ({len(markers)}): {m_ids}{m_more}")
+    if groups:
+        g_ids = ", ".join(f"{g['id']}({g['children']})" for g in groups[:8])
+        g_more = f" (+{len(groups) - 8} more)" if len(groups) > 8 else ""
+        lines.append(f"Groups ({len(groups)}): {g_ids}{g_more}")
+    if conns:
+        c_sorted = sorted(
+            conns,
+            key=lambda x: (
+                0 if (x.get("marker_start") or x.get("marker_end")) else 1,
+                0 if x.get("id") else 1,
+                x.get("id") or "",
+            ),
+        )
+        lines.append(f"Connectors ({len(conns)}, marked/named first):")
+        for cn in c_sorted[:6]:
+            ms = f" ms={cn['marker_start']}" if cn.get("marker_start") else ""
+            me = f" me={cn['marker_end']}" if cn.get("marker_end") else ""
+            st = f" stroke={cn['stroke']}" if cn.get("stroke") else ""
+            lines.append(f"  #{cn.get('id') or '(anon)'} ({cn['tag']}) {cn['start']}->{cn['end']}{ms}{me}{st}")
+    if shapes:
+        s_sorted = sorted(
+            shapes,
+            key=lambda x: (0 if x.get("data-value") else 1, x.get("id") or ""),
+        )
+        lines.append(f"Shapes ({len(shapes)}, data-value first):")
+        for sh in s_sorted[:6]:
+            dv = f" val={sh['data-value']}" if sh.get("data-value") else ""
+            fl = f" fill={sh['fill']}" if sh.get("fill") else ""
+            lines.append(f"  #{sh['id']} ({sh['tag']}) ({sh['x']},{sh['y']},{sh['w']}x{sh['h']}){fl}{dv}")
     return "\n".join(lines[:36])
 
 
@@ -338,14 +517,13 @@ def _point_to_shape_perimeter_dist(px: float, py: float, geom: dict[str, Any]) -
 
 
 def _parse_polyline_points(points_str: str) -> list[tuple[float, float]]:
+    nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", points_str or "")
     pts: list[tuple[float, float]] = []
-    for pair in (points_str or "").strip().split():
-        if "," in pair:
-            xs, ys = pair.split(",", 1)
-            try:
-                pts.append((float(xs), float(ys)))
-            except ValueError:
-                pass
+    for i in range(0, len(nums) - 1, 2):
+        try:
+            pts.append((float(nums[i]), float(nums[i + 1])))
+        except ValueError:
+            pass
     return pts
 
 

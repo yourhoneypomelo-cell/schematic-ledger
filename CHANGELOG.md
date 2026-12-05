@@ -1,8 +1,12 @@
 # Changelog
 
+## 0.3.2 (2026-12-06)
+
+- **Multi-Block Table Splitting, Color Legends, Replicate/Stacked Charts & Bilingual Matching (`data.py`, `layout.py`, `svgout.py`, `evidence.py`, `ingest.py`, `export.py`, `ledger.py`, `patch.py`, `fig.py`, `presets/grammar.json`)**: Restored full English Skill documentation and English `REPORT.md` section titles on the `0.2.11` `contract.py` schema (retaining full `sources`, `target_source`, per-row `export_check`, and 6-key `compliance_checks`). Added guarded vertical multi-block `.xlsx` splitting (3 anti-false-split guards, automatic `brief.md` block selection), idempotent `map=fill` schematic color-bar/categorical legends, replicate `bar` jittered dots, `stacked_bar` (absolute and 100%-normalized with non-overlapping total labels), horizontal/vertical reference lines (`hline`/`vline`), dynamic-programming Chinese compound term and single-letter isoform matching (`PR2`) with auto-localized Chinese visual-grammar legends, and optional `environment/resources.yaml` provenance recording.
+
 ## 0.3.1 (2026-12-06)
 
-- **Chinese-Primary Skill Documentation & Bilingual `REPORT.md` Headings on Stable `0.2.11` Engine (`SKILL.md`, `README.md`, `docs/*.md`, `report.py`, `__init__.py`)**: Localized `SKILL.md` (`<= 7.2 KB`, `< 60` lines LF-only, keeping the verbatim English Core Verification Standard and all operational guardrails), `README.md`, and 7 reference guides (`METHOD.md`, `USAGE.md`, `EXCEPTIONS.md`, `LESSONS.md`, `EXPORT.md`, `MAINTENANCE.md`, `EVIDENCE.md`) to Chinese-primary technical documentation (keeping `docs/GRAMMAR.md` compact in English under `7.2 KB`, keeping every primary doc strictly under `8,192 B`, and removing ungrounded static summary tables), plus added bilingual English/Chinese section titles to `REPORT.md` while keeping the `0.2.11` Python engine, `result.json` schema (`sources`, `target_source`, per-row `export_check`, 6-key `compliance_checks`), layout, and verification logic unchanged.
+- **Documentation Localization Trial (Reverted in `0.3.2`)**: Tested localized primary Skill docs and bilingual `REPORT.md` headings on the unchanged `0.2.11` Python engine; reverted to full English documentation in `0.3.2`.
 
 ## 0.2.11 (2026-12-05)
 

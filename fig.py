@@ -55,7 +55,7 @@ from figkit.export import (  # noqa: E402
     export_verified_before_after,
     make_before_after_png,
 )
-from figkit.ingest import format_scan_stdout, run_scan  # noqa: E402
+from figkit.ingest import format_scan_stdout, run_scan, summarize_resources_yaml  # noqa: E402
 from figkit.layout import FigureLayout, apply_ledger_edits, layout_figure, render_text_map  # noqa: E402
 from figkit.ledger import Ledger, parse_ledger_files  # noqa: E402
 from figkit.measure import build_compliance_checks, measure_before_after_png, measure_pdf, measure_png, measure_svg  # noqa: E402
@@ -118,6 +118,16 @@ def _time_guidance(elapsed_s: float) -> str:
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_json_if_exists(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
+    except Exception:
+        pass
+    return None
 
 
 def _load_journal_preset(preset_name: str) -> dict[str, Any]:
@@ -1149,6 +1159,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             },
             "artifact_hashes": art_hashes,
             "workorder_audit": wo_audit,
+            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
         "sources": cited_sources,
         "uncertainty": uncertainty,
@@ -1635,6 +1646,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             },
             "artifact_hashes": art_hashes_p,
             "workorder_audit": wo_audit_p,
+            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
     }
     for ck, cpath in mirrored_patch.items():
@@ -2090,6 +2102,7 @@ def _prepare_custom_svg_audit(
             },
             "artifact_hashes": art_hashes_a,
             "workorder_audit": wo_audit,
+            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
     }
     for ck, cpath in mirrored_a.items():

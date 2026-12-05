@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import DATA_PALETTE
-from .layout import FigureLayout, PlacedPanel, Rect, layout_figure, measure_text_pt
+from .layout import FigureLayout, PlacedPanel, Rect, attach_fill_legend, layout_figure, measure_text_pt
 from .ledger import CalcSpec, DataSpec, Ledger, PanelSpec
 from .svgout import _esc, _f, _font_stack, _render_multiline_text, render_svg
 
@@ -283,11 +283,13 @@ def _parse_xlsx_sheet_sparse(
                     merge_ranges.append((min(mr1, mr2), max(mr1, mr2), min(mc1, mc2), max(mc1, mc2)))
         sparse: dict[int, dict[int, str]] = {}
         seq_row = 0
+        truncated = False
         for row_el in ws_root.iter():
             if _local_tag(row_el.tag) != "row":
                 continue
             seq_row += 1
             if max_rows is not None and seq_row > max_rows:
+                truncated = True
                 break
             rno_s = row_el.attrib.get("r", "")
             rno = int(rno_s) if rno_s.isdigit() else seq_row
@@ -318,12 +320,14 @@ def _parse_xlsx_sheet_sparse(
                     row_vals[c_idx] = val_str
             if row_vals:
                 sparse[rno] = row_vals
-        # Attach parsed <mergeCells> metadata on row key -1? Keep return signature pure; store in side map if caller asks
+        # Attach parsed <mergeCells> and truncation metadata in side maps to keep return signature pure
         _LAST_XLSX_MERGES[(str(path), chosen_name)] = merge_ranges
+        _LAST_XLSX_TRUNCATED[(str(path), chosen_name)] = truncated
     return chosen_name, sparse
 
 
 _LAST_XLSX_MERGES: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {}
+_LAST_XLSX_TRUNCATED: dict[tuple[str, str], bool] = {}
 _NA_CELL_RE = re.compile(r"^(?:n/?a|nd|n\.d\.|nan|null|none|-+|—+|–+|b\.?d\.?l\.?)$", re.IGNORECASE)
 _TRAIL_UNGROUPED_COL_RE = re.compile(r"^(?:p[- ]?val(?:ue)?|p|notes?|remarks?|comments?|units?|source|ref(?:erence)?)$", re.IGNORECASE)
 
@@ -551,7 +555,14 @@ def _build_block_from_sparse(
             rows.append(row_d)
             cell_refs.append(ref_d)
 
-    bid = f"{_idx_to_col_ref(c_start)}:{_idx_to_col_ref(c_end)}"
+    if row_min is not None and row_max is None:
+        bid = f"{_idx_to_col_ref(c_start)}{row_min}:{_idx_to_col_ref(c_end)}"
+    elif row_min is not None or row_max is not None:
+        r_lo_eff = row_min if row_min is not None else block_rows[0][0]
+        r_hi_eff = row_max if row_max is not None else block_rows[-1][0]
+        bid = f"{_idx_to_col_ref(c_start)}{r_lo_eff}:{_idx_to_col_ref(c_end)}{r_hi_eff}"
+    else:
+        bid = f"{_idx_to_col_ref(c_start)}:{_idx_to_col_ref(c_end)}"
     return XlsxBlock(
         sheet=sheet_name,
         block_id=bid,
@@ -568,13 +579,106 @@ def _build_block_from_sparse(
     )
 
 
+_NUMERIC_HDR_COL0_RE = re.compile(
+    r"^(?:sample|group|condition|treatment|catalyst|material|gene|protein|species|strain|cell|patient|"
+    r"time|temp|temperature|dose|conc|concentration|metric|parameter|variable|factor|category|class|"
+    r"item|name|id|label|year|month|day|week|panel|fig(?:ure)?|enzyme|substrate|compound|ligand)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_vertical_row_runs(
+    sparse: dict[int, dict[int, str]],
+    cs: int,
+    ce: int,
+    merges: Optional[list[tuple[int, int, int, int]]] = None,
+) -> list[tuple[int, int]]:
+    """Split vertically stacked sub-tables separated by >=1 blank row while protecting banners & continuations."""
+    rnos = sorted(r for r, row in sparse.items() if any(cs <= c <= ce and v.strip() for c, v in row.items()))
+    if not rnos:
+        return []
+    if len(rnos) < 4:
+        return [(rnos[0], rnos[-1])]
+
+    v_merges = [
+        (mr1, mr2)
+        for mr1, mr2, mc1, mc2 in (merges or [])
+        if mr2 > mr1 and mc1 <= ce and mc2 >= cs and sparse.get(mr1, {}).get(mc1, "").strip()
+    ]
+
+    raw_runs: list[list[int]] = [[rnos[0]]]
+    for r_prev, r_next in zip(rnos, rnos[1:]):
+        if r_next > r_prev + 1:
+            gap_rows = range(r_prev + 1, r_next)
+            covered_by_merge = all(any(mr1 < rg <= mr2 for mr1, mr2 in v_merges) for rg in gap_rows)
+            if not covered_by_merge:
+                raw_runs.append([r_next])
+                continue
+        raw_runs[-1].append(r_next)
+
+    if len(raw_runs) <= 1:
+        return [(rnos[0], rnos[-1])]
+
+    def _seg_stats(r_list: list[int]) -> tuple[int, int, bool]:
+        n_2p = 0
+        n_num = 0
+        first_num = False
+        for idx_r, rno in enumerate(r_list):
+            vals = [v for c, v in sparse.get(rno, {}).items() if cs <= c <= ce and v.strip()]
+            if len(vals) >= 2:
+                n_2p += 1
+            has_num = any(_parse_float(v) is not None for v in vals)
+            if has_num:
+                n_num += 1
+                if idx_r == 0:
+                    first_num = True
+        # Numeric column headers (e.g. "Sample | 2023 | 2024" or "Temp (K) | 300 | 400" followed by numeric data)
+        if first_num and len(r_list) >= 2:
+            r0_items = sorted((c, v.strip()) for c, v in sparse.get(r_list[0], {}).items() if cs <= c <= ce and v.strip())
+            r1_items = sorted((c, v.strip()) for c, v in sparse.get(r_list[1], {}).items() if cs <= c <= ce and v.strip())
+            if len(r0_items) >= 2 and _parse_float(r0_items[0][1]) is None:
+                pat0 = tuple((c, _parse_float(v) is not None) for c, v in r0_items)
+                pat1 = tuple((c, _parse_float(v) is not None) for c, v in r1_items)
+                r1_has_num = any(_parse_float(v) is not None for _, v in r1_items)
+                if r1_has_num and (
+                    (pat0 != pat1 and sum(1 for _, is_n in pat0 if not is_n) > sum(1 for _, is_n in pat1 if not is_n))
+                    or bool(_NUMERIC_HDR_COL0_RE.match(r0_items[0][1]))
+                ):
+                    first_num = False
+        return n_2p, n_num, first_num
+
+    merged: list[list[int]] = [list(raw_runs[0])]
+    i = 1
+    while i < len(raw_runs):
+        cur = list(raw_runs[i])
+        up_2p, up_num, _ = _seg_stats(merged[-1])
+        lo_2p, lo_num, lo_first_num = _seg_stats(cur)
+
+        # Lookahead: [Table1, Banner2, Table2] -> attach Banner2 to Table2 instead of Table1
+        if up_2p >= 2 and up_num >= 1 and lo_num == 0 and (i + 1) < len(raw_runs):
+            nxt2_2p, nxt2_num, nxt2_first_num = _seg_stats(raw_runs[i + 1])
+            if nxt2_2p >= 2 and nxt2_num >= 1 and not nxt2_first_num:
+                merged.append(cur + list(raw_runs[i + 1]))
+                i += 2
+                continue
+
+        # Merge headerless numeric continuations OR incomplete banner/header fragments into upper run
+        if lo_first_num or not (up_2p >= 2 and up_num >= 1 and lo_2p >= 2 and lo_num >= 1):
+            merged[-1].extend(cur)
+        else:
+            merged.append(cur)
+        i += 1
+
+    return [(run[0], run[-1]) for run in merged if run]
+
+
 def extract_xlsx_blocks(
     path: Path,
     sheet_name: str = "",
     *,
     max_rows: Optional[int] = None,
 ) -> list[XlsxBlock]:
-    """Detect all contiguous horizontal table blocks separated by blank columns in an .xlsx worksheet."""
+    """Detect all contiguous horizontal and vertically stacked table blocks in an .xlsx worksheet."""
     actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_name, max_rows=max_rows)
     if not sparse:
         return []
@@ -592,11 +696,64 @@ def extract_xlsx_blocks(
     runs.append((run_s, prev))
 
     merges_sheet = _LAST_XLSX_MERGES.get((str(path), actual_sheet), [])
+    is_trunc = _LAST_XLSX_TRUNCATED.get((str(path), actual_sheet), False)
     blocks: list[XlsxBlock] = []
     for cs, ce in runs:
-        blk = _build_block_from_sparse(actual_sheet, sparse, cs, ce, merges=merges_sheet)
-        if blk is not None:
-            blocks.append(blk)
+        v_segs = _split_vertical_row_runs(sparse, cs, ce, merges_sheet)
+        if len(v_segs) <= 1:
+            blk = _build_block_from_sparse(actual_sheet, sparse, cs, ce, merges=merges_sheet)
+            if blk is not None:
+                blocks.append(blk)
+        else:
+            for seg_idx, (r_lo, r_hi) in enumerate(v_segs):
+                is_last_trunc = is_trunc and (seg_idx == len(v_segs) - 1)
+                sub_cols = sorted({
+                    c for rno in range(r_lo, r_hi + 1)
+                    for c, v in sparse.get(rno, {}).items()
+                    if cs <= c <= ce and v.strip()
+                })
+                if not sub_cols:
+                    continue
+                sub_runs: list[tuple[int, int]] = []
+                srs = sprev = sub_cols[0]
+                for sc in sub_cols[1:]:
+                    if sc > sprev + 1:
+                        sub_runs.append((srs, sprev))
+                        srs = sc
+                    sprev = sc
+                sub_runs.append((srs, sprev))
+                # Only split horizontally within a vertical segment if EVERY sub-run is a full >=2-col numeric table
+                # (prevents cleaving a 1-col row-key column A from values C:J across a spacer column B!)
+                if len(sub_runs) > 1 and not all(
+                    (sce - scs + 1) >= 2
+                    and any(
+                        _parse_float(v) is not None
+                        for rno in range(r_lo, r_hi + 1)
+                        for c, v in sparse.get(rno, {}).items()
+                        if scs <= c <= sce
+                    )
+                    for scs, sce in sub_runs
+                ):
+                    sub_runs = [(sub_cols[0], sub_cols[-1])]
+                if len(sub_runs) > 1:
+                    seg_sparse = {rno: sparse[rno] for rno in range(r_lo, r_hi + 1) if rno in sparse}
+                    for scs, sce in sub_runs:
+                        inner_segs = _split_vertical_row_runs(seg_sparse, scs, sce, merges_sheet) or [(r_lo, r_hi)]
+                        for i_idx, (ir_lo, ir_hi) in enumerate(inner_segs):
+                            rm_eff = None if (is_last_trunc and i_idx == len(inner_segs) - 1) else ir_hi
+                            blk = _build_block_from_sparse(
+                                actual_sheet, sparse, scs, sce, row_min=ir_lo, row_max=rm_eff, merges=merges_sheet
+                            )
+                            if blk is not None:
+                                blocks.append(blk)
+                else:
+                    scs, sce = sub_runs[0]
+                    rm_eff = None if is_last_trunc else r_hi
+                    blk = _build_block_from_sparse(
+                        actual_sheet, sparse, scs, sce, row_min=r_lo, row_max=rm_eff, merges=merges_sheet
+                    )
+                    if blk is not None:
+                        blocks.append(blk)
     return blocks
 
 
@@ -1192,6 +1349,65 @@ def _heatmap_color(val: float, v_min: float, v_max: float) -> tuple[str, str]:
     return f"#{r:02X}{g:02X}{b:02X}", ("#FFFFFF" if lum < 142.0 else "#111827")
 
 
+def _parse_ref_lines(spec: str) -> list[tuple[float, str]]:
+    """Parse comma-separated reference line spec like '1.0:Baseline,2.5:Cutoff' into [(val, label)]."""
+    if not (spec or "").strip():
+        return []
+    out: list[tuple[float, str]] = []
+    for raw_part in str(spec).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            v_s, lbl = part.split(":", 1)
+            lbl = lbl.strip()
+        else:
+            v_s, lbl = part, ""
+        fv = _parse_float(v_s)
+        if fv is not None:
+            out.append((fv, lbl))
+    return out
+
+
+def _mean_sd(vals: list[float]) -> tuple[float, float]:
+    """Compute arithmetic mean and sample standard deviation (ddof=1) for replicate bar plots."""
+    if not vals:
+        return 0.0, 0.0
+    m = sum(vals) / len(vals)
+    if len(vals) < 2:
+        return m, 0.0
+    var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+    return m, math.sqrt(max(0.0, var))
+
+
+def _detect_bar_replicates(
+    pspec: PanelSpec,
+    table: TableData,
+    x_col: str,
+    y_cols: list[str],
+    err_cols: list[str],
+    is_log: bool,
+) -> tuple[bool, list[str]]:
+    """Single-source-of-truth detector for replicate-dot bar mode (chart=bar, no err=, dup x keys, replicates!=none)."""
+    if pspec.chart.lower() != "bar" or err_cols or getattr(pspec, "replicates", "").lower() == "none":
+        return False, []
+    raw_keys = [
+        rw.get(x_col, "").strip()
+        for rw in table.rows
+        if rw.get(x_col, "").strip()
+        and any((lambda fv: fv is not None and (not is_log or fv > 0))(_parse_float(rw.get(yc, ""))) for yc in y_cols)
+    ]
+    groups_order: list[str] = []
+    seen_g: set[str] = set()
+    for k in raw_keys:
+        if k not in seen_g:
+            seen_g.add(k)
+            groups_order.append(k)
+    if len(groups_order) < len(raw_keys):
+        return True, groups_order
+    return False, []
+
+
 _SCI_SUB_SKIP = {
     "is", "in", "of", "by", "to", "at", "on", "no", "as", "or", "an", "if",
     "the", "for", "per", "vs", "and", "not", "all", "new", "old", "raw",
@@ -1337,10 +1553,16 @@ def _render_hbar_panel_svg(
             all_hi.append(fv + abs(ev))
             all_lo.append(fv - abs(ev))
 
+    hbar_vlines = _parse_ref_lines(getattr(pspec, "vline", ""))
+    for rv, _ in hbar_vlines:
+        if not is_log or rv > 0:
+            all_lo.append(rv)
+            all_hi.append(rv)
+
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
     if is_log and any(v > 0 for v in all_vals):
-        pos_lo = min(v for v in all_vals if v > 0)
+        pos_lo = min([v for v in all_lo if v > 0] + [v for v in all_vals if v > 0])
         pos_hi = max(all_hi)
         x_min, x_max, ticks = _nice_log_axis_bounds(pos_lo, pos_hi)
     elif (
@@ -1494,6 +1716,29 @@ def _render_hbar_panel_svg(
             f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(zero_x_pt)}" y1="{_f(plot_y1)}" '
             f'x2="{_f(zero_x_pt)}" y2="{_f(plot_y2)}" stroke="#64748B" stroke-width="0.60" stroke-dasharray="3,2"/>'
         )
+    for r_idx, (rv, rlbl) in enumerate(hbar_vlines):
+        if is_log and rv <= 0:
+            continue
+        vx_p = x_to_pt(rv)
+        if plot_x1 - 0.5 <= vx_p <= plot_x2 + 0.5:
+            out.append(
+                f'      <line id="vline-{_esc(letter)}-{r_idx}" class="ref-line ref-vline" '
+                f'x1="{_f(vx_p)}" y1="{_f(plot_y1)}" x2="{_f(vx_p)}" y2="{_f(plot_y2)}" '
+                f'stroke="#475569" stroke-width="0.75" stroke-dasharray="3.5,2.5"/>'
+            )
+            if rlbl:
+                rlbl_w = measure_text_pt(rlbl, 6.2)
+                if vx_p + 3.0 + rlbl_w > plot_x2:
+                    vl_x, vl_anc = max(plot_x1 + 2.0, vx_p - 3.0), "end"
+                else:
+                    vl_x, vl_anc = vx_p + 3.0, "start"
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"vline-lbl-{letter}-{r_idx}", [rlbl], vl_x,
+                        plot_y1 + 8.0, 7.5, font_stack, 6.2, "#334155", anchor=vl_anc,
+                    )
+                )
 
     if val_axis_label:
         out.append(
@@ -1927,7 +2172,9 @@ def render_data_panel_svg(
             panel_label_upper=panel_label_upper,
         )
 
-    # Detect replicate-group box plot mode vs unique-key summary box plot mode
+    # Detect replicate-group box/bar plot modes (shared helpers guarantee render/DT4/DT5 parity)
+    if chart == "stacked_bar":
+        is_log = False
     box_rep_mode = False
     box_groups_order: list[str] = []
     if chart == "box":
@@ -1943,6 +2190,7 @@ def render_data_panel_svg(
                 seen_bg.add(k)
                 box_groups_order.append(k)
         box_rep_mode = len(box_groups_order) < len(raw_keys)
+    bar_rep_mode, bar_groups_order = _detect_bar_replicates(pspec, table, x_col, y_cols, err_cols, is_log)
 
     # Legend items: omit redundant single-item legend on single-series line/scatter when no legend title is given,
     # and omit redundant numeric-only bar legend when every bar is already labeled identically on the X-axis.
@@ -1950,12 +2198,16 @@ def render_data_panel_svg(
         bar_cats = (
             list(box_groups_order)
             if chart == "box"
-            else [
-                row.get(x_col, "")
-                for row in table.rows
-                if row.get(x_col, "")
-                and (lambda fv: fv is not None and (not is_log or fv > 0))(_parse_float(row.get(y_cols[0], "")))
-            ]
+            else (
+                list(bar_groups_order)
+                if bar_rep_mode
+                else [
+                    row.get(x_col, "")
+                    for row in table.rows
+                    if row.get(x_col, "")
+                    and (lambda fv: fv is not None and (not is_log or fv > 0))(_parse_float(row.get(y_cols[0], "")))
+                ]
+            )
         )
         cmap = color_map if color_map is not None else build_color_map(bar_cats)
         if chart == "bar" and bar_cats and all(_parse_float(c) is not None for c in bar_cats):
@@ -1975,24 +2227,60 @@ def render_data_panel_svg(
     all_lo: list[float] = []
     expected_marks = 0
     expected_err_bars = 0
-    for row in table.rows:
-        xv_sc = _parse_float(row.get(x_col, "")) if chart == "scatter" else 0.0
-        if chart == "scatter" and xv_sc is None:
-            continue
-        for s_idx, yc in enumerate(y_cols):
-            fv = _parse_float(row.get(yc, ""))
-            if fv is None or (is_log and fv <= 0):
-                continue
-            expected_marks += 1
-            ev = 0.0
-            if s_idx < len(err_cols):
-                ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                if ev_raw is not None and ev_raw != 0:
-                    ev = abs(ev_raw)
+    if chart == "stacked_bar":
+        for row in table.rows:
+            pos_s = 0.0
+            neg_s = 0.0
+            for yc in y_cols:
+                fv = _parse_float(row.get(yc, ""))
+                if fv is None:
+                    continue
+                expected_marks += 1
+                all_vals.append(fv)
+                if fv >= 0:
+                    pos_s += fv
+                else:
+                    neg_s += fv
+            all_hi.append(pos_s)
+            all_lo.append(neg_s)
+    elif chart == "bar" and bar_rep_mode:
+        for gk in bar_groups_order:
+            for yc in y_cols:
+                g_vals = [
+                    fv for rw in table.rows
+                    if rw.get(x_col, "").strip() == gk
+                    for fv in [_parse_float(rw.get(yc, ""))]
+                    if fv is not None and (not is_log or fv > 0)
+                ]
+                if not g_vals:
+                    continue
+                expected_marks += 1
+                m_v, sd_v = _mean_sd(g_vals)
+                if sd_v > 0:
                     expected_err_bars += 1
-            all_vals.append(fv)
-            all_hi.append(fv + abs(ev))
-            all_lo.append(fv - abs(ev))
+                all_vals.append(m_v)
+                all_hi.append(max(m_v + sd_v, max(g_vals)))
+                all_lo.append(min(m_v - sd_v, min(g_vals)))
+                all_lo.append(min(g_vals))
+    else:
+        for row in table.rows:
+            xv_sc = _parse_float(row.get(x_col, "")) if chart == "scatter" else 0.0
+            if chart == "scatter" and xv_sc is None:
+                continue
+            for s_idx, yc in enumerate(y_cols):
+                fv = _parse_float(row.get(yc, ""))
+                if fv is None or (is_log and fv <= 0):
+                    continue
+                expected_marks += 1
+                ev = 0.0
+                if s_idx < len(err_cols):
+                    ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
+                    if ev_raw is not None and ev_raw != 0:
+                        ev = abs(ev_raw)
+                        expected_err_bars += 1
+                all_vals.append(fv)
+                all_hi.append(fv + abs(ev))
+                all_lo.append(fv - abs(ev))
     if chart == "box" and box_rep_mode:
         expected_marks = sum(
             1
@@ -2005,6 +2293,13 @@ def render_data_panel_svg(
             )
         )
         expected_err_bars = 0
+
+    h_ref_lines = _parse_ref_lines(getattr(pspec, "hline", ""))
+    v_ref_lines = _parse_ref_lines(getattr(pspec, "vline", ""))
+    for rv, _ in h_ref_lines:
+        if not is_log or rv > 0:
+            all_lo.append(rv)
+            all_hi.append(rv)
 
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
@@ -2026,8 +2321,8 @@ def render_data_panel_svg(
         y_min, y_max, ticks = _nice_axis_bounds(
             min(all_lo),
             max(all_hi),
-            include_zero=(chart == "bar"),
-            cap_100_pct=(is_pct_axis and chart in ("line", "bar", "scatter")),
+            include_zero=(chart in ("bar", "stacked_bar")),
+            cap_100_pct=(is_pct_axis and chart in ("line", "bar", "stacked_bar", "scatter")),
         )
         is_log = False
     y_span = (y_max - y_min) or 1.0
@@ -2059,18 +2354,23 @@ def render_data_panel_svg(
     title_lines_main = _wrap_chart_lines(title_raw, max(80.0, r.w - 22.0), 8.2, bold=True, max_lines=2)
     title_extra_main = max(0, len(title_lines_main) - 1) * 9.5
     legend_h = (15.0 + max(0, leg_rows - 1) * 12.0) if categories else 0.0
-    pad_top = 22.0 + title_extra_main + legend_h
+    extra_top_lbl = 8.0 if chart == "stacked_bar" else (5.0 if (chart == "bar" and bar_rep_mode) else 0.0)
+    pad_top = 22.0 + title_extra_main + legend_h + extra_top_lbl
     # Pre-check category X-tick wrapping/tilt for bar/box so colliding category ticks never overlap (VE5)
     cat_xtick_wrapped: list[list[str]] = []
     cat_xtick_disp: list[str] = []
     cat_xtick_tilt = False
     pad_bottom = 32.0
-    if chart in ("bar", "box") and table.rows:
+    if chart in ("bar", "stacked_bar", "box") and table.rows:
         est_pw = max(40.0, (r.x2 - pad_right) - (r.x + pad_left))
         raw_cat_keys = (
             list(box_groups_order)
             if (chart == "box" and box_rep_mode)
-            else [row.get(x_col, f"r{i + 1}") for i, row in enumerate(table.rows)]
+            else (
+                list(bar_groups_order)
+                if (chart == "bar" and bar_rep_mode)
+                else [row.get(x_col, f"r{i + 1}") for i, row in enumerate(table.rows)]
+            )
         )
         pow10_bar = _format_pow10_x_ticks(raw_cat_keys)
         cat_keys_chk = pow10_bar if pow10_bar is not None else [_minus_typographic(ck) for ck in raw_cat_keys]
@@ -2126,9 +2426,13 @@ def render_data_panel_svg(
         extra_panel_attrs += ' data-y-scale="log"'
     if chart == "box" and box_rep_mode:
         extra_panel_attrs += ' data-box-mode="replicates"'
+    if chart == "bar" and bar_rep_mode:
+        extra_panel_attrs += ' data-bar-mode="replicates"'
     scatter_x_bounds: Optional[tuple[float, float, list[float]]] = None
     if chart == "scatter" and table.rows:
         _sc_xs = [v for v in (_parse_float(rw.get(x_col, "")) for rw in table.rows) if v is not None]
+        for rv, _ in v_ref_lines:
+            _sc_xs.append(rv)
         if _sc_xs:
             scatter_x_bounds = _nice_axis_bounds(min(_sc_xs), max(_sc_xs), include_zero=False)
             extra_panel_attrs += (
@@ -2140,7 +2444,7 @@ def render_data_panel_svg(
         f'    <g id="panel-{_esc(letter)}" class="data-panel" data-kind="panel" '
         f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
         f'data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" '
-        f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" '
+        f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc("" if chart == "stacked_bar" else ",".join(err_cols))}" '
         f'data-y-min="{_f_num(y_min)}" data-y-max="{_f_num(y_max)}" '
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
         f'data-zero-y="{_f(zero_y_pt)}"{extra_panel_attrs} '
@@ -2339,7 +2643,219 @@ def render_data_panel_svg(
 
     # Data marks
     n_rows = len(table.rows)
-    if chart == "bar" and n_rows > 0:
+    if chart == "stacked_bar" and n_rows > 0:
+        slot_w = plot_w / n_rows
+        bar_w = min(42.0, slot_w * 0.62)
+        zero_y = y_to_pt(min(y_max, max(y_min, 0.0)))
+        for r_i, row in enumerate(table.rows):
+            row_idx = row.get("_row_idx", str(r_i + 1))
+            key_val = row.get(x_col, f"r{row_idx}")
+            disp_key_b = cat_xtick_disp[r_i] if r_i < len(cat_xtick_disp) else _minus_typographic(key_val)
+            slot_cx = plot_x1 + (r_i + 0.5) * slot_w
+            out.append(
+                f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
+                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
+            )
+            xl_lines_b = cat_xtick_wrapped[r_i] if r_i < len(cat_xtick_wrapped) else [disp_key_b]
+            if cat_xtick_tilt:
+                out.append(f'      <g transform="rotate(-28 {_f(slot_cx)} {_f(plot_y2 + 9.5)})">')
+                out.append(
+                    "        "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{r_i}", [disp_key_b], slot_cx, plot_y2 + 9.5,
+                        8.2, font_stack, tick_font, "#111827", anchor="end", all_bold=True,
+                    )
+                )
+                out.append("      </g>")
+            else:
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{r_i}", xl_lines_b, slot_cx, plot_y2 + 11.2,
+                        8.2, font_stack, tick_font, "#111827", anchor="middle", all_bold=True,
+                    )
+                )
+            bx = slot_cx - bar_w * 0.5
+            pos_acc = 0.0
+            neg_acc = 0.0
+            for s_i, yc in enumerate(y_cols):
+                fv = _parse_float(row.get(yc, ""))
+                if fv is None:
+                    continue
+                fill_hex = cmap.get(yc, DATA_PALETTE[s_i % len(DATA_PALETTE)])
+                if fv >= 0:
+                    y_bot = y_to_pt(pos_acc)
+                    pos_acc += fv
+                    y_top = y_to_pt(pos_acc)
+                    bh = max(0.5, y_bot - y_top)
+                    by = y_bot - bh
+                else:
+                    y_top = y_to_pt(neg_acc)
+                    neg_acc += fv
+                    y_bot = y_to_pt(neg_acc)
+                    bh = max(0.5, y_bot - y_top)
+                    by = y_top
+                mark_id = f"mark-{letter}-s{s_i}-r{row_idx}"
+                out.append(
+                    f'      <rect id="{_esc(mark_id)}" class="data-mark stacked-bar-mark" '
+                    f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
+                    f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
+                    f'data-value="{_f_num(fv)}" x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" '
+                    f'fill="{_esc(fill_hex)}" fill-opacity="0.92" stroke="#FFFFFF" stroke-width="0.60"/>'
+                )
+                if bh >= 11.0 and abs(fv) > 0:
+                    val_seg = _minus_typographic(_format_num(fv))
+                    if measure_text_pt(val_seg, 5.8, bold=True) <= bar_w - 3.0:
+                        hx = fill_hex.lstrip("#")
+                        lum = 0.299 * int(hx[0:2], 16) + 0.587 * int(hx[2:4], 16) + 0.114 * int(hx[4:6], 16) if len(hx) == 6 else 128
+                        seg_tc = "#FFFFFF" if lum < 145 else "#111827"
+                        out.append(
+                            "      "
+                            + _render_multiline_text(
+                                f"val-{mark_id}", [val_seg], slot_cx, by + bh * 0.5 + 2.0,
+                                7.0, font_stack, 5.8, seg_tc, anchor="middle", all_bold=True,
+                            )
+                        )
+            if pos_acc > 0:
+                tot_y = max(plot_y1 - 5.0, y_to_pt(pos_acc) - 3.2)
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"val-tot-{letter}-r{row_idx}", [_format_num(pos_acc)], slot_cx, tot_y,
+                        7.5, font_stack, 6.2, "#111827", anchor="middle", all_bold=True, css_class="bar-value-label",
+                    )
+                )
+    elif chart == "bar" and bar_rep_mode and bar_groups_order:
+        n_groups = len(bar_groups_order)
+        n_series = max(1, len(y_cols))
+        slot_w = plot_w / n_groups
+        group_w = slot_w * (0.72 if n_series >= 2 else 0.58)
+        bar_w = min(40.0, group_w / n_series)
+        zero_y = y_to_pt(y_min if is_log else min(y_max, max(y_min, 0.0)))
+        placed_val_boxes = []
+        for g_i, g_key in enumerate(bar_groups_order):
+            disp_key_b = cat_xtick_disp[g_i] if g_i < len(cat_xtick_disp) else _minus_typographic(g_key)
+            slot_cx = plot_x1 + (g_i + 0.5) * slot_w
+            out.append(
+                f'      <line id="tick-x-{_esc(letter)}-{g_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
+                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
+            )
+            xl_lines_b = cat_xtick_wrapped[g_i] if g_i < len(cat_xtick_wrapped) else [disp_key_b]
+            if cat_xtick_tilt:
+                out.append(f'      <g transform="rotate(-28 {_f(slot_cx)} {_f(plot_y2 + 9.5)})">')
+                out.append(
+                    "        "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{g_i}", [disp_key_b], slot_cx, plot_y2 + 9.5,
+                        8.2, font_stack, tick_font, "#111827", anchor="end", all_bold=True,
+                    )
+                )
+                out.append("      </g>")
+            else:
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{g_i}", xl_lines_b, slot_cx, plot_y2 + 11.2,
+                        8.2, font_stack, tick_font, "#111827", anchor="middle", all_bold=True,
+                    )
+                )
+            for s_i, yc in enumerate(y_cols):
+                g_rows = [
+                    (rw.get("_row_idx", str(ri + 1)), fv)
+                    for ri, rw in enumerate(table.rows)
+                    if rw.get(x_col, "").strip() == g_key
+                    for fv in [_parse_float(rw.get(yc, ""))]
+                    if fv is not None and (not is_log or fv > 0)
+                ]
+                if not g_rows:
+                    continue
+                g_vals = [v for _, v in g_rows]
+                m_v, sd_v = _mean_sd(g_vals)
+                cat_key = g_key if n_series == 1 else yc
+                fill_hex = cmap.get(cat_key, DATA_PALETTE[s_i % len(DATA_PALETTE)])
+                bx = slot_cx - (bar_w * n_series) * 0.5 + s_i * bar_w
+                val_y = y_to_pt(m_v)
+                by = min(val_y, zero_y)
+                bh = max(0.5, abs(zero_y - val_y))
+                mark_id = f"mark-{letter}-g{g_i}" if n_series == 1 else f"mark-{letter}-s{s_i}-g{g_i}"
+                err_attr = f' data-err="{_f_num(sd_v)}"' if sd_v > 0 else ""
+                out.append(
+                    f'      <rect id="{_esc(mark_id)}" class="data-mark bar-mark" '
+                    f'data-panel="{_esc(letter)}" data-row="r{g_rows[0][0]}" data-source="{_esc(table.data_id)}:r{g_rows[0][0]}" '
+                    f'data-key="{_esc(g_key)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
+                    f'data-value="{_f_num(m_v)}"{err_attr} '
+                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.00" '
+                    f'fill="{_esc(fill_hex)}" fill-opacity="0.78" stroke="#1E293B" stroke-width="0.55"/>'
+                )
+                top_label_y = by
+                bot_label_y = by + bh
+                eb_cx = bx + bar_w * 0.5
+                if sd_v > 0:
+                    eb_y1 = y_to_pt(min(y_max, m_v + sd_v))
+                    eb_y2 = y_to_pt(max(y_min, m_v - sd_v))
+                    cap = min(3.2, bar_w * 0.22)
+                    out.append(
+                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
+                        f'data-panel="{_esc(letter)}" data-key="{_esc(g_key)}" data-col="{_esc(yc)}" '
+                        f'data-err-col="SD" data-err="{_f_num(sd_v)}" '
+                        f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
+                        f'stroke="#1E293B" stroke-width="0.65"/>'
+                    )
+                    out.append(
+                        f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y1)}" '
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.65" stroke-linecap="square"/>'
+                    )
+                    out.append(
+                        f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y2)}" '
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.65" stroke-linecap="square"/>'
+                    )
+                    top_label_y = min(top_label_y, eb_y1)
+                    bot_label_y = max(bot_label_y, eb_y2)
+                n_dots = len(g_vals)
+                for d_i, dv in enumerate(sorted(g_vals)):
+                    jit = 0.0 if n_dots <= 1 else (((d_i / (n_dots - 1)) - 0.5) * min(bar_w * 0.52, 14.0))
+                    dy_pt = y_to_pt(dv)
+                    top_label_y = min(top_label_y, dy_pt - 2.2)
+                    bot_label_y = max(bot_label_y, dy_pt + 2.2)
+                    out.append(
+                        f'      <circle id="dot-{_esc(mark_id)}-{d_i}" class="replicate-dot" '
+                        f'cx="{_f(eb_cx + jit)}" cy="{_f(dy_pt)}" r="1.85" '
+                        f'fill="#FFFFFF" stroke="#0F172A" stroke-width="0.72"/>'
+                    )
+                val_txt = _minus_typographic(_format_num(m_v))
+                val_font = 6.2
+                if n_series >= 2:
+                    est_vw = measure_text_pt(val_txt, val_font, bold=True)
+                    if est_vw > bar_w * 1.05:
+                        val_font = max(5.2, round(val_font * (bar_w * 1.05 / max(est_vw, 1.0)), 2))
+                val_hw = measure_text_pt(val_txt, val_font, bold=True) * 0.5 + 1.0
+                val_lbl_y = (
+                    min(plot_y2 - 2.0, bot_label_y + 7.8)
+                    if m_v < 0
+                    else max(plot_y1 - 3.0, top_label_y - 3.2)
+                )
+                for _ in range(3):
+                    vx1, vx2 = eb_cx - val_hw, eb_cx + val_hw
+                    vy1, vy2 = val_lbl_y - val_font, val_lbl_y + 1.2
+                    hit_vb = any(
+                        not (vx2 < ox1 or vx1 > ox2 or vy2 < oy1 or vy1 > oy2)
+                        for ox1, oy1, ox2, oy2 in placed_val_boxes
+                    )
+                    if not hit_vb:
+                        break
+                    if m_v < 0:
+                        val_lbl_y = min(plot_y2 - 1.5, val_lbl_y + val_font + 1.8)
+                    else:
+                        val_lbl_y = max(plot_y1 - 4.0, val_lbl_y - (val_font + 1.8))
+                placed_val_boxes.append((eb_cx - val_hw, val_lbl_y - val_font, eb_cx + val_hw, val_lbl_y + 1.2))
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"val-{mark_id}", [val_txt], eb_cx, val_lbl_y,
+                        7.8, font_stack, val_font, "#111827", anchor="middle", all_bold=True, css_class="bar-value-label",
+                    )
+                )
+    elif chart == "bar" and n_rows > 0:
         n_series = max(1, len(y_cols))
         slot_w = plot_w / n_rows
         group_w = slot_w * (0.72 if n_series >= 2 else 0.60)
@@ -2646,7 +3162,10 @@ def render_data_panel_svg(
         x_nums = [_parse_float(row.get(x_col, "")) for row in table.rows]
         valid_xs = [v for v in x_nums if v is not None]
         if valid_xs:
-            x_min_v, x_max_v, x_ticks = _nice_axis_bounds(min(valid_xs), max(valid_xs), include_zero=False)
+            if scatter_x_bounds is not None:
+                x_min_v, x_max_v, x_ticks = scatter_x_bounds
+            else:
+                x_min_v, x_max_v, x_ticks = _nice_axis_bounds(min(valid_xs), max(valid_xs), include_zero=False)
             x_span = (x_max_v - x_min_v) or 1.0
 
             def sx_to_pt(xv: float) -> float:
@@ -2884,6 +3403,50 @@ def render_data_panel_svg(
                         f'fill="{_esc(fill_hex)}" stroke="none"/>'
                     )
 
+    # Optional reference threshold lines (hline= / vline=)
+    for r_idx, (rv, rlbl) in enumerate(h_ref_lines):
+        if is_log and rv <= 0:
+            continue
+        hy_p = y_to_pt(rv)
+        if plot_y1 - 0.5 <= hy_p <= plot_y2 + 0.5:
+            out.append(
+                f'      <line id="hline-{_esc(letter)}-{r_idx}" class="ref-line ref-hline" '
+                f'x1="{_f(plot_x1)}" y1="{_f(hy_p)}" x2="{_f(plot_x2)}" y2="{_f(hy_p)}" '
+                f'stroke="#475569" stroke-width="0.75" stroke-dasharray="3.5,2.5"/>'
+            )
+            if rlbl:
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"hline-lbl-{letter}-{r_idx}", [rlbl], plot_x2 - 3.0,
+                        max(plot_y1 + 7.0, hy_p - 2.6), 7.5, font_stack, 6.2, "#334155", anchor="end",
+                    )
+                )
+    if v_ref_lines and chart == "scatter" and scatter_x_bounds is not None:
+        sx_min_r, sx_max_r = scatter_x_bounds[0], scatter_x_bounds[1]
+        sx_span_r = (sx_max_r - sx_min_r) or 1.0
+        for r_idx, (rv, rlbl) in enumerate(v_ref_lines):
+            vx_p = plot_x1 + ((rv - sx_min_r) / sx_span_r) * plot_w
+            if plot_x1 - 0.5 <= vx_p <= plot_x2 + 0.5:
+                out.append(
+                    f'      <line id="vline-{_esc(letter)}-{r_idx}" class="ref-line ref-vline" '
+                    f'x1="{_f(vx_p)}" y1="{_f(plot_y1)}" x2="{_f(vx_p)}" y2="{_f(plot_y2)}" '
+                    f'stroke="#475569" stroke-width="0.75" stroke-dasharray="3.5,2.5"/>'
+                )
+                if rlbl:
+                    rlbl_w = measure_text_pt(rlbl, 6.2)
+                    if vx_p + 3.0 + rlbl_w > plot_x2:
+                        vl_x, vl_anc = max(plot_x1 + 2.0, vx_p - 3.0), "end"
+                    else:
+                        vl_x, vl_anc = vx_p + 3.0, "start"
+                    out.append(
+                        "      "
+                        + _render_multiline_text(
+                            f"vline-lbl-{letter}-{r_idx}", [rlbl], vl_x,
+                            plot_y1 + 8.0, 7.5, font_stack, 6.2, "#334155", anchor=vl_anc,
+                        )
+                    )
+
     out.append("    </g>")
     return BoundPanel(
         panel=placed_panel,
@@ -2942,6 +3505,47 @@ def build_data_content_map_entries(
         err_cols = _split_col_list(pspec.err or dspec.err or "", tbl)
         is_multi = (chart_l not in ("bar", "hbar", "box")) or (len(y_cols) > 1)
         loc_prefix = f"{fname}!{sheet}" if sheet else fname
+
+        # Replicate-group bar plot emits one mean ± SD mark per group (mark-{ltr}-g{i} / mark-{ltr}-s{s}-g{i})
+        bar_rep_cm, bar_groups_cm = _detect_bar_replicates(pspec, tbl, x_col, y_cols, err_cols, is_log)
+        if bar_rep_cm:
+            for g_i, g_key in enumerate(bar_groups_cm):
+                for s_i, yc in enumerate(y_cols):
+                    g_rows = [
+                        (rw.get("_row_idx", str(ri + 1)), fv)
+                        for ri, rw in enumerate(tbl.rows)
+                        if rw.get(x_col, "").strip() == g_key
+                        for fv in [_parse_float(rw.get(yc, ""))]
+                        if fv is not None and (not is_log or fv > 0)
+                    ]
+                    if not g_rows:
+                        continue
+                    m_v, sd_v = _mean_sd([v for _, v in g_rows])
+                    mark_id = f"mark-{ltr}-g{g_i}" if len(y_cols) == 1 else f"mark-{ltr}-s{s_i}-g{g_i}"
+                    rids = [rid for rid, _ in g_rows]
+                    m_entry = {
+                        "id": mark_id,
+                        "kind": "data_mark",
+                        "panel": ltr,
+                        "label": f"{g_key}: {yc} mean={_format_num(m_v)}" + (f" ± {_format_num(sd_v)}" if sd_v > 0 else "") + f" (n={len(g_rows)})",
+                        "source_id": f"{tbl.data_id}:r{rids[0]}",
+                        "sources": [f"{tbl.data_id}:r{rid}" for rid in rids],
+                        "source_file": fname,
+                        "key_col": x_col,
+                        "key_value": g_key,
+                        "value_col": yc,
+                        "value": _format_num(m_v),
+                        "locator": f"{loc_prefix} rows {','.join(rids)} ({x_col}={g_key}, {yc} mean={_format_num(m_v)})",
+                        "version": version,
+                    }
+                    if sd_v > 0:
+                        m_entry["err_col"] = "SD"
+                        m_entry["err_value"] = _format_num(sd_v)
+                    if sheet:
+                        m_entry["sheet"] = sheet
+                    m_entry["export_check"] = _ec_for(mark_id, ltr)
+                    entries.append(m_entry)
+            continue
 
         # Replicate-group box plot emits one median mark per group (mark-{ltr}-g{i} / mark-{ltr}-s{s}-g{i})
         if chart_l == "box":
@@ -3043,7 +3647,7 @@ def build_data_content_map_entries(
                 m_entry["export_check"] = _ec_for(mark_id, ltr)
                 entries.append(m_entry)
 
-                if ec and err_val is not None and err_val != 0 and chart_l != "heatmap":
+                if ec and err_val is not None and err_val != 0 and chart_l not in ("heatmap", "stacked_bar"):
                     eb_id = f"err-{mark_id}"
                     eb_entry: dict[str, Any] = {
                         "id": eb_id,
@@ -3102,6 +3706,7 @@ def apply_data_node_fills(
     """
     tables_cache: dict[str, TableData] = dict(table_overrides or {})
     matched_colors: dict[str, str] = {}
+    matched_fill_groups: list[tuple[str, list[tuple[str, str, str]]]] = []
     errors: list[str] = []
 
     for dspec in layout.ledger.data:
@@ -3132,6 +3737,8 @@ def apply_data_node_fills(
         cats = [r.get(x_col, "") for r in table.rows if r.get(x_col, "")]
         cmap = build_color_map(cats)
         cat_lookup = {c.strip().lower(): (c, cmap[c]) for c in cats}
+        used_cats_for_dspec: list[tuple[str, str, str]] = []
+        seen_used_c: set[str] = set()
         for pn in layout.nodes:
             if pn.spec.color:
                 continue  # Respect explicit node color override
@@ -3144,10 +3751,19 @@ def apply_data_node_fills(
                         hit = val
                         break
             if hit is not None:
-                _, stroke_hex = hit
+                cat_orig, stroke_hex = hit
+                fill_hex = _tint_hex(stroke_hex, 0.84)
                 pn.stroke = stroke_hex
-                pn.fill = _tint_hex(stroke_hex, 0.84)
+                pn.accent = stroke_hex
+                pn.fill = fill_hex
                 matched_colors[pn.spec.id] = stroke_hex
+                if cat_orig not in seen_used_c:
+                    seen_used_c.add(cat_orig)
+                    used_cats_for_dspec.append((cat_orig, stroke_hex, fill_hex))
+        if used_cats_for_dspec:
+            matched_fill_groups.append((dspec.legend.strip() or x_col, used_cats_for_dspec))
+    if matched_fill_groups:
+        attach_fill_legend(layout, matched_fill_groups)
     return tables_cache, matched_colors, errors
 
 
@@ -3462,15 +4078,21 @@ def _extract_geometry_maps(
             if tag == "rect" and "y" in child.attrib:
                 top_y = float(child.attrib["y"])
                 bh = float(child.attrib.get("height", "0"))
-                if "line-mark" in cls or "scatter-mark" in cls:
-                    ref_y = top_y + 0.5 * bh
-                    if "x" in child.attrib:
-                        ref_x_pt = float(child.attrib["x"]) + 0.5 * float(child.attrib.get("width", "0"))
-                elif not is_log_y and y_min < 0.0 and abs(top_y - zero_y) <= 0.85 and (top_y + bh) > zero_y + 0.85:
-                    ref_y = top_y + bh
+                if chart == "stacked_bar":
+                    v_top = _decode_axis_coord(top_y, plot_y1, plot_y2, y_min, y_max, is_log=False, inverted=True)
+                    v_bot = _decode_axis_coord(top_y + bh, plot_y1, plot_y2, y_min, y_max, is_log=False, inverted=True)
+                    seg_v = -(v_top - v_bot) if (y_min < 0.0 and (top_y + 0.5 * bh) > zero_y + 1e-3) else (v_top - v_bot)
+                    _record(letter, key, row_id, col, seg_v)
                 else:
-                    ref_y = top_y
-                _record(letter, key, row_id, col, _decode_axis_coord(ref_y, plot_y1, plot_y2, y_min, y_max, is_log=is_log_y, inverted=True))
+                    if "line-mark" in cls or "scatter-mark" in cls:
+                        ref_y = top_y + 0.5 * bh
+                        if "x" in child.attrib:
+                            ref_x_pt = float(child.attrib["x"]) + 0.5 * float(child.attrib.get("width", "0"))
+                    elif not is_log_y and y_min < 0.0 and abs(top_y - zero_y) <= 0.85 and (top_y + bh) > zero_y + 0.85:
+                        ref_y = top_y + bh
+                    else:
+                        ref_y = top_y
+                    _record(letter, key, row_id, col, _decode_axis_coord(ref_y, plot_y1, plot_y2, y_min, y_max, is_log=is_log_y, inverted=True))
             elif tag == "circle" and "cy" in child.attrib:
                 cy = float(child.attrib["cy"])
                 if "cx" in child.attrib:
@@ -4247,6 +4869,7 @@ def verify_data_svg(
         chart_kind = bp.panel.spec.chart.lower()
         is_log_panel = (bp.y_scale == "log" or bp.x_scale == "log")
         is_box_rep = (panel_el.attrib.get("data-box-mode") == "replicates")
+        is_bar_rep = (panel_el.attrib.get("data-bar-mode") == "replicates")
         legend_items = [
             e for e in panel_el.iter()
             if "data-legend-item" in e.attrib.get("class", "")
@@ -4273,7 +4896,7 @@ def verify_data_svg(
         # DT1: Legend entries equal used categories (heatmap checks colorbar; single-series hbar/numeric-bar/line uses axis labels)
         x_col = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
         y_cols = _split_col_list(bp.panel.spec.y or bp.data_spec.value, bp.table)
-        err_spec = bp.panel.spec.err or bp.data_spec.err
+        err_spec = "" if chart_kind == "stacked_bar" else (bp.panel.spec.err or bp.data_spec.err)
         err_cols = _split_col_list(err_spec, bp.table) if err_spec else []
         if chart_kind == "heatmap":
             has_cb = any("data-colorbar" in e.attrib.get("class", "") for e in panel_el.iter())
@@ -4352,6 +4975,44 @@ def verify_data_svg(
                         dt4_issues.append(f"panel {letter}: missing box median mark for ({k}, {yc})")
                     elif abs(obs_v - exp_med) > tol_v:
                         dt4_issues.append(f"panel {letter}: ({k}, {yc}) box median geom={_fmt_val_msg(obs_v)} != expected={_fmt_val_msg(exp_med)}")
+        elif is_bar_rep:
+            seen_g_b: list[str] = []
+            for row in bp.table.rows:
+                k = row.get(x_col, "").strip()
+                if k and k not in seen_g_b:
+                    seen_g_b.append(k)
+            for k in seen_g_b:
+                for yc in y_cols:
+                    g_vals = [
+                        fv for rw in bp.table.rows
+                        if rw.get(x_col, "").strip() == k
+                        for fv in [_parse_float(rw.get(yc, ""))]
+                        if fv is not None and (not is_log_panel or fv > 0)
+                    ]
+                    if not g_vals:
+                        continue
+                    exp_mean, exp_sd = _mean_sd(g_vals)
+                    tol_v = _log_or_lin_tol(exp_mean, is_log_panel, base_tol)
+                    obs_v = geo_vals.get((letter, k, yc))
+                    if obs_v is None:
+                        dt4_issues.append(f"panel {letter}: missing replicate bar mark for ({k}, {yc})")
+                    elif abs(obs_v - exp_mean) > tol_v:
+                        dt4_issues.append(f"panel {letter}: ({k}, {yc}) replicate bar mean geom={_fmt_val_msg(obs_v)} != expected={_fmt_val_msg(exp_mean)}")
+                    if exp_sd > 0:
+                        expected_err_n += 1
+                        ep = err_endpoints.get((letter, k, yc))
+                        if ep is None:
+                            dt4_issues.append(f"panel {letter}: missing replicate SD error bar for ({k}, {yc})")
+                        else:
+                            exp_hi = min(bp.y_max, exp_mean + exp_sd)
+                            exp_lo = max(bp.y_min, exp_mean - exp_sd)
+                            tol_hi = _log_or_lin_tol(exp_hi, is_log_panel, base_tol)
+                            tol_lo = _log_or_lin_tol(exp_lo, is_log_panel, base_tol)
+                            if abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
+                                dt4_issues.append(
+                                    f"panel {letter}: ({k}, {yc}) replicate SD endpoints=({_fmt_val_msg(ep[1])},{_fmt_val_msg(ep[0])}) "
+                                    f"!= expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})"
+                                )
         else:
             for r_i, row in enumerate(bp.table.rows):
                 k = row.get(x_col, "")
@@ -4365,7 +5026,7 @@ def verify_data_svg(
                         continue
                     tol_v = _log_or_lin_tol(expected_v, is_log_panel, base_tol)
                     ev_f: Optional[float] = None
-                    if s_idx < len(err_cols) and chart_kind != "heatmap":
+                    if s_idx < len(err_cols) and chart_kind not in ("heatmap", "stacked_bar"):
                         ev_f = _parse_float(row.get(err_cols[s_idx], ""))
                         if ev_f is not None and ev_f != 0:
                             expected_err_n += 1
@@ -4558,6 +5219,7 @@ def audit_svg_panels_on_disk(
             or pel.attrib.get("data-x-scale", "linear").lower() == "log"
         )
         pel_box_rep = (pel.attrib.get("data-box-mode") == "replicates")
+        pel_bar_rep = (pel.attrib.get("data-bar-mode") == "replicates")
         base_tol = max(0.025, 0.015 * (((y_max - y_min) if (y_min is not None and y_max is not None) else 1.0) or 1.0))
 
         # Verify rendered mark geometry & error-bar endpoints against mark attributes
@@ -4593,7 +5255,7 @@ def audit_svg_panels_on_disk(
         if tid in tables_by_id:
             tbl, dspec = tables_by_id[tid]
             y_cols_s = pel.attrib.get("data-y-cols", "") or dspec.value
-            err_cols_s = pel.attrib.get("data-err-cols", "") or dspec.err
+            err_cols_s = "" if pel_chart == "stacked_bar" else (pel.attrib.get("data-err-cols", "") or dspec.err)
             y_cols = _split_col_list(y_cols_s, tbl)
             err_cols = _split_col_list(err_cols_s, tbl)
             x_col = _resolve_col_selector(pel.attrib.get("data-x-col", "") or dspec.key or (tbl.columns[0] if tbl.columns else ""), tbl)
@@ -4622,6 +5284,35 @@ def audit_svg_panels_on_disk(
                         gv = geo_vals.get((letter, k, yc))
                         if gv is None or abs(gv - exp_med) > tol_v:
                             dt4_err.append(f"{pid}: saved box median ({k}, {yc}) geom={_fmt_val_msg(gv)} != table median {_fmt_val_msg(exp_med)}")
+            elif pel_bar_rep:
+                seen_bg_b: list[str] = []
+                for rw in tbl.rows:
+                    k = rw.get(x_col, "").strip()
+                    if k and k not in seen_bg_b:
+                        seen_bg_b.append(k)
+                for k in seen_bg_b:
+                    for yc in y_cols:
+                        g_vals = [
+                            fv for rw in tbl.rows if rw.get(x_col, "").strip() == k
+                            for fv in [_parse_float(rw.get(yc, ""))]
+                            if fv is not None and (not pel_is_log or fv > 0)
+                        ]
+                        if not g_vals:
+                            continue
+                        exp_m, exp_sd = _mean_sd(g_vals)
+                        tol_v = _log_or_lin_tol(exp_m, pel_is_log, base_tol)
+                        gv = geo_vals.get((letter, k, yc))
+                        if gv is None or abs(gv - exp_m) > tol_v:
+                            dt4_err.append(f"{pid}: saved replicate bar mean ({k}, {yc}) geom={_fmt_val_msg(gv)} != table mean {_fmt_val_msg(exp_m)}")
+                        if exp_sd > 0 and y_min is not None and y_max is not None:
+                            ep = err_eps.get((letter, k, yc))
+                            exp_hi = min(y_max, exp_m + exp_sd)
+                            exp_lo = max(y_min, exp_m - exp_sd)
+                            tol_hi = _log_or_lin_tol(exp_hi, pel_is_log, base_tol)
+                            tol_lo = _log_or_lin_tol(exp_lo, pel_is_log, base_tol)
+                            if ep is None or abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
+                                ep_str = f"({_fmt_val_msg(ep[1])},{_fmt_val_msg(ep[0])})" if ep is not None else "None"
+                                dt4_err.append(f"{pid}: saved replicate SD ({k}, {yc}) endpoints={ep_str} != table ({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})")
             else:
                 for ri, rw in enumerate(tbl.rows):
                     k = rw.get(x_col, "")
@@ -4638,7 +5329,7 @@ def audit_svg_panels_on_disk(
                             gv = geo_vals.get((letter, k, yc))
                         if gv is None or abs(gv - tv) > tol_v:
                             dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={_fmt_val_msg(gv)} != table cell {_fmt_val_msg(tv)}")
-                        if si < len(err_cols) and err_cols[si] and pel_chart != "heatmap" and y_min is not None and y_max is not None:
+                        if si < len(err_cols) and err_cols[si] and pel_chart not in ("heatmap", "stacked_bar") and y_min is not None and y_max is not None:
                             te = _parse_float(rw.get(err_cols[si], ""))
                             if te is not None and te != 0:
                                 te_mag = abs(te)
@@ -4733,6 +5424,8 @@ def run_propagation_proof(
     if chart_t == "box":
         raw_ks = [r.get(x_col, "").strip() for r in target_bp.table.rows if r.get(x_col, "").strip()]
         is_box_rep = len(set(raw_ks)) < len(raw_ks)
+    is_bar_rep, _ = _detect_bar_replicates(target_bp.panel.spec, target_bp.table, x_col, y_cols, err_cols, is_log_t)
+    is_rep_group = is_box_rep or is_bar_rep
 
     # Pick target row: NEVER silently fall back to row 0 when an explicit row_key was requested!
     target_row_idx = None
@@ -4770,6 +5463,14 @@ def run_propagation_proof(
                 target_row_idx = g_pairs[len(g_pairs) // 2][0]
             else:
                 target_row_idx = matching_idxs[0]
+        elif is_bar_rep and len(matching_idxs) > 1:
+            target_row_idx = next(
+                (
+                    idx_r for idx_r in matching_idxs
+                    if (lambda fv: fv is not None and (not is_log_t or fv > 0))(_parse_float(target_bp.table.rows[idx_r].get(use_col, "")))
+                ),
+                matching_idxs[0],
+            )
         else:
             target_row_idx = matching_idxs[0]
     else:
@@ -4859,7 +5560,7 @@ def run_propagation_proof(
 
     # Expected rendered value after single-cell mutation (median for replicate-group box, cell value otherwise)
     expected_after_val = use_new
-    if is_box_rep:
+    if is_rep_group:
         mut_g_vals = sorted(
             fv
             for rw in mut_table.rows
@@ -4868,10 +5569,10 @@ def run_propagation_proof(
             if fv is not None and (not is_log_t or fv > 0)
         )
         if mut_g_vals:
-            expected_after_val = _quantile(mut_g_vals, 0.50)
+            expected_after_val = _quantile(mut_g_vals, 0.50) if is_box_rep else _mean_sd(mut_g_vals)[0]
 
-    v_before = geo_before_row.get(target_rk) if (not is_box_rep and target_rk in geo_before_row) else geo_before.get(target_k)
-    v_after = geo_after_row.get(target_rk) if (not is_box_rep and target_rk in geo_after_row) else geo_after.get(target_k)
+    v_before = geo_before_row.get(target_rk) if (not is_rep_group and target_rk in geo_before_row) else geo_before.get(target_k)
+    v_after = geo_after_row.get(target_rk) if (not is_rep_group and target_rk in geo_after_row) else geo_after.get(target_k)
     span_mut = abs(mut_bp.y_max - mut_bp.y_min) or 1.0
     tol = (
         max(1e-15, 0.045 * abs(expected_after_val))
@@ -4887,7 +5588,7 @@ def run_propagation_proof(
         problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
 
     # Check target error-bar endpoints shifted cleanly to (new_value +/- abs(ev)) when error column exists
-    if use_err_col and not is_box_rep and chart_t != "heatmap":
+    if use_err_col and not is_rep_group and chart_t not in ("heatmap", "stacked_bar"):
         ev_target = _parse_float(mut_table.rows[target_row_idx].get(use_err_col, ""))
         if ev_target is not None and ev_target != 0:
             ev_t_mag = abs(ev_target)
@@ -4900,9 +5601,9 @@ def run_propagation_proof(
                 problems.append(f"target error-bar endpoints={ep_after} != expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})")
 
     unchanged_count = 0
-    cmp_before = geo_before_row if (not is_box_rep and geo_before_row) else geo_before
-    cmp_after = geo_after_row if (not is_box_rep and geo_after_row) else geo_after
-    skip_k = target_rk if (not is_box_rep and geo_before_row) else target_k
+    cmp_before = geo_before_row if (not is_rep_group and geo_before_row) else geo_before
+    cmp_after = geo_after_row if (not is_rep_group and geo_after_row) else geo_after
+    skip_k = target_rk if (not is_rep_group and geo_before_row) else target_k
     for k, orig_v in cmp_before.items():
         if k == skip_k:
             continue

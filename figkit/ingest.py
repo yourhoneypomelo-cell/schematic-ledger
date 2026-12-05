@@ -43,12 +43,15 @@ _REL_CUES = (
     "enrich", "label", "may ", "might ", "suggest", "block", "negative regulator",
     "stimulat", "loss of", "leads to", "produced on", "induc", "trigger", "modulat",
     "激活", "抑制", "结合", "磷酸化", "促进", "降低", "敲除", "敲低", "缺失", "可能", "提示",
+    "诱导", "调控", "阻断", "增强", "升高", "减少", "降解", "转化", "介导", "驱动", "清除",
+    "催化", "上调", "下调", "沉默", "推测", "表明", "显示",
 )
 
 _PERTURB_CUES = (
     "knockout", "knockdown", "deletion", "deficienc", "loss of", "inhibitor", "agonist",
     "overexpress", "mutant", "aggravat", "abolish", "rescue", "deplet", "shrna", "sirna",
     "敲除", "敲低", "缺失", "过表达", "突变",
+    "抑制剂", "阻断剂", "拮抗剂", "激动剂", "耗竭", "基因沉默", "失活", "回补", "逆转", "拯救",
 )
 
 
@@ -164,7 +167,154 @@ def _run_cmd_version(cmd: list[str], timeout: float = 5.0) -> Optional[str]:
         return None
 
 
-def probe_environment() -> dict[str, Any]:
+def _probe_resources_yaml(search_paths: Optional[list[Path]] = None) -> dict[str, Any]:
+    """Optionally read sandbox `environment/resources.yaml` (read-only) for tool/resource provenance."""
+    cands: list[Path] = []
+    if search_paths is not None:
+        cands.extend(Path(p) for p in search_paths)
+    else:
+        env_p = os.environ.get("FIG_RESOURCES_YAML", "").strip()
+        if env_p:
+            cands.append(Path(env_p))
+        cands.extend([
+            Path("/app/environment/resources.yaml"),
+            Path.cwd() / "environment" / "resources.yaml",
+            Path(__file__).resolve().parent.parent.parent / "environment" / "resources.yaml",
+        ])
+    hit: Optional[Path] = None
+    for cp in cands:
+        try:
+            if cp.is_file():
+                hit = cp
+                break
+        except OSError:
+            continue
+    if hit is None:
+        return {"found": False, "path": None, "count": 0, "resources": []}
+
+    def _strip_yaml_comment(line: str) -> str:
+        in_sq = False
+        in_dq = False
+        esc = False
+        for i_c, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_dq:
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (i_c == 0 or line[i_c - 1].isspace()):
+                return line[:i_c].rstrip()
+        return line.rstrip()
+
+    def _unquote_yaml_scalar(val: str) -> str:
+        s = val.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+            return s[1:-1]
+        return s
+
+    raw_items: list[dict[str, Any]] = []
+    try:
+        txt = hit.read_text(encoding="utf-8", errors="replace")
+        yaml_mod: Any = None
+        try:
+            import yaml as _yaml  # type: ignore
+
+            yaml_mod = _yaml
+        except ImportError:
+            yaml_mod = None
+        if yaml_mod is not None:
+            try:
+                parsed = yaml_mod.safe_load(txt)
+            except Exception:
+                return {"found": True, "path": str(hit)[:180], "count": 0, "resources": []}
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("resources"), list):
+                    raw_items = [x for x in parsed["resources"] if isinstance(x, dict)]
+                else:
+                    raw_items = []
+            elif isinstance(parsed, list):
+                raw_items = [x for x in parsed if isinstance(x, dict)]
+        else:
+            # Pure-stdlib line parser scoped strictly to `resources:` or top-level YAML list
+            cur: Optional[dict[str, str]] = None
+            section: Optional[str] = None
+            for raw_ln in txt.splitlines():
+                ln = _strip_yaml_comment(raw_ln)
+                if not ln.strip():
+                    continue
+                if not ln[0].isspace() and not ln.startswith("-"):
+                    if cur:
+                        raw_items.append(cur)
+                    cur = None
+                    m_sec = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
+                    section = m_sec.group(1).strip() if m_sec else "__other__"
+                    continue
+                if section not in (None, "resources"):
+                    continue
+                if re.match(r"^\s*-\s*$", ln):
+                    if cur:
+                        raw_items.append(cur)
+                    cur = {}
+                    continue
+                m_item = re.match(r"^\s*-\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
+                if m_item:
+                    if cur:
+                        raw_items.append(cur)
+                    cur = {m_item.group(1).strip(): _unquote_yaml_scalar(m_item.group(2))}
+                    continue
+                m_kv = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
+                if m_kv and cur is not None:
+                    cur[m_kv.group(1).strip()] = _unquote_yaml_scalar(m_kv.group(2))
+            if cur:
+                raw_items.append(cur)
+    except Exception:
+        return {"found": True, "path": str(hit)[:180], "count": 0, "resources": []}
+
+    norm_res: list[dict[str, Any]] = []
+    for it in raw_items[:40]:
+        name = str(it.get("name") or it.get("id") or "").strip()[:80]
+        rpath = str(it.get("path") or "").strip()
+        rurl = str(it.get("url") or "").strip()[:200]
+        desc = str(it.get("description") or "").strip()[:160]
+        if not (name or rpath or rurl):
+            continue
+        ent: dict[str, Any] = {"name": (name or Path(rpath).name or rurl)[:80]}
+        if rpath:
+            ent["path"] = rpath[:180]
+            if not re.match(r"^https?://", rpath, re.I):
+                try:
+                    ent["path_exists"] = Path(rpath).exists()
+                except OSError:
+                    ent["path_exists"] = False
+        if rurl:
+            ent["url"] = rurl
+        if desc:
+            ent["description"] = desc
+        norm_res.append(ent)
+    return {"found": True, "path": str(hit)[:180], "count": len(norm_res), "resources": norm_res}
+
+
+def summarize_resources_yaml(tools_dict: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Return a compact, 32 KB-safe summary of `environment/resources.yaml` for `run_record`."""
+    ry = (tools_dict or {}).get("resources_yaml") if isinstance(tools_dict, dict) else None
+    if not isinstance(ry, dict) or not ry.get("found"):
+        return {"found": False, "path": None, "count": 0, "names": []}
+    names = [str(r.get("name") or "").strip()[:80] for r in (ry.get("resources") or []) if isinstance(r, dict) and r.get("name")]
+    raw_p = ry.get("path")
+    return {
+        "found": True,
+        "path": str(raw_p)[:180] if raw_p is not None else None,
+        "count": int(ry.get("count", len(names))),
+        "names": names[:16],
+    }
+
+
+def probe_environment(resources_paths: Optional[list[Path]] = None) -> dict[str, Any]:
     """Probe Python modules, CLI tools, and installed fonts with short timeouts."""
     py_mods: dict[str, Any] = {}
     for mod in ("fitz", "pypdf", "matplotlib", "PIL", "playwright", "pytesseract", "cairosvg"):
@@ -244,6 +394,7 @@ def probe_environment() -> dict[str, Any]:
         "has_cjk_font": any(any(m in f for m in cjk_markers) for f in fonts_lower),
         "fonts_all_lower": fonts_lower,
         "fonts_sample": fonts[:25],
+        "resources_yaml": _probe_resources_yaml(resources_paths),
     }
 
 
@@ -1866,6 +2017,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         f"- Sources: pdfs={inventory['pdfs']} tables={inventory['tables']} svgs={inventory['svgs']} rasters={inventory['rasters']}",
         f"- Units: {len(units)} total | {len(ranked)} ranked",
     ]
+    ry_sum = summarize_resources_yaml(tools)
+    if ry_sum.get("found") and ry_sum.get("count", 0) > 0:
+        ry_line = f"- Sandbox resources (`resources.yaml`, {ry_sum['count']}): {', '.join(ry_sum['names'][:10])}"
+        hdr_common.append(ry_line if len(ry_line) <= 220 else (ry_line[:217] + "..."))
     full_lines = list(hdr_common)
     compact_lines = list(hdr_common)
     if source_page_entries:
@@ -2318,6 +2473,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             "case_mode": case_mode,
             "tools_probed": str(tools_path),
             "brief_path": str(brief_path),
+            "resources_yaml": summarize_resources_yaml(tools),
         },
     }
     result_path = write_result_json(out_dir / "result.json", partial_payload, contract)

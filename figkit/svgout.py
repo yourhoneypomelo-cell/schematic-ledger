@@ -1389,6 +1389,57 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
                 out.append(f'      <polygon id="legend-head-{idx}a" points="{p_l}" fill="{_esc(item.stroke)}"/>')
                 out.append(f'      <polygon id="legend-head-{idx}b" points="{p_r}" fill="{_esc(item.stroke)}"/>')
             tx = r.x + 23.0
+        elif item.kind == "swatch_title":
+            item_lines = item.lines if getattr(item, "lines", None) else [item.label]
+            line_step = font_sz * 1.2
+            y_base = ym - (len(item_lines) - 1) * line_step * 0.5 + font_sz * 0.34
+            out.append(
+                "      "
+                + _render_multiline_text(
+                    f"legend-label-{idx}",
+                    item_lines,
+                    r.x,
+                    y_base,
+                    line_step,
+                    font_stack,
+                    font_sz,
+                    "#334155",
+                    anchor="start",
+                    all_bold=True,
+                    css_class="legend-label",
+                )
+            )
+            continue
+        elif item.kind == "swatch":
+            item_lines = item.lines if getattr(item, "lines", None) else [item.label]
+            line_step = font_sz * 1.2
+            y_base = ym - (len(item_lines) - 1) * line_step * 0.5 + font_sz * 0.34
+            sw_fill = item.fill or item.stroke
+            out.append(
+                f'      <g id="legend-swatch-{idx}" class="fill-legend-item" '
+                f'data-category="{_esc(item.label)}" data-color="{_esc(item.stroke)}" data-fill="{_esc(sw_fill)}">'
+            )
+            out.append(
+                f'        <rect x="{_f(r.x + 1.0)}" y="{_f(ym - 3.6)}" width="9.20" height="7.20" '
+                f'rx="1.80" ry="1.80" fill="{_esc(sw_fill)}" stroke="{_esc(item.stroke)}" stroke-width="0.85"/>'
+            )
+            out.append(
+                "        "
+                + _render_multiline_text(
+                    f"legend-label-{idx}",
+                    item_lines,
+                    r.x + 13.0,
+                    y_base,
+                    line_step,
+                    font_stack,
+                    font_sz,
+                    "#334155",
+                    anchor="start",
+                    css_class="legend-label",
+                )
+            )
+            out.append("      </g>")
+            continue
         else:
             out.append(
                 f'      <circle id="legend-dot-{idx}" cx="{_f(r.x + 4.0)}" cy="{_f(ym)}" r="2.00" fill="{_esc(item.stroke)}"/>'

@@ -2230,9 +2230,18 @@ def verify_workorder_edits_on_svg(
                                 target_ltr = str(res_er.get("panel_letter") or bps[0].panel.letter)
                                 bp_tgt = next((b for b in bps if b.panel.letter == target_ltr), bps[0])
                                 ltr = bp_tgt.panel.letter
-                                is_log_p = (getattr(bp_tgt.panel.spec, "scale", None) or "linear").lower() == "log"
+                                chart_p = (getattr(bp_tgt.panel.spec, "chart", None) or "bar").lower()
+                                is_log_p = ((getattr(bp_tgt.panel.spec, "scale", None) or "linear").lower() == "log") and chart_p != "stacked_bar"
                                 v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
                                 v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
+                                is_bar_rep_p = False
+                                try:
+                                    v2_root_el = ET.fromstring(v2_svg_t)
+                                    p2_el = next((e for e in v2_root_el.iter() if e.attrib.get("id") == f"panel-{ltr}"), None)
+                                    if p2_el is not None:
+                                        is_bar_rep_p = (p2_el.attrib.get("data-bar-mode") == "replicates")
+                                except Exception:
+                                    pass
                                 g1 = extract_geometry_values(v1_svg_t, panel_letter=ltr)
                                 g2 = extract_geometry_values(v2_svg_t, panel_letter=ltr)
                                 e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=ltr)
@@ -2243,8 +2252,23 @@ def verify_workorder_edits_on_svg(
                                 span_mag = (max(vals_all) - min(vals_all)) if len(vals_all) >= 2 else (max(vals_all) if vals_all else 1.0)
                                 def _tol_for(v_ref: float) -> float:
                                     return max(1e-15, 0.045 * abs(v_ref)) if is_log_p else max(0.05, 0.015 * span_mag)
-                                if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > _tol_for(float(nv))):
-                                    unmet.append(f"data edit {rk}.{cn}: expected {_fmt_val_msg(float(nv))} in v2_data_update.svg, observed {_fmt_val_msg(v2_obs) if v2_obs is not None else None}")
+                                exp_v2 = float(nv) if nv is not None else None
+                                if is_bar_rep_p and exp_v2 is not None and getattr(bp_tgt, "table", None) is not None:
+                                    from .data import _mean_sd as _d_mean_sd, _parse_float as _d_pf, _resolve_col_selector as _d_rcs
+                                    xc_p = _d_rcs(bp_tgt.panel.spec.x or bp_tgt.data_spec.key or (bp_tgt.table.columns[0] if bp_tgt.table.columns else ""), bp_tgt.table)
+                                    yc_p = _d_rcs(cn, bp_tgt.table)
+                                    g_vs_p: list[float] = []
+                                    replaced_one = False
+                                    for rw_p in bp_tgt.table.rows:
+                                        if rw_p.get(xc_p, "").strip() == rk.strip():
+                                            fv_p = _d_pf(rw_p.get(yc_p, ""))
+                                            if fv_p is not None and (not is_log_p or fv_p > 0):
+                                                g_vs_p.append(exp_v2 if not replaced_one else fv_p)
+                                                replaced_one = True
+                                    if g_vs_p:
+                                        exp_v2 = _d_mean_sd(g_vs_p)[0]
+                                if exp_v2 is not None and (v2_obs is None or abs(v2_obs - exp_v2) > _tol_for(exp_v2)):
+                                    unmet.append(f"data edit {rk}.{cn}: expected {_fmt_val_msg(exp_v2)} in v2_data_update.svg, observed {_fmt_val_msg(v2_obs) if v2_obs is not None else None}")
                                 for ok_k, ov1 in g1.items():
                                     if ok_k == tk:
                                         continue

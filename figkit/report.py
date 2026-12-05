@@ -801,7 +801,7 @@ def _render_section4_lines(
     selfcheck: Optional[dict[str, Any]] = None,
     wo_audit: Optional[dict[str, Any]] = None,
 ) -> list[str]:
-    lines: list[str] = ["## 4. Completeness & Compliance / 完整性与合规核验"]
+    lines: list[str] = ["## 4. Completeness & Compliance"]
     cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
     if cp_checks:
         lines.append("| Check | Target | Observed | Verdict |")
@@ -825,19 +825,19 @@ def _render_section4_lines(
             lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(obs_s, 180)}")
 
     fam_defs = (
-        ("Ledger & Patch Syntax / 账本与补丁语法 (`LG1`, `PA1`)", ("LG", "PA")),
-        ("Provenance / 溯源核验 (`PR1-PR5`)", ("PR",)),
-        ("Relation & Domain Judgement / 关系与领域判读 (`JD1-JD7`, `NT1`)", ("JD", "NT")),
-        ("Geometry Read-back / 几何回读 (`RL1-RL7`)", ("RL",)),
-        ("Layout & Typography / 布局与排版 (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
-        ("Data Binding / 数据绑定 (`DT1-DT7`)", ("DT",)),
-        ("Source-Preserving Edits / 原稿保真编辑 (`VE1-VE5`)", ("VE",)),
-        ("Completeness / 完整性 (`CP1-CP6`)", ("CP",)),
-        ("Export & Font / 导出与字体 (`EX1-EX7`, `FN1`)", ("EX", "FN")),
-        ("Contract & Workorder Audit / 契约与工单审计 (`CT1-CT3`, `WO1`)", ("CT", "WO")),
+        ("Ledger & Patch Syntax (`LG1`, `PA1`)", ("LG", "PA")),
+        ("Provenance (`PR1-PR5`)", ("PR",)),
+        ("Relation & Domain Judgement (`JD1-JD7`, `NT1`)", ("JD", "NT")),
+        ("Geometry Read-back (`RL1-RL7`)", ("RL",)),
+        ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
+        ("Data Binding (`DT1-DT7`)", ("DT",)),
+        ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)),
+        ("Completeness (`CP1-CP6`)", ("CP",)),
+        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
+        ("Contract & Workorder Audit (`CT1-CT3`, `WO1`)", ("CT", "WO")),
     )
     lines.append("")
-    lines.append("### Verification Matrix (Machine-Measured) / 机器实测核验矩阵")
+    lines.append("### Verification Matrix (Machine-Measured)")
     lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
     lines.append("| --- | ---: | ---: | ---: | ---: |")
     covered_ids: set[int] = set()
@@ -956,14 +956,14 @@ def write_report_md(
         _deliv_items.append("`before_after` (before_after.png)")
     _deliv_items.append("`records` (result.json, content_map.json, compliance_report.json)")
     lines: list[str] = [
-        f"# Scientific Figure Report / 科研示意图核验报告: {contract.case_id}",
+        f"# Scientific Figure Report: {contract.case_id}",
         "",
         f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)}{_status_note})",
         f"- **Deliverables**: " + ", ".join(_deliv_items),
         f"- **Export routes**: {export_summary}",
         f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs}",
         "",
-        "## 1. Request & Scope / 任务与范围",
+        "## 1. Request & Scope",
         f"- Title: {wo.get('title') or (layout.ledger.figure.title if layout else contract.case_id)}",
     ]
     req_elems_all = list(wo.get("required_elements") or [])
@@ -984,7 +984,7 @@ def write_report_md(
         lines.append(f"- Required SVG edits ({len(_re_list)}, allow_extra_edits={wo.get('allow_extra_edits', True)}): {', '.join(_re_ids)}{_tail}")
 
     lines.append("")
-    lines.append("## 2. Drawn Elements & Relations / 绘制元素与关系溯源")
+    lines.append("## 2. Drawn Elements & Relations")
     if layout is not None:
         ex3_chk = next((c for c in all_checks if c.get("id") == "EX3"), None)
         pdf_dim_m = re.search(r"([0-9.]+)\s*x\s*([0-9.]+)\s*mm", str((ex3_chk or {}).get("observed") or ""))
@@ -1060,7 +1060,7 @@ def write_report_md(
 
     # Decisions & Edits
     lines.append("")
-    lines.append("## 3. Traceable Decisions & Edits / 可追踪决策与编辑记录")
+    lines.append("## 3. Traceable Decisions & Edits")
     if resolved_decisions:
         for rd in resolved_decisions[:6]:
             lines.append(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:100]}")
@@ -1106,7 +1106,7 @@ def write_report_md(
 
     # Exceptions, Uncertainty / Hedged Claims & Human Confirmation
     lines.append("")
-    lines.append("## 5. Exceptions & Human Confirmation / 异常与人工确认")
+    lines.append("## 5. Exceptions & Human Confirmation")
     for cls in ("missing_material", "undecidable", "run_failure"):
         items = exceptions.get(cls) or []
         if not items:
@@ -1155,7 +1155,7 @@ def write_report_md(
 
     # Build history & Re-export guide
     lines.append("")
-    lines.append("## 6. Build History & Re-Export / 构建历史与重导出")
+    lines.append("## 6. Build History & Re-Export")
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
         lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")

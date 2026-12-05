@@ -1277,6 +1277,24 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             if ev is not None:
                 wo_exp_brief[ek] = ev
 
+    def _is_err_col_name(cname: str) -> bool:
+        s = re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", str(cname or "")).strip()
+        if re.search(r"(?:^|\b)(?:err|error|sem|std\.?\s*err|std\.?\s*dev|stdev|s\.d\.|s\.e\.)(?:\b|\.)", s, re.IGNORECASE):
+            return True
+        # Require uppercase SD / SE so chemical element "Se" (Selenium) is never misclassified as error
+        return bool(re.search(r"(?:^|[\s_(\[/\-])(?:SD|SE)(?:$|[\s_)\]/.,\-])", s))
+
+    def _extract_unit_tag(cname: str) -> str:
+        s = re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", str(cname or "")).strip()
+        ms = re.findall(r"\(([^()]{1,24})\)", s)
+        return re.sub(r"\s+", "", ms[-1]).lower() if ms else ""
+
+    def _safe_xlabel(col_name: str) -> str:
+        s = str(col_name or "").replace('"', "'").strip()
+        if re.match(r"^(?:col_[A-Z]{1,3}|col[_\s]+\d+|unnamed.*)$", s, re.IGNORECASE):
+            return "Category"
+        return s[:36]
+
     def _make_panel_snippet(
         tm_obj: dict[str, Any],
         blk_obj: dict[str, Any],
@@ -1286,24 +1304,45 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     ) -> tuple[str, str]:
         bcols = list(blk_obj.get("columns_raw") or [])
         cletters = blk_obj.get("col_letters") if isinstance(blk_obj.get("col_letters"), dict) else {}
-        err_re = re.compile(r"(?:^|\b)(?:err|error|sd|sem|std\.?\s*err|stdev|se)(?:\b|\.)", re.IGNORECASE)
         base_names = [re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", c).strip().lower() for c in bcols[1:]]
         has_dup_hdr = len(base_names) != len(set(base_names))
         use_letters = has_dup_hdr and all(cletters.get(c) for c in bcols[:6])
         x_tok = cletters.get(bcols[0], bcols[0]) if use_letters else bcols[0]
-        val_cs = [c for c in bcols[1:] if not err_re.search(c)]
-        err_cs = [c for c in bcols[1:] if err_re.search(c)]
-        sel_vals = val_cs[:4] if val_cs else bcols[1:2]
-        sel_errs = err_cs[:len(sel_vals)]
+        # Pair each value column ONLY with its immediately adjacent error column; never mix distinct units on one Y axis
+        paired: list[tuple[str, Optional[str]]] = []
+        ci = 1
+        base_unit: Optional[str] = None
+        while ci < len(bcols):
+            cn = bcols[ci]
+            if _is_err_col_name(cn):
+                ci += 1
+                continue
+            ut = _extract_unit_tag(cn)
+            if base_unit is None:
+                base_unit = ut
+            elif ut and base_unit and ut != base_unit:
+                ci += 1
+                continue
+            adj_err = bcols[ci + 1] if (ci + 1 < len(bcols) and _is_err_col_name(bcols[ci + 1])) else None
+            paired.append((cn, adj_err))
+            ci += 2 if adj_err is not None else 1
+            if len(paired) >= 4:
+                break
+        if not paired and len(bcols) >= 2:
+            paired = [(bcols[1], None)]
+        sel_vals = [v for v, _ in paired]
+        all_have_err = bool(paired) and all(e is not None for _, e in paired)
+        sel_errs = [e for _, e in paired if e is not None] if all_have_err else []
         y_tok = ",".join(cletters.get(c, c) if use_letters else c for c in sel_vals)
         err_tok = ",".join(cletters.get(c, c) if use_letters else c for c in sel_errs)
         err_part = f' err="{err_tok}"' if err_tok else ""
         log_part = " scale=log" if blk_obj.get("suggest_log") else ""
         at_part = f" at={grid_at}" if grid_at else ""
         yl_raw = str(blk_obj.get("shared_y_label") or sel_vals[0]).replace('"', "'")[:48]
-        xl_raw = str(bcols[0]).replace('"', "'")[:36]
+        xl_raw = _safe_xlabel(bcols[0])
         ttl_raw = str(blk_obj.get("title") or blk_obj.get("sheet") or sel_vals[0]).replace('"', "'")[:48]
         chart_t = "bar" if len(sel_vals) <= 2 and blk_obj.get("rows", 0) <= 6 else "line"
+        max_r_ref = min(max(1, int(blk_obj.get("rows", 1) or 1)), 40)
         d_line = (
             f'data {data_id} file="{tm_obj["file"]}" sheet="{blk_obj["sheet"]}" cols="{blk_obj["cols"]}" '
             f'key="{x_tok}" value="{y_tok}"{err_part} unit="" map=fill legend="{ttl_raw}"'
@@ -1311,7 +1350,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         p_line = (
             f'panel {panel_ltr} chart={chart_t} data={data_id} x="{x_tok}" y="{y_tok}"{err_part}'
             f'{log_part}{at_part} unit="" xlabel="{xl_raw}" ylabel="{yl_raw}" title="{ttl_raw}" '
-            f'@{blk_obj["prefix"]}:r1-r{blk_obj["rows"]}'
+            f'@{blk_obj["prefix"]}:r1-r{max_r_ref}'
         )
         return d_line, p_line
 
@@ -1350,7 +1389,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         er_raw = wo["edit_request"]
         er_json = json.dumps(er_raw, ensure_ascii=False)
         full_lines.append(f"- Edit request (`W:/edit_request`): {er_json}")
-        compact_lines.append(f"- Edit request (`W:/edit_request`): {er_json[:260]}" + ("..." if len(er_json) > 260 else ""))
+        compact_lines.append(
+            f"- Edit request (`W:/edit_request`): {er_json[:620]}"
+            + ("... (full in brief_full.md)" if len(er_json) > 620 else "")
+        )
         er_str = er_json.lower()
         is_node_locked = (
             (isinstance(er_raw, dict) and str(er_raw.get("mode", "")).lower() == "locked_edit_v2")
@@ -1429,29 +1471,31 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         f"{ttl}{yl} ({blk['rows']} rows){log_tag} headers={blk['headers']}{sk}"
                     )
                     full_lines.append(bline)
-                    if b_i < 6:
-                        compact_lines.append(bline[:220])
-                    if b_i < 3 and blk.get("preview"):
-                        for bpv in blk["preview"][:2]:
+                    if b_i < 4:
+                        compact_lines.append(bline[:175])
+                    if b_i < 2 and blk.get("preview"):
+                        for bpv in blk["preview"][:1]:
                             full_lines.append(f"    * {bpv}")
-                            compact_lines.append(f"    * {bpv[:160]}")
-                if len(ranked_blks) > 6:
-                    compact_lines.append(f"  *(+{len(ranked_blks) - 6} more blocks in brief_full.md)*")
+                            compact_lines.append(f"    * {bpv[:120]}")
+                if len(ranked_blks) > 4:
+                    compact_lines.append(f"  *(+{len(ranked_blks) - 4} more blocks in brief_full.md)*")
             else:
                 for sd in tm.get("sheet_details", [])[1:6]:
                     full_lines.append(f"  - sheet `{sd['sheet']}` (`{sd['prefix']}`: {sd['rows']} rows) columns={sd['columns'][:8]}")
                 for pv_i, pv in enumerate(tm.get("preview", [])):
                     full_lines.append(f"  - {pv}")
-                    if pv_i < 3:
-                        compact_lines.append(f"  - {pv[:160]}")
-        # Emit up to 4 ready-to-paste data+panel snippets (2-column grid below Panel a when >= 2)
-        n_snips = min(4, len(all_cand_blocks))
-        if n_snips >= 1:
+                    if pv_i < 2:
+                        compact_lines.append(f"  - {pv[:130]}")
+        # Emit full 4 snippets in brief_full.md and compact max 2 snippets in brief.md so >= 3,200 B stays for evidence!
+        n_snips_full = min(4, len(all_cand_blocks))
+        n_snips_cmp = min(2, n_snips_full)
+        if n_snips_full >= 1:
+            full_lines.append("```text")
             compact_lines.append("```text")
-            for s_i, (tm_o, blk_o) in enumerate(all_cand_blocks[:n_snips]):
-                did = tm_o["id"] if (n_snips == 1 and s_i == 0) else f"D{s_i + 1}"
+            for s_i, (tm_o, blk_o) in enumerate(all_cand_blocks[:n_snips_full]):
+                did = tm_o["id"] if (n_snips_cmp == 1 and s_i == 0) else f"D{s_i + 1}"
                 pltr = chr(ord("b") + s_i)
-                if n_snips == 1:
+                if n_snips_full == 1:
                     gat = ""
                 else:
                     r_g = (s_i // 2) + 1
@@ -1459,17 +1503,23 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     gat = f"{r_g},{c_g}-{c_g}"
                 dl, pl = _make_panel_snippet(tm_o, blk_o, did, pltr, gat)
                 snippet_pairs.append((dl, pl))
-                compact_lines.append(dl)
-                compact_lines.append(pl)
+                full_lines.extend([dl, pl])
+                if s_i < n_snips_cmp:
+                    compact_lines.extend([dl, pl])
+            full_lines.append("```")
             compact_lines.append("```")
+            if n_snips_full > n_snips_cmp:
+                compact_lines.append(f"*(+{n_snips_full - n_snips_cmp} more panel snippets in brief_full.md)*")
         elif table_metas:
             compact_lines.append("```text")
             for s_i, tm_o in enumerate(table_metas[:2]):
                 cols_o = tm_o.get("columns") or []
                 if len(cols_o) >= 2 and tm_o.get("row_count", 0) > 0:
                     pltr = chr(ord("b") + s_i)
+                    xl_c = _safe_xlabel(cols_o[0])
+                    max_r_csv = min(max(1, int(tm_o["row_count"])), 200)
                     compact_lines.append(f'data {tm_o["id"]} file="{tm_o["file"]}" key="{cols_o[0]}" value="{cols_o[1]}" unit="" map=fill legend="{cols_o[1]}"')
-                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{cols_o[1]}" unit="" xlabel="{cols_o[0]}" ylabel="{cols_o[1]}" title="{cols_o[1]}" @{tm_o["id"]}:r1-r{tm_o["row_count"]}')
+                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{cols_o[1]}" unit="" xlabel="{xl_c}" ylabel="{cols_o[1]}" title="{cols_o[1]}" @{tm_o["id"]}:r1-r{max_r_csv}')
             compact_lines.append("```")
 
     if svg_inv:
@@ -1497,17 +1547,68 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     brief_full_path.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
 
     # Fill remaining byte budget of compact brief.md (strictly <= 7,400 UTF-8 bytes so 8,192 B tools never truncate it!)
+    # Round-robin interleave 4 strata (caption/fig, abstract p.1, perturbation/LOF, general ranked) so perturbation
+    # and target-figure sentences are NEVER starved out by linear tail truncation!
     _BRIEF_MAX_BYTES = 7400
     footer_note = f"\n*(Full {len(ranked)} units & all blocks in `brief_full.md`; search via `fig.py find TERMS`.)*\n"
     footer_b = len(footer_note.encode("utf-8"))
-    compact_lines.extend(["", "## Ranked Evidence Units (top subset; cite by ID after @)"])
+    compact_lines.extend(["", "## Ranked Evidence Units (stratified subset; cite by ID after @)"])
     base_text = "\n".join(compact_lines)
+    # If table/snippet dump leaves < 2,600 B for evidence on non-patch cases, tighten verbose preview bullets first
+    if case_mode != "provided_svg_patch" and ranked and (_BRIEF_MAX_BYTES - footer_b - len(base_text.encode("utf-8"))) < 2600:
+        slim_cl: list[str] = []
+        for ln in compact_lines:
+            if ln.startswith("    * ") and (_BRIEF_MAX_BYTES - footer_b - len("\n".join(slim_cl).encode("utf-8"))) < 3000:
+                continue
+            slim_cl.append(ln)
+        base_text = "\n".join(slim_cl)
+    b_cap: list[EvidenceUnit] = []
+    b_abs: list[EvidenceUnit] = []
+    b_pert: list[EvidenceUnit] = []
+    b_gen: list[EvidenceUnit] = []
+    for u in ranked:
+        low_u = u.text.lower()
+        if getattr(u, "is_caption", False) or re.match(r"^(?:fig(?:ure)?\.?\s*\d|图\s*\d)", u.text.strip(), re.I):
+            b_cap.append(u)
+        elif any(pc in low_u for pc in _PERTURB_CUES):
+            b_pert.append(u)
+        elif u.page == 1 and u.kind in ("pdf", "text"):
+            b_abs.append(u)
+        else:
+            b_gen.append(u)
+    interleaved: list[EvidenceUnit] = []
+    seen_iv: set[str] = set()
+    buckets = (b_cap, b_pert, b_abs, b_gen, b_pert, b_gen)
+    b_pos = [0, 0, 0, 0, 0, 0]
+    while len(interleaved) < min(45, len(ranked)):
+        progressed = False
+        for bi, bk in enumerate(buckets):
+            # share pointers for repeated bucket refs (b_pert=1/4, b_gen=3/5)
+            p_idx = 1 if bi == 4 else (3 if bi == 5 else bi)
+            while b_pos[p_idx] < len(bk):
+                cand_u = bk[b_pos[p_idx]]
+                b_pos[p_idx] += 1
+                if cand_u.id not in seen_iv:
+                    seen_iv.add(cand_u.id)
+                    interleaved.append(cand_u)
+                    progressed = True
+                    break
+        if not progressed:
+            break
+    rem_b = _BRIEF_MAX_BYTES - footer_b - len(base_text.encode("utf-8"))
+    snip_len = 155 if rem_b < 3200 else 185
     ev_added = 0
-    for u in ranked[:25]:
-        utxt = u.text[:200] + ("..." if len(u.text) > 200 else "")
+    for u in interleaved:
+        utxt = u.text[:snip_len] + ("..." if len(u.text) > snip_len else "")
         eline = f"\n- `{u.id}` ({u.locator}): {utxt}"
         if len((base_text + eline).encode("utf-8")) + footer_b > _BRIEF_MAX_BYTES:
-            break
+            if ev_added < 16 and len(u.text) > 95:
+                utxt_s = u.text[:95] + "..."
+                eline = f"\n- `{u.id}` ({u.locator}): {utxt_s}"
+                if len((base_text + eline).encode("utf-8")) + footer_b > _BRIEF_MAX_BYTES:
+                    break
+            else:
+                break
         base_text += eline
         ev_added += 1
     if len(base_text.encode("utf-8")) + footer_b > _BRIEF_MAX_BYTES:
@@ -1529,7 +1630,15 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     if not starter_path.is_file():
         kind_raw = str(wo.get("figure_kind") or contract.raw_case.get("figure_kind") or "mechanism").lower()
         kind = kind_raw if kind_raw in ("workflow", "structure", "mechanism", "concept") else "mechanism"
-        size = "single" if (wo_exp_brief.get("width_mm") and float(wo_exp_brief["width_mm"]) <= 110) else "double"
+        _w_mm_val: Optional[float] = None
+        if wo_exp_brief.get("width_mm") is not None:
+            _wm_m = re.search(r"([0-9]+(?:\.[0-9]+)?)", str(wo_exp_brief["width_mm"]))
+            if _wm_m:
+                try:
+                    _w_mm_val = float(_wm_m.group(1))
+                except ValueError:
+                    _w_mm_val = None
+        size = "single" if (_w_mm_val is not None and _w_mm_val <= 110) else "double"
         font = str(wo_exp_brief.get("font") or "Arial")
         title = str(wo.get("title") or contract.case_id).replace('"', "'")
         scale = "none"
@@ -1545,8 +1654,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     extra_hints.append(
                         f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}" key="{cols[0]}" value="{cols[1]}" unit="" map=fill legend="{cols[0]}"'
                     )
+                    max_r_csv2 = min(max(1, int(tm["row_count"])), 200)
                     extra_hints.append(
-                        f'# Panel hint: panel b chart=bar data={tm["id"]} x="{cols[0]}" y="{cols[1]}" unit="" title="{cols[1]} by {cols[0]}" @{tm["id"]}:r1-r{tm["row_count"]}'
+                        f'# Panel hint: panel b chart=bar data={tm["id"]} x="{cols[0]}" y="{cols[1]}" unit="" xlabel="{_safe_xlabel(cols[0])}" title="{cols[1]} by {cols[0]}" @{tm["id"]}:r1-r{max_r_csv2}'
                     )
         if wo.get("edit_request") and case_mode == "locked_edit_v2":
             extra_hints.append(
@@ -1672,5 +1782,5 @@ def format_scan_stdout(res: ScanResult) -> str:
         lines.append(eline)
         cur_bytes += eb
 
-    lines.extend(footer_lines)
-    return "\n".join(lines[:80])
+    head_cap = max(1, 80 - len(footer_lines))
+    return "\n".join(lines[:head_cap] + footer_lines)

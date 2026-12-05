@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.8 (2026-12-05)
+
+- **Evidence Recall & Scan Brief (`ingest.py`, `SKILL.md`)**:
+  - Replaced linear `ranked[:25]` truncation in `work/brief.md` with 4-stratum round-robin interleaving (target figure captions, perturbation/LOF cues, page-1 abstract, general ranked) and tightened compact table previews/snippets (max 2 inline, full 4 in `brief_full.md`) so `>= 2.6–3.6 KB` stays reserved for evidence sentences within the `7,400 B` LF-only ceiling.
+  - Hardened auto-generated `data`/`panel` snippets: case-sensitive `SD`/`SE` error detection (avoiding false matches on element column `"Se"`), strictly adjacent value-error pairing, same-unit column grouping (preventing mixed-unit Y axes), clamped `@prefix:r1-rN` ranges (`<=40` XLSX / `<=200` CSV), safe `xlabel="Category"` for synthetic blank-header `col_*` columns, expanded `edit_request` preview (`260 -> 620` chars), unit-tolerant `width_mm` parsing, and footer-preserving stdout slicing.
+  - Restored concise noun-phrase, verbatim `verb="<1-2 words from sentence>"`, schematic `edit` trigger, `=> basis=hedged`, `attr`/`remove` patch actions, and `brief_full.md` / `source_pages/` pointers inside `SKILL.md` (`~7.1 KB`, 55 lines).
+- **Result Traceability, Deliverable Mirroring & Reviewer Report (`contract.py`, `report.py`, `fig.py`)**:
+  - Stripped redundant leading `output/` / `outputs/` prefixes in `resolve_contract_file_targets` (preventing double-nested `output/output/` copies), added string `case.json["workorder"]` path resolution and custom `result.json` mirroring, and re-ran `mirror_contract_deliverables` after post-`check` `REPORT.md`/`result.json` updates so mirrored targets are never stale.
+  - Inverted 32 KB `result.json` overflow priority (after `indent=1` and deduplicating 4x repeated `workorder_audit.stages` hashes): passing `compliance_checks` compact to `{id, verdict, observed}` (full schemas in `compliance_report.json`) **before** evicting `source_excerpts`, `locator`, or schematic `content_map` rows; raised `human_confirmation` head cap (`10 -> 20`) and fixed Step 3 `_ind1_len` check.
+  - Fixed `CT3` expected status on `missing_material` (`expected="partial"` instead of `"complete"`), corrected `_CHECK_FIX_HINTS["CT3"]`, skipped conditional `before_after`/`edit_record` in `CT2` on non-edit cases, added `raster_rebuild` `human_confirmation` entry, and enriched `REPORT.md` with `data_cell_propagation_proof` before/after values, `raster_rebuild` disclosure, non-zero-first warning metrics (preventing `LY1` trigger clipping), patch scope + `CP1` wording, expanded relations (`16 -> 24`), full caption (`480` chars), `stage=check` header sync, and `16` unique confirmation items.
+
 ## 0.2.7 (2026-12-05)
 
 - **Contract Verification & 32 KB Result Integrity (`contract.py`, `report.py`, `fig.py`, `measure.py`)**:

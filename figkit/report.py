@@ -273,6 +273,7 @@ def evaluate_completeness_checks(
                 missing_t = [t for t in cjk_toks if not _cjk_hit(t)][:4]
             uncovered.append(f"{req[:48]} [missing: {', '.join(missing_t)}]")
 
+    _req_edits_n = len(wo.get("required_edits") or []) if isinstance(wo, dict) else 0
     checks.append({
         "id": "CP1",
         "target": "work order requirements covered in drawn elements or declared as gap",
@@ -282,7 +283,11 @@ def evaluate_completeness_checks(
         "observed": (
             f"{len(req_elems)}/{len(req_elems)} requirements covered"
             if req_elems
-            else "0 workorder requirements"
+            else (
+                f"n/a for SVG edit ({_req_edits_n} required_edits verified in CP5)"
+                if _req_edits_n
+                else "0 workorder requirements"
+            )
         ) if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
         "verdict": "pass" if not uncovered else "fail",
     })
@@ -569,7 +574,16 @@ def evaluate_contract_checks(
                     if not _file_nonempty(_resolve_out_file(str(sf["path"]), out_dir)):
                         missing_files.append(str(sf["path"]))
     # Also verify any custom contract filenames declared via output_contract or workorder
-    for key, _, dest in resolve_contract_file_targets(contract, out_dir):
+    _wo_dict = contract.workorder if isinstance(contract.workorder, dict) else {}
+    _has_edit_scope = bool(
+        result_obj.get("change_records")
+        or _wo_dict.get("edit_request")
+        or _wo_dict.get("required_edits")
+        or str(_wo_dict.get("mode") or "").lower() in ("svg_edit", "raster_rebuild")
+    )
+    for key, kind, dest in resolve_contract_file_targets(contract, out_dir):
+        if kind in ("before_after", "edit_record") and not _has_edit_scope:
+            continue
         checked_files += 1
         if not _file_nonempty(dest):
             missing_files.append(f"{key}:{dest.name}")
@@ -580,10 +594,12 @@ def evaluate_contract_checks(
         "verdict": "pass" if not missing_files else "fail",
     }
 
-    # CT3: status consistent with check verdicts and deliverables
+    # CT3: status consistent with check verdicts, deliverables, and missing_material exceptions
     checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
     has_fig = bool(isinstance(es, dict) and es.get("path") and _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)))
-    run_fails = ((result_obj.get("exceptions") or {}).get("run_failure") or [])
+    exc_map = result_obj.get("exceptions") if isinstance(result_obj.get("exceptions"), dict) else {}
+    run_fails = exc_map.get("run_failure") or []
+    missing_mat_list = exc_map.get("missing_material") or []
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
         has_figure=has_fig,
@@ -591,6 +607,8 @@ def evaluate_contract_checks(
         missing_deliverables=missing_deliv,
         stage="build",
     )
+    if missing_mat_list and expected_status == "complete":
+        expected_status = "partial"
     actual_status = str(result_obj.get("status", ""))
     ct3_ok = (actual_status == expected_status) or (actual_status == "partial" and expected_status == "complete")
     ct3 = {
@@ -765,7 +783,16 @@ def _render_section4_lines(
         lines.append("")
         lines.append("Non-pass compliance checks:")
         for c in non_pass[:10]:
-            lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(c.get('observed', ''), 110)}")
+            obs_s = str(c.get("observed", "") or "")
+            # Put non-zero k=v counters first so warning triggers (e.g. LY1) never clip behind zero counters
+            if ", " in obs_s and "=" in obs_s:
+                parts_kv = [pt.strip() for pt in obs_s.split(",") if pt.strip()]
+                if len(parts_kv) >= 4 and sum(1 for pt in parts_kv if "=" in pt) >= 3:
+                    nz = [pt for pt in parts_kv if not re.match(r"^[A-Za-z0-9_.-]+=(?:0|0\.0|none|false|\[\])$", pt, re.I)]
+                    zr = [pt for pt in parts_kv if pt not in nz]
+                    if nz:
+                        obs_s = ", ".join(nz + zr)
+            lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(obs_s, 180)}")
 
     fam_defs = (
         ("Ledger & Patch Syntax (`LG1`, `PA1`)", ("LG", "PA")),
@@ -838,6 +865,12 @@ def sync_report_md_after_check(
     sc_str = f"{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}" if isinstance(selfcheck, dict) else "n/a"
 
     rep_txt = report_path.read_text(encoding="utf-8", errors="replace")
+    rep_txt = re.sub(
+        r"- \*\*Status\*\*: `\w+` \(`stage=\w+`",
+        f"- **Status**: `{status}` (`stage=check`",
+        rep_txt,
+        count=1,
+    )
     rep_txt = re.sub(r"- \*\*Status\*\*: `\w+`", f"- **Status**: `{status}`", rep_txt, count=1)
     rep_txt = re.sub(
         r"- \*\*Checks\*\*: pass=\d+, warn=\d+, fail=\d+, not_run=\d+.*",
@@ -886,11 +919,17 @@ def write_report_md(
     fails = sum(1 for c in all_checks if c.get("verdict") == "fail")
     not_runs = sum(1 for c in all_checks if c.get("verdict") == "not_run")
 
+    _mm_cnt = len(exceptions.get("missing_material") or [])
+    _status_note = f"; {_mm_cnt} missing_material gap(s)" if (status == "partial" and fails == 0 and _mm_cnt > 0) else ""
+    _deliv_items = [f"`{k}` ({v.name})" for k, v in sorted(format_paths.items())]
+    if (report_path.parent / "before_after.png").is_file() and "before_after" not in format_paths:
+        _deliv_items.append("`before_after` (before_after.png)")
+    _deliv_items.append("`records` (result.json, content_map.json, compliance_report.json)")
     lines: list[str] = [
         f"# Scientific Figure Report: {contract.case_id}",
         "",
-        f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)})",
-        f"- **Deliverables**: " + ", ".join(f"`{k}` ({v.name})" for k, v in sorted(format_paths.items())),
+        f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)}{_status_note})",
+        f"- **Deliverables**: " + ", ".join(_deliv_items),
         f"- **Export routes**: {export_summary}",
         f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs}",
         "",
@@ -906,6 +945,13 @@ def write_report_md(
             lines.append(f"- Req {idx_r}: {_md_cell(req, 110)}")
         if len(req_elems_all) > 16:
             lines.append(f"- *(+{len(req_elems_all) - 16} more required_elements verified in CP1)*")
+    if wo.get("edit_request"):
+        lines.append(f"- Edit request: {_md_cell(wo['edit_request'], 220)}")
+    if wo.get("required_edits"):
+        _re_list = list(wo["required_edits"])
+        _re_ids = [str(it.get("id") or it.get("target") or "?") for it in _re_list[:8] if isinstance(it, dict)]
+        _tail = f" (+{len(_re_list) - 8} more)" if len(_re_list) > 8 else ""
+        lines.append(f"- Required SVG edits ({len(_re_list)}, allow_extra_edits={wo.get('allow_extra_edits', True)}): {', '.join(_re_ids)}{_tail}")
 
     lines.append("")
     lines.append("## 2. Drawn Elements & Relations")
@@ -933,7 +979,7 @@ def write_report_md(
             lines.append("")
             lines.append("| Relation | Verb | Basis | Condition | Source | Evidence |")
             lines.append("| --- | --- | --- | --- | --- | --- |")
-            for e in layout.edges[:16]:
+            for e in layout.edges[:24]:
                 sid = e.spec.sources[0] if e.spec.sources else "-"
                 u = unit_map.get(sid)
                 if u:
@@ -969,14 +1015,14 @@ def write_report_md(
                     snip = "-"
                 cond = _md_cell(e.spec.cond or (e.spec.why if e.spec.basis == "perturbation" else "-"), 32)
                 lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {_md_cell(e.spec.verb, 28)} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
-            if len(layout.edges) > 16:
-                lines.append(f"- *(+{len(layout.edges) - 16} additional grounded relations in `content_map.json`)*")
+            if len(layout.edges) > 24:
+                lines.append(f"- *(+{len(layout.edges) - 24} additional grounded relations in `content_map.json`)*")
         cap_txt_r = " ".join(layout.caption_lines or []).strip()
         if not cap_txt_r and ledger is not None:
             cap_obj = getattr(ledger, "caption", None)
             cap_txt_r = str(getattr(cap_obj, "text", cap_obj) or "").strip()
         if cap_txt_r:
-            lines.append(f"- Figure caption: {_md_cell(cap_txt_r, 240)}")
+            lines.append(f"- Figure caption: {_md_cell(cap_txt_r, 480)}")
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched).")
 
@@ -997,6 +1043,21 @@ def write_report_md(
             lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r}{rsn_tail}")
         if len(all_eds_r) > 20:
             lines.append(f"  - *(+{len(all_eds_r) - 20} additional edits in `edit_record.json`)*")
+        if not all_eds_r and edit_record.get("mode") == "data_cell_propagation_proof":
+            rk = edit_record.get("row_key")
+            col_d = edit_record.get("column")
+            bv, av = edit_record.get("before_value"), edit_record.get("after_value")
+            prot_r = edit_record.get("protected_rows") or []
+            v2_name = Path(str(edit_record.get("v2_path") or "versions/v2_data_update.svg")).name
+            prot_s = f" | protected_rows={prot_r[:6]}" if prot_r else ""
+            lines.append(f"  - Propagated cell: row=`{rk}` col=`{col_d}` `{bv}` -> `{av}` (`{v2_name}`, verdict=`{edit_record.get('verdict')}`){prot_s}")
+        elif not all_eds_r and edit_record.get("mode") == "raster_rebuild":
+            orig_r_name = Path(str(edit_record.get("original_raster") or "")).name if edit_record.get("original_raster") else "provided raster"
+            lines.append(
+                f"  - Rebuilt from raster (`{orig_r_name}`): `rebuilt_from_raster=True`, "
+                f"`original_preserved={edit_record.get('original_preserved', False)}` — "
+                f"{_md_cell(edit_record.get('notice', 'Original was raster; rebuilt as editable layered vector SVG.'), 180)}"
+            )
         extra_eds_r = edit_record.get("extra_edits") or []
         if extra_eds_r:
             lines.append(f"- Extra edits beyond workorder ({len(extra_eds_r)}):")
@@ -1053,10 +1114,10 @@ def write_report_md(
                 bucket.append(rsn)
         hc_items = list(hc_merged.items())
         lines.append(f"- Human confirmation ({len(hc_items)} unique elements, {len(human_confirmation)} raw):")
-        for eid, rsns in hc_items[:8]:
+        for eid, rsns in hc_items[:16]:
             lines.append(f"  - `{eid}`: {'; '.join(rsns[:2])}")
-        if len(hc_items) > 8:
-            lines.append(f"  - *(+{len(hc_items) - 8} more in `result.json`)*")
+        if len(hc_items) > 16:
+            lines.append(f"  - *(+{len(hc_items) - 16} more in `result.json`)*")
     else:
         lines.append("- Human confirmation: none.")
 

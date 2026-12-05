@@ -4,7 +4,7 @@ description: "Generate, edit, and verify editable_relationship_schematic, mechan
 ---
 # Schematic Ledger Skill
 
-Turns `/input` material into an evidence-grounded editable SVG, 300 DPI PNG, PDF, source-preserving edits, and `result.json`. Script: `/skills/weekly-skill/fig.py` (fallback: this folder; `python3` Linux, `python` Windows).
+Turns `/input` into evidence-grounded editable SVG, 300 DPI PNG, PDF, source-preserving edits, and `result.json`. Script: `/skills/weekly-skill/fig.py` (fallback: this folder; `python3` Linux, `python` Windows).
 
 ## Core Verification Standard
 
@@ -12,19 +12,19 @@ Read the target panel, its caption, and the source data before drawing. For each
 
 For a data edit, resolve the exact table, row key, value column, paired error column, and requested new value. Read the resulting mark and error-bar endpoints back from the saved figure. For an SVG edit, compare every requested element, property, and final value with the saved SVG. List each unmet requirement and return partial when a required item is missing, ambiguous, or incorrect.
 
-## Fast Pacing & Hard Rules (64-Request / 900 s Cap)
-- **Run FIRST `fig.py build`/`patch` by request 8.** NEVER open/grep `figkit/*.py`, `examples/`, or `docs/*.md` before your first build. Auto-layout routes from coarse `at=row,col` hints.
-- **Large figures (`>=10` nodes, bilingual, multi-panel)**: draft incrementally (`ledger_a.txt` -> build -> `ledger_b.txt` -> build; `build` merges `ledger*.txt` alphabetically) to avoid 16k-token stalls. Standard figures use `/app/work/ledger.txt`.
-- **Zero tampering**: NEVER edit `/input` or `/skills` (`WO1` checks SHA-256). Numeric `W:/edit_request` table updates run **automatically** in `fig.py build` (`v2_data_update.svg` + `before_after.png`) — do NOT write an `edit` line.
+## Pacing & Hard Rules (64-Request / 900 s Cap)
+- **Verify target evidence first; run FIRST `fig.py build`/`patch` by request 14.** NEVER open/grep `figkit/*.py`, `examples/`, or `docs/*.md` before first build. Auto-layout routes from coarse `at=row,col` hints.
+- **Large figures (`>=10` nodes, bilingual, multi-panel)**: draft `ledger_a.txt` -> build -> `ledger_b.txt` -> build (`build` merges `ledger*.txt`) to avoid 16k-token stalls. Standard: `/app/work/ledger.txt`.
+- **Zero tampering**: NEVER edit `/input` or `/skills` (`WO1` SHA-256). Numeric `W:/edit_request` updates auto-run in `fig.py build` (`v2_data_update.svg` + `before_after.png`); do NOT write an `edit` line.
 - **Compact grids**: `<=4` cols double-column, `<=2` single-column (`LY6 >=6.0 pt`).
-- **FAQ**: labels auto-wrap (no literal `\n`); panels below `a` use a 1-indexed sub-grid `at=1,1-1` / `at=1,2-2` (or `at=2,1-2`); use Excel column letters `key="A" value="B,D" err="C,E"` on duplicate headers; `scale=log` is Y-log (multi-decade `line` X auto-logs); no twin `y2`.
+- **FAQ**: labels auto-wrap (no literal `\n`); panels below `a` use 1-indexed `at=1,1-1`/`at=1,2-2` (or `at=2,1-2`); Excel col letters `key="A" value="B,D" err="C,E"` on duplicate headers; `scale=log` is Y-log (multi-decade `line` X auto-logs); no twin `y2`.
 
 ## 5-Step Workflow
-1. **Scan**: `fig.py scan`, read `/app/work/brief.md` (table previews, SVG DOM & `data`/`panel` hints; PDF crops in `source_pages/`). Prefer `fig.py find` over `brief_full.md`.
+1. **Scan**: `fig.py scan`, read `/app/work/brief.md` (table previews, SVG DOM & `data`/`panel` hints). If an image tool exists, visually inspect target `source_pages/*.png` (and `*_crop.png` zoom) before drafting. Prefer `fig.py find` over `brief_full.md`.
 2. **Lookup**: `fig.py find TERMS` (space-delimited keywords) for missing entities, perturbations, conditions, or SVG IDs.
 3. **Author**: write `/app/work/ledger.txt` (or `ledger_a.txt` + `ledger_b.txt`; add `edit` line ONLY for schematic `v1->v2` node edits) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@<unit_id>`. Raster originals use `ledger.txt` (`raster_rebuild`).
 4. **Build/patch**: run `fig.py build` (or `patch`). While `Elapsed < 660 s`, fix every `FAIL`/`UNMET`/`LEDGER_ERRORS` (`RL6`,`NT1`,`JD6`,`CP5`,`DT4`/`DT5`,`LY1`/`LY6`,`EX3`) until `fail=0`.
-5. **Check & inspect**: run `fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`; `partial` if `gap missing`). If an image tool exists, inspect `/app/output/figure.png` (and `before_after.png`) once and fix any layout, typography, or scientific defect; else finish without PIL/OCR scripts.
+5. **Check & inspect**: `fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`; `partial` if `gap missing`). With an image tool, inspect `/app/output/figure.png` (`before_after.png`) once and fix any layout, typography, or scientific defect; else finish without PIL/OCR scripts.
 
 ## Ledger Syntax (Citations After `@`)
 - `figure kind=mechanism|workflow|structure|concept size=single|double [width_mm=180] font=Arial title="..." scale=none|proportional`

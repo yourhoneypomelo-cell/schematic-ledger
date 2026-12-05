@@ -387,18 +387,33 @@ _CSS_VISUAL_PROPS = {
 }
 
 
+_CSS_VAL_PAT = r"(?:[^;&]|&[A-Za-z0-9#]+;|&(?!#?\w+;))"
+
+
+def _escape_style_attr_val(value: str, quote_ch: str) -> str:
+    """Escape raw `&` and the enclosing XML attribute quote delimiter inside `style=...` without double-escaping entities."""
+    out = re.sub(r"&(?!#?\w+;)", "&amp;", value)
+    if quote_ch == '"':
+        out = out.replace('"', "&quot;")
+    elif quote_ch == "'":
+        out = out.replace("'", "&apos;")
+    return out
+
+
 def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
     """Update CSS property inside `style="..."` (beating `<style>` class rules!) or XML presentation attr."""
     prop_l = prop.strip().lower().replace("_", "-")
     m_st = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
     if m_st:
+        q_ch = m_st.group(1)
         style_body = m_st.group(2)
-        prop_re = re.compile(rf"(^\s*|;\s*)({re.escape(prop_l)}\s*:\s*)([^;]*)", flags=re.I)
+        esc_v = _escape_style_attr_val(value, q_ch)
+        prop_re = re.compile(rf"(^\s*|;\s*)({re.escape(prop_l)}\s*:\s*)({_CSS_VAL_PAT}*)", flags=re.I)
         if prop_re.search(style_body):
-            new_body = prop_re.sub(lambda m: f"{m.group(1)}{m.group(2)}{value}", style_body)
+            new_body = prop_re.sub(lambda m: f"{m.group(1)}{m.group(2)}{esc_v}", style_body)
         else:
             sep = "" if (not style_body or style_body.rstrip().endswith(";")) else ";"
-            new_body = f"{style_body}{sep}{prop_l}:{value}"
+            new_body = f"{style_body}{sep}{prop_l}:{esc_v}"
         return open_tag[: m_st.start(2)] + new_body + open_tag[m_st.end(2) :]
 
     # If element has a CSS class="..." (Illustrator/BioRender/CorelDRAW), inline style="..." beats .st0 rules!
@@ -1039,8 +1054,8 @@ def _swap_markers_in_open_tag(
 
     ms_xml_m = re.search(r'(?<=\s)marker-start\s*=\s*(["\'])([^"\']*)\1', non_style)
     me_xml_m = re.search(r'(?<=\s)marker-end\s*=\s*(["\'])([^"\']*)\1', non_style)
-    ms_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-start\s*:\s*([^;]+)', style_body)
-    me_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-end\s*:\s*([^;]+)', style_body)
+    ms_css_m = re.search(rf'(?<![A-Za-z0-9_-])marker-start\s*:\s*({_CSS_VAL_PAT}+)', style_body)
+    me_css_m = re.search(rf'(?<![A-Za-z0-9_-])marker-end\s*:\s*({_CSS_VAL_PAT}+)', style_body)
 
     ms_cls_val = ""
     me_cls_val = ""
@@ -1271,7 +1286,7 @@ def apply_svg_patch(
             st_str0 = m_st0.group(2) if m_st0 else ""
             for p_k, _ in pairs:
                 pk_n = _norm_css_prop_name(p_k)
-                m_css = re.search(rf"(?:^|;)\s*{re.escape(pk_n)}\s*:\s*([^;]+)", st_str0)
+                m_css = re.search(rf"(?:^|;)\s*{re.escape(pk_n)}\s*:\s*({_CSS_VAL_PAT}+)", st_str0)
                 m_at = re.search(rf'(?<=\s){re.escape(pk_n)}=(["\'])([^"\']*)\1', open_tag)
                 if m_css:
                     before_vals.append(f"{pk_n}:{m_css.group(1).strip()}")
@@ -1421,8 +1436,15 @@ def apply_svg_patch(
                     old_bbox[0] + dx, old_bbox[1] + dy, old_bbox[2] + dx, old_bbox[3] + dy
                 )
                 dist_thresh = 16.0
-            if old_bbox is not None and (abs(dx) > 1.0 or abs(dy) > 1.0):
+            move_dist = math.hypot(dx, dy)
+            if old_bbox is not None and move_dist >= 0.5:
                 moved_end = start + len(new_frag)
+                is_small_leaf = (
+                    _tname.lower() != "g"
+                    and (old_bbox[2] - old_bbox[0]) <= 120.0
+                    and (old_bbox[3] - old_bbox[1]) <= 120.0
+                )
+                reattach_thresh = 8.0 if op.target_id in shape_bboxes_before else 18.0
                 # Pre-collect connectors nested INSIDE moved <g> BEFORE external reattach mutates `current` byte offsets!
                 nested_g_cids: set[str] = set()
                 if _tname.lower() == "g":
@@ -1442,10 +1464,13 @@ def apply_svg_patch(
                         continue
                     for ep_name in ("start", "end"):
                         ex, ey = conn[ep_name]
+                        in_old_box = (old_bbox[0] <= ex <= old_bbox[2] and old_bbox[1] <= ey <= old_bbox[3])
                         ax, ay = _nearest_bbox_perimeter_pt(ex, ey, old_bbox)
                         d_old = math.hypot(ex - ax, ey - ay)
                         d_new = math.hypot(ex - (ax + dx), ey - (ay + dy))
-                        if d_old <= dist_thresh and d_new > d_old + 8.0:
+                        reattach_hit = (in_old_box and is_small_leaf) or (d_old <= reattach_thresh)
+                        dangling_hit = (d_old <= dist_thresh and d_new > d_old + 8.0)
+                        if (reattach_flag and reattach_hit) or (not reattach_flag and dangling_hit):
                             reattached = False
                             if reattach_flag and cid and cid not in protected:
                                 cspan = find_element_span(current, cid)
@@ -1581,22 +1606,22 @@ def apply_svg_patch(
             if orient in ("v", "vertical"):
                 my = re.search(r'(?<=\s)y=(["\'])([^"\']*)\1', open_tag)
                 mh = re.search(r'(?<=\s)height=(["\'])([^"\']*)\1', open_tag)
-                if not my or not mh:
+                if not mh:
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                        "reason": "missing_rect_geom: <rect> lacks y or height attribute",
+                        "reason": "missing_rect_geom: <rect> lacks height attribute",
                     })
                     continue
-                my_u = _unit_re.match(my.group(2))
                 mh_u = _unit_re.match(mh.group(2))
-                if not my_u or not mh_u:
+                my_u = _unit_re.match(my.group(2)) if my else None
+                if not mh_u or (my is not None and not my_u):
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
                         "reason": "non_numeric_rect_geom: cannot parse y/height",
                     })
                     continue
-                y_old, u_y = float(my_u.group(1)), my_u.group(2)
                 h_old, u_h = float(mh_u.group(1)), mh_u.group(2)
+                y_old, u_y = (float(my_u.group(1)), my_u.group(2)) if my_u is not None else (0.0, u_h)
                 if u_y.lower() != u_h.lower():
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
@@ -1609,7 +1634,7 @@ def apply_svg_patch(
                         "reason": f"non_positive_bar_height: height={h_old}",
                     })
                     continue
-                if min(abs(y_old - base_v), abs((y_old + h_old) - base_v)) > max(8.0, 0.5 * h_old):
+                if min(abs(y_old - base_v), abs((y_old + h_old) - base_v)) > max(4.0, min(12.0, 0.15 * h_old)):
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
                         "reason": f"baseline_detached: baseline={base_v} must be SVG y-coord near top ({y_old}) or bottom ({y_old + h_old}), not data-zero",
@@ -1628,22 +1653,22 @@ def apply_svg_patch(
             else:
                 mx = re.search(r'(?<=\s)x=(["\'])([^"\']*)\1', open_tag)
                 mw = re.search(r'(?<=\s)width=(["\'])([^"\']*)\1', open_tag)
-                if not mx or not mw:
+                if not mw:
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                        "reason": "missing_rect_geom: <rect> lacks x or width attribute",
+                        "reason": "missing_rect_geom: <rect> lacks width attribute",
                     })
                     continue
-                mx_u = _unit_re.match(mx.group(2))
                 mw_u = _unit_re.match(mw.group(2))
-                if not mx_u or not mw_u:
+                mx_u = _unit_re.match(mx.group(2)) if mx else None
+                if not mw_u or (mx is not None and not mx_u):
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
                         "reason": "non_numeric_rect_geom: cannot parse x/width",
                     })
                     continue
-                x_old, u_x = float(mx_u.group(1)), mx_u.group(2)
                 w_old, u_w = float(mw_u.group(1)), mw_u.group(2)
+                x_old, u_x = (float(mx_u.group(1)), mx_u.group(2)) if mx_u is not None else (0.0, u_w)
                 if u_x.lower() != u_w.lower():
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
@@ -1656,7 +1681,7 @@ def apply_svg_patch(
                         "reason": f"non_positive_bar_width: width={w_old}",
                     })
                     continue
-                if min(abs(x_old - base_v), abs((x_old + w_old) - base_v)) > max(8.0, 0.5 * w_old):
+                if min(abs(x_old - base_v), abs((x_old + w_old) - base_v)) > max(4.0, min(12.0, 0.15 * w_old)):
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
                         "reason": f"baseline_detached: baseline={base_v} must be SVG x-coord near left ({x_old}) or right ({x_old + w_old}), not data-zero",

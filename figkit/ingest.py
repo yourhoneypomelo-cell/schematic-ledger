@@ -23,7 +23,7 @@ from typing import Any, Optional
 from .contract import CaseContract, load_case_contract, write_result_json
 from .ledger import write_starter
 
-_ABBREVS = ("Fig.", "Figs.", "Ref.", "Refs.", "e.g.", "i.e.", "et al.", "vs.", "adj.", "ca.", "No.", "Vol.")
+_ABBREVS = ("Fig.", "Figs.", "Supp.", "Ref.", "Refs.", "e.g.", "i.e.", "et al.", "vs.", "adj.", "ca.", "No.", "Vol.")
 
 _STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this", "not", "into", "over", "each",
@@ -132,9 +132,32 @@ def split_sentences(text: str) -> list[str]:
         r"(?:(?<=[.!?])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])|(?<=[。！？])\s*)",
         masked,
     )
+    # Re-attach standalone caption headers (e.g. "Figure 1.", "Fig. 3a.", "Figs. 1-2.", "Supp. Fig. 1.", "图 1.")
+    # plus chained single-letter subpanel markers ("A.") to their following title/body sentence.
+    _cap_hdr_only_re = re.compile(
+        r"^(?:(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:figs?(?:ure)?\.?|scheme)\s*s?\d+(?:\s*[–\-]\s*s?\d+)?(?:[a-z](?:\s*[,–\-]\s*[a-z])*)?|(?:补充|附)?图\s*s?\d+(?:[a-z](?:\s*[,–\-]\s*[a-z])*)?)\.$",
+        re.IGNORECASE,
+    )
+    _subpanel_tok_re = re.compile(r"^[A-Za-z]\.$")
+    merged_parts: list[str] = []
+    i_p = 0
+    while i_p < len(parts):
+        cur_p = parts[i_p].replace("<D>", ".").strip()
+        if _cap_hdr_only_re.match(cur_p) and (i_p + 1) < len(parts):
+            i_p += 1
+            acc = cur_p
+            while i_p < len(parts):
+                nxt_p = parts[i_p].replace("<D>", ".").strip()
+                acc = f"{acc} {nxt_p}".strip()
+                i_p += 1
+                if not _subpanel_tok_re.match(nxt_p):
+                    break
+            merged_parts.append(acc)
+            continue
+        merged_parts.append(cur_p)
+        i_p += 1
     out: list[str] = []
-    for p in parts:
-        ps = p.replace("<D>", ".").strip()
+    for ps in merged_parts:
         min_len = 5 if re.search(r"[\u4e00-\u9fff]", ps) else 12
         if len(ps) >= min_len:
             out.append(ps)
@@ -478,25 +501,9 @@ def _detect_figure_bbox(
     non_margin = [r for r in raw_rects if r[3] >= 36.0 and r[1] <= ph - 36.0]
     g_rects = non_margin if non_margin else raw_rects
 
-    # Cluster graphic rects into vertical bands (24 pt merge gap)
-    g_rects.sort(key=lambda r: (r[1], r[0]))
-    bands: list[list[float]] = []
-    for x0, y0, x1, y1 in g_rects:
-        if bands and y0 <= bands[-1][3] + 24.0:
-            b = bands[-1]
-            b[0] = min(b[0], x0)
-            b[1] = min(b[1], y0)
-            b[2] = max(b[2], x1)
-            b[3] = max(b[3], y1)
-        else:
-            bands.append([x0, y0, x1, y1])
-
-    valid_bands = [b for b in bands if (b[2] - b[0]) >= 40.0 and (b[3] - b[1]) >= 40.0]
-    if not valid_bands:
-        return None
-
     text_blocks: list[tuple[float, float, float, float, str]] = []
     cap_blocks: list[tuple[float, float, float, float, str, bool]] = []
+    body_prose_blocks: list[tuple[float, float, float, float]] = []
     try:
         for blk in page.get_text("blocks") or []:
             if len(blk) >= 7 and blk[6] == 0:
@@ -505,11 +512,53 @@ def _detect_figure_bbox(
                 if not btxt:
                     continue
                 text_blocks.append((bx0, by0, bx1, by1, btxt))
-                if _CAPTION_RE.search(btxt) or _RAW_CAP_LINE_RE.search(btxt):
+                is_cb = bool(_CAPTION_RE.search(btxt) or _RAW_CAP_LINE_RE.search(btxt))
+                if is_cb:
                     hit_target = bool(fig_re is not None and fig_re.search(btxt))
                     cap_blocks.append((bx0, by0, bx1, by1, btxt, hit_target))
+                elif len(btxt) >= 120 and (bx1 - bx0) >= 0.35 * pw:
+                    body_prose_blocks.append((bx0, by0, bx1, by1))
     except Exception:
         pass
+
+    # Cluster graphic rects into vertical bands (24 pt tight merge, then prose-aware <= 60 pt multi-panel merge)
+    g_rects.sort(key=lambda r: (r[1], r[0]))
+    raw_bands: list[list[float]] = []
+    for x0, y0, x1, y1 in g_rects:
+        if raw_bands and y0 <= raw_bands[-1][3] + 24.0:
+            b = raw_bands[-1]
+            b[0] = min(b[0], x0)
+            b[1] = min(b[1], y0)
+            b[2] = max(b[2], x1)
+            b[3] = max(b[3], y1)
+        else:
+            raw_bands.append([x0, y0, x1, y1])
+
+    bands: list[list[float]] = []
+    for rb in raw_bands:
+        if bands and (rb[1] - bands[-1][3]) <= 60.0:
+            prev_b = bands[-1]
+            prev_margin_thin = (prev_b[1] < 36.0 and (prev_b[3] - prev_b[1]) < 32.0)
+            rb_margin_thin = (rb[3] > ph - 36.0 and (rb[3] - rb[1]) < 32.0)
+            prose_between = any(
+                (py1 > prev_b[3] + 2.0 and py0 < rb[1] - 2.0)
+                for _px0, py0, _px1, py1 in body_prose_blocks
+            )
+            cap_between = any(
+                (cy1 > prev_b[3] + 2.0 and cy0 < rb[1] - 2.0)
+                for _cx0, cy0, _cx1, cy1, _, _ in cap_blocks
+            )
+            if not prev_margin_thin and not rb_margin_thin and not prose_between and not cap_between:
+                prev_b[0] = min(prev_b[0], rb[0])
+                prev_b[1] = min(prev_b[1], rb[1])
+                prev_b[2] = max(prev_b[2], rb[2])
+                prev_b[3] = max(prev_b[3], rb[3])
+                continue
+        bands.append(list(rb))
+
+    valid_bands = [b for b in bands if (b[2] - b[0]) >= 40.0 and (b[3] - b[1]) >= 40.0]
+    if not valid_bands:
+        return None
 
     target_caps = [c for c in cap_blocks if c[5]] or cap_blocks
     cap_spans = {(round(c[0], 1), round(c[1], 1), round(c[2], 1), round(c[3], 1)) for c in cap_blocks}
@@ -1508,8 +1557,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
-            # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text
+            # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text & shape geom
             inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in (svg_inv.get("texts") or [])}
+            inv_shape_map = {str(s.get("id") or ""): s for s in (svg_inv.get("shapes") or []) if s.get("id")}
             req_eds = wo.get("required_edits")
             if isinstance(req_eds, list) and req_eds:
                 p_lines.append("# Workorder required_edits stubs (verify values & uncomment or edit):")
@@ -1528,8 +1578,18 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     if eid and op_s in ("swap-marker", "swap_marker", "flip-marker", "reverse-arrow", "reverse_arrow"):
                         p_lines.append(f"#   swap-marker {eid} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("rebar", "rescale-bar", "rescale_bar", "resize-bar", "resize_bar", "scale-bar", "scale_bar"):
-                        b0 = item["baseline"] if item.get("baseline") is not None else 0
-                        ori = item.get("orientation") or item.get("orient") or "v"
+                        ori = str(item.get("orientation") or item.get("orient") or "v").strip().lower()
+                        if item.get("baseline") is not None:
+                            b0: Any = item["baseline"]
+                        else:
+                            sh_info = inv_shape_map.get(eid)
+                            if isinstance(sh_info, dict) and sh_info.get("tag") == "rect":
+                                if ori in ("h", "horizontal"):
+                                    b0 = round(float(sh_info.get("x", 0.0)), 2)
+                                else:
+                                    b0 = round(float(sh_info.get("y", 0.0)) + float(sh_info.get("h", 0.0)), 2)
+                            else:
+                                b0 = "<svg_baseline_xy>"
                         ov_rb = old_v if (old_v is not None and str(old_v) != "") else 1
                         nv_rb = new_v if new_v is not None else 1
                         p_lines.append(f"#   rebar {eid} baseline={b0} old={ov_rb} new={nv_rb} orientation={ori} @W:/required_edits/{r_i}")
@@ -1540,10 +1600,14 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f"#   move  {eid} dx={dx_v} dy={dy_v}{ra} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("remove", "delete", "drop"):
                         p_lines.append(f"#   remove {eid} @W:/required_edits/{r_i}")
-                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color")):
+                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color", "font-family", "font_family")):
                         pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
                         nv = new_v if new_v is not None else (item[pk] if item.get(pk) is not None else "")
-                        p_lines.append(f"#   style {eid} {pk}={_esc_stub(nv)} @W:/required_edits/{r_i}")
+                        nv_s = _esc_stub(nv)
+                        if not nv_s or re.search(r"[\s(),;'\"]", str(nv)):
+                            p_lines.append(f'#   style {eid} {pk}="{nv_s}" @W:/required_edits/{r_i}')
+                        else:
+                            p_lines.append(f"#   style {eid} {pk}={nv_s} @W:/required_edits/{r_i}")
                     elif eid and (op_s in ("attr", "set_attr") or (prop_s and prop_s not in ("text", "label"))):
                         ak = prop_s or str(item.get("name") or "data-value")
                         nv_esc = _esc_stub(new_v if new_v is not None else "")
@@ -1694,7 +1758,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         try:
                             st_name = stem_map[rel]
                             page_obj = doc_p[pno - 1]
-                            pix = page_obj.get_pixmap(dpi=150)
+                            p_max_pt = max(float(page_obj.rect.width), float(page_obj.rect.height), 1.0)
+                            page_dpi = min(150, max(36, int((2800.0 * 72.0) / p_max_pt)))
+                            pix = page_obj.get_pixmap(dpi=page_dpi)
                             out_png = sp_dir / f"{st_name}_p{pno}.png"
                             pix.save(str(out_png))
                             ent: dict[str, Any] = {
@@ -1707,7 +1773,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                                 if bbox is not None:
                                     bw = max(1.0, bbox[2] - bbox[0])
                                     bh = max(1.0, bbox[3] - bbox[1])
-                                    crop_dpi = min(200, max(100, int((4000.0 * 72.0) / max(bw, bh))))
+                                    crop_dpi = min(200, max(36, int((3600.0 * 72.0) / max(bw, bh))))
                                     cpix = page_obj.get_pixmap(clip=fitz.Rect(*bbox), dpi=crop_dpi)
                                     crop_png = sp_dir / f"{st_name}_p{pno}_crop.png"
                                     cpix.save(str(crop_png))
@@ -1879,7 +1945,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         sp_cmp_parts = []
         for ent in source_page_entries[:3]:
             if ent.get("crop_png"):
-                sp_cmp_parts.append(f"{ent['crop_png']} box_display_pt={ent['box_display_pt']}")
+                sp_cmp_parts.append(f"{ent['page_png']} (crop: {ent['crop_png']} box_display_pt={ent['box_display_pt']})")
             else:
                 sp_cmp_parts.append(ent["page_png"])
         more_sp = f" (+{len(source_page_entries) - 3} in brief_full.md)" if len(source_page_entries) > 3 else ""
@@ -1892,12 +1958,13 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         full_lines.extend(t_all[:120])
         compact_lines.extend(["", "## Task (`task.md`)"])
         t_lim = 12 if has_req_elems else 40
+        t_cap_b = 1000 if has_req_elems else 1800
         t_bytes = 0
         t_shown = 0
         for tln in t_all[:t_lim]:
             clipped = tln[:180] + ("..." if len(tln) > 180 else "")
             cb = len((clipped + "\n").encode("utf-8"))
-            if t_bytes + cb > 2600:
+            if t_bytes + cb > t_cap_b:
                 break
             compact_lines.append(clipped)
             t_bytes += cb
@@ -1909,10 +1976,22 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     compact_lines.extend(["", "## Work Order Requirements"])
     _reqs_raw = wo.get("required_elements")
     reqs_all = _reqs_raw if isinstance(_reqs_raw, list) else []
+    req_bytes = 0
+    req_shown = 0
     for idx_r, req in enumerate(reqs_all, 1):
         full_lines.append(f"{idx_r}. {req}")
+    for idx_r, req in enumerate(reqs_all, 1):
         rs = str(req)
-        compact_lines.append(f"{idx_r}. {rs[:140]}" + ("..." if len(rs) > 140 else ""))
+        r_ln = f"{idx_r}. {rs[:140]}" + ("..." if len(rs) > 140 else "")
+        rb = len((r_ln + "\n").encode("utf-8"))
+        if req_bytes + rb <= 1600 or req_shown < 6:
+            compact_lines.append(r_ln)
+            req_bytes += rb
+            req_shown += 1
+        else:
+            break
+    if len(reqs_all) > req_shown:
+        compact_lines.append(f"*(+{len(reqs_all) - req_shown} more required_elements in brief_full.md)*")
     if wo.get("edit_request"):
         er_raw = wo["edit_request"]
         er_json = json.dumps(er_raw, ensure_ascii=False)

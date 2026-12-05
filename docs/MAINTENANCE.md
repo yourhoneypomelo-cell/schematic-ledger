@@ -2,7 +2,7 @@
 
 ## Package Structure
 
-- `fig.py`: CLI entry point (`scan`, `find`, `build`, `svg`, `patch`, `audit`, `check`, `selftest`), elapsed-time guidance, and output line caps.
+- `fig.py`: CLI entry point (`scan`, `find`, `build`, `svg`, `patch`, `check`, `selftest`), elapsed-time guidance, and output line caps.
 - `figkit/`: 14 single-purpose pure-Python-core modules (`contract`, `ingest`, `evidence`, `ledger`, `layout`, `icons`, `data`, `svgout`, `svgin`, `patch`, `export`, `measure`, `report`, `selfcheck`).
 - `presets/`: live-wired declarative JSON configurations (`journals.json`, `palettes.json`, `grammar.json`, `lexicon.json`).
 - `templates/`: 5 ready-to-edit starters for mechanism, workflow, structure, chart, and SVG patch tasks.

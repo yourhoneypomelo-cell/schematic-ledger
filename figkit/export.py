@@ -1165,12 +1165,14 @@ def _export_matplotlib(
                 )
 
         # 4. Data panels (open-canvas CNS styling across all 6 chart types)
+        panel_upper_mp = bool(getattr(layout, "panel_label_upper", False))
         if bound_panels:
             from .data import _format_num, _heatmap_color, _linear_ols, _parse_float, _quantile, _resolve_col_selector, _split_col_list
             _mpl_markers = ("o", "s", "D", "^")
             for bp in bound_panels:
                 pr = bp.panel.rect
-                ax.text(pr.x + 2, pr.y + 12, f"{bp.panel.letter}",
+                disp_p_ltr = bp.panel.letter.upper() if panel_upper_mp else bp.panel.letter
+                ax.text(pr.x + 2, pr.y + 12, f"{disp_p_ltr}",
                         fontsize=max(6.0, 10.5 * fs), fontweight="bold", color="#000000", ha="left", va="center", zorder=4)
                 ax.text(pr.x + 16, pr.y + 12, f"{bp.panel.title}",
                         fontsize=max(5.5, 8.2 * fs), fontweight="bold", color="#111827", ha="left", va="center", zorder=4)
@@ -1402,11 +1404,19 @@ def _export_matplotlib(
                                     ax.plot([ex - 2.8, ex + 2.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.65 * fs, zorder=6)
                                     ax.plot([ex - 2.8, ex + 2.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.65 * fs, zorder=6)
 
-        # 5. Title, open legend strip, caption
+        # 5. Title, panel letter a, open legend strip, caption
         if layout.title_rect and layout.title_lines:
             ax.text(
                 layout.title_rect.x, layout.title_rect.cy, "\n".join(layout.title_lines),
                 fontsize=max(6.0, layout.title_font_size * fs), fontweight="bold", color="#000000",
+                ha="left", va="center", zorder=10,
+            )
+        if layout.schematic_letter:
+            sr = layout.schematic_rect
+            disp_s_ltr = layout.schematic_letter.upper() if panel_upper_mp else layout.schematic_letter
+            ax.text(
+                sr.x + 2, sr.y + 12, disp_s_ltr,
+                fontsize=max(6.0, 10.5 * fs), fontweight="bold", color="#000000",
                 ha="left", va="center", zorder=10,
             )
         if layout.legend_rect and layout.legend_items:
@@ -1659,12 +1669,84 @@ def export_figure(
         h_mm = round(w_mm * (nat_h / nat_w), 2)
     bundle = ExportBundle()
 
-    png_target = (out_dir / f"{stem}.png") if "png" in req_fmts else None
-    pdf_target = (out_dir / f"{stem}.pdf") if "pdf" in req_fmts else None
+    want_png = "png" in req_fmts
+    want_pdf = "pdf" in req_fmts
+    extra_fmts = [f for f in req_fmts if f in ("tiff", "tif", "eps")]
+    want_tiff = any(f in ("tiff", "tif") for f in extra_fmts)
+    want_eps = "eps" in extra_fmts
+    ephemeral_paths: list[Path] = []
+    if want_png:
+        png_target: Optional[Path] = out_dir / f"{stem}.png"
+    elif want_tiff:
+        png_target = out_dir / f".{stem}.tmp_for_tiff.png"
+        ephemeral_paths.append(png_target)
+    else:
+        png_target = None
+    if want_pdf:
+        pdf_target: Optional[Path] = out_dir / f"{stem}.pdf"
+    elif want_eps:
+        pdf_target = out_dir / f".{stem}.tmp_for_eps.pdf"
+        ephemeral_paths.append(pdf_target)
+    else:
+        pdf_target = None
     attempts_png: list[str] = []
     attempts_pdf: list[str] = []
     png_done: Optional[ExportItem] = None
     pdf_done: Optional[ExportItem] = None
+
+    def _derive_tiff_from_png(src_item: Optional[ExportItem], dest: Path) -> Optional[ExportItem]:
+        if src_item is None or src_item.path is None or not src_item.path.is_file():
+            return None
+        try:
+            from PIL import Image  # type: ignore
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with Image.open(src_item.path) as im:
+                im.convert("RGB").save(dest, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
+            if dest.is_file() and dest.stat().st_size > 8:
+                hdr = dest.read_bytes()[:4]
+                if hdr in (b"II*\x00", b"MM\x00*"):
+                    rt = f"{src_item.route}+pillow"
+                    return ExportItem(dest.suffix.lstrip(".").lower(), dest, True, rt, src_item.route_version, src_item.degraded, "", [f"{rt}:ok"])
+        except Exception:
+            pass
+        if dest.is_file():
+            try:
+                dest.unlink()
+            except Exception:
+                pass
+        return None
+
+    def _derive_eps_from_pdf(src_item: Optional[ExportItem], dest: Path) -> Optional[ExportItem]:
+        if src_item is None or src_item.path is None or not src_item.path.is_file():
+            return None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cmds: list[tuple[str, list[str]]] = []
+        pdftops = shutil.which("pdftops")
+        if pdftops:
+            cmds.append(("pdftops", [pdftops, "-eps", str(src_item.path), str(dest)]))
+        gs = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
+        if gs:
+            cmds.append(("gs", [gs, "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=eps2write", f"-sOutputFile={dest}", str(src_item.path)]))
+        ink = shutil.which("inkscape")
+        if ink:
+            cmds.append(("inkscape", [ink, str(src_item.path), "--export-type=eps", f"--export-filename={dest}"]))
+        for tool_name, cmd in cmds:
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35, check=False)
+                if dest.is_file() and dest.stat().st_size > 16:
+                    hdr = dest.read_bytes()[:16]
+                    if b"%!PS-Adobe" in hdr:
+                        rt = f"{src_item.route}+{tool_name}"
+                        return ExportItem("eps", dest, True, rt, src_item.route_version, src_item.degraded, "", [f"{rt}:ok"])
+            except Exception:
+                pass
+            if dest.is_file():
+                try:
+                    dest.unlink()
+                except Exception:
+                    pass
+        return None
 
     def _validate_png(path: Path) -> bool:
         m = measure_png(path, layout=layout, expected_width_mm=w_mm, expected_height_mm=h_mm, target_dpi=dpi)
@@ -1683,194 +1765,203 @@ def export_figure(
         return True
 
     # Route 1: Chromium (Playwright) - handles PNG, vector PDF, AND VE5 DOM audit in ONE browser launch
-    if "chromium" not in disabled and (png_target or pdf_target):
-        res_chr = _export_chromium(
-            svg_path, png_target, pdf_target, w_mm, h_mm, dpi,
-            collect_dom=collect_dom, edited_ids=edited_ids,
-        )
-        p_ok, d_ok, ver, err = res_chr[:4]
-        dom_aud = res_chr[4] if len(res_chr) >= 5 else None
-        if dom_aud is not None:
-            bundle.dom_audit = dom_aud
-        if png_target:
-            if p_ok and _validate_png(png_target):
-                attempts_png.append(f"chromium({ver}):ok")
-                png_done = ExportItem("png", png_target, True, "chromium", ver, False, "", list(attempts_png))
-            else:
-                attempts_png.append(f"chromium:{err or 'validation_failed'}")
-                if png_target.is_file():
-                    png_target.unlink()
-        if pdf_target:
-            if d_ok and _validate_pdf(pdf_target, require_embedded=True):
-                attempts_pdf.append(f"chromium({ver}):ok")
-                pdf_done = ExportItem("pdf", pdf_target, True, "chromium", ver, False, "", list(attempts_pdf))
-            else:
-                attempts_pdf.append(f"chromium:{err or 'pdf_validation_failed'}")
-                if pdf_target.is_file():
-                    pdf_target.unlink()
-
-    # Route 1b: System Chromium/Chrome CLI fallback when Playwright failed/absent
-    if (
-        "chromium" not in disabled
-        and "chromium_cli" not in disabled
-        and ((png_target and not png_done) or (pdf_target and not pdf_done))
-    ):
-        need_p = png_target if (png_target and not png_done) else None
-        need_d = pdf_target if (pdf_target and not pdf_done) else None
-        p_ok, d_ok, ver, err = _export_chromium_cli(svg_path, need_p, need_d, w_mm, h_mm, dpi)
-        if need_p:
-            if p_ok and _validate_png(need_p):
-                attempts_png.append(f"chromium_cli({ver}):ok")
-                png_done = ExportItem("png", need_p, True, "chromium_cli", ver, False, "", list(attempts_png))
-            elif err != "chromium_cli_not_found":
-                attempts_png.append(f"chromium_cli:{err or 'validation_failed'}")
-                if need_p.is_file():
-                    need_p.unlink()
-        if need_d:
-            if d_ok and _validate_pdf(need_d, require_embedded=True):
-                attempts_pdf.append(f"chromium_cli({ver}):ok")
-                pdf_done = ExportItem("pdf", need_d, True, "chromium_cli", ver, False, "", list(attempts_pdf))
-            elif err != "chromium_cli_not_found":
-                attempts_pdf.append(f"chromium_cli:{err or 'pdf_validation_failed'}")
-                if need_d.is_file():
-                    need_d.unlink()
-
-    # Route 2: PyMuPDF (fitz)
-    if "pymupdf" not in disabled and ((png_target and not png_done) or (pdf_target and not pdf_done)):
-        need_p = png_target if (png_target and not png_done) else None
-        need_d = pdf_target if (pdf_target and not pdf_done) else None
-        p_ok, d_ok, ver, err = _export_pymupdf(svg_path, need_p, need_d, w_mm, h_mm, dpi)
-        if need_p:
-            if p_ok and _validate_png(need_p):
-                attempts_png.append(f"pymupdf({ver}):ok")
-                png_done = ExportItem("png", need_p, True, "pymupdf", ver, False, "", list(attempts_png))
-            else:
-                attempts_png.append(f"pymupdf:{err or 'validation_failed'}")
-                if need_p.is_file():
-                    need_p.unlink()
-        if need_d:
-            # Accept PyMuPDF PDF only if embedded fonts & selectable text pass; otherwise let matplotlib try
-            strict_ok = d_ok and _validate_pdf(need_d, require_embedded=True)
-            if strict_ok:
-                attempts_pdf.append(f"pymupdf({ver}):ok")
-                pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
-            elif d_ok and _validate_pdf(need_d, require_embedded=False) and (layout is None or "matplotlib" in disabled):
-                attempts_pdf.append(f"pymupdf({ver}):ok_no_embed_fallback")
-                pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
-            else:
-                attempts_pdf.append(f"pymupdf:{err or 'pdf_font_or_text_check_failed'}")
-                if need_d.is_file():
-                    need_d.unlink()
-
-    # Route 2b: CairoSVG / rsvg-convert full-SVG fallback when Chromium & PyMuPDF failed/disabled
-    if "svg_tools" not in disabled and ((png_target and not png_done) or (pdf_target and not pdf_done)):
-        need_p = png_target if (png_target and not png_done) else None
-        need_d = pdf_target if (pdf_target and not pdf_done) else None
-        p_ok, d_ok, ver, err = _export_svg_vector_tools(svg_path, need_p, need_d, w_mm, h_mm, dpi)
-        if need_p and p_ok:
-            if _validate_png(need_p):
-                attempts_png.append(f"{ver}:ok")
-                png_done = ExportItem("png", need_p, True, ver.split("-")[0], ver, False, "", list(attempts_png))
-            else:
-                attempts_png.append(f"{ver}:validation_failed")
-                if need_p.is_file():
-                    need_p.unlink()
-        if need_d and d_ok:
-            if _validate_pdf(need_d, require_embedded=True):
-                attempts_pdf.append(f"{ver}:ok")
-                pdf_done = ExportItem("pdf", need_d, True, ver.split("-")[0], ver, False, "", list(attempts_pdf))
-            else:
-                attempts_pdf.append(f"{ver}:pdf_validation_failed")
-                if need_d.is_file():
-                    need_d.unlink()
-
-    # Route 3: matplotlib (direct vector drawing from FigureLayout; also handles TIFF & EPS)
-    extra_fmts = [f for f in req_fmts if f in ("tiff", "tif", "eps")]
-    if "matplotlib" not in disabled and layout is not None:
-        mpl_targets: dict[str, Path] = {}
-        if png_target and not png_done:
-            mpl_targets["png"] = png_target
-        if pdf_target and not pdf_done:
-            mpl_targets["pdf"] = pdf_target
-        for ef in extra_fmts:
-            mpl_targets[ef] = out_dir / f"{stem}.{ef}"
-        if mpl_targets:
-            res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
-            if "png" in mpl_targets:
-                if res_map.get("png") and _validate_png(mpl_targets["png"]):
-                    attempts_png.append(f"matplotlib({ver}):ok")
-                    png_done = ExportItem("png", mpl_targets["png"], True, "matplotlib", ver, False, "", list(attempts_png))
+    try:
+        if "chromium" not in disabled and (png_target or pdf_target):
+            res_chr = _export_chromium(
+                svg_path, png_target, pdf_target, w_mm, h_mm, dpi,
+                collect_dom=collect_dom, edited_ids=edited_ids,
+            )
+            p_ok, d_ok, ver, err = res_chr[:4]
+            dom_aud = res_chr[4] if len(res_chr) >= 5 else None
+            if dom_aud is not None:
+                bundle.dom_audit = dom_aud
+            if png_target:
+                if p_ok and _validate_png(png_target):
+                    attempts_png.append(f"chromium({ver}):ok")
+                    png_done = ExportItem("png", png_target, True, "chromium", ver, False, "", list(attempts_png))
                 else:
-                    attempts_png.append(f"matplotlib:{err or 'validation_failed'}")
-                    if mpl_targets["png"].is_file():
-                        mpl_targets["png"].unlink()
-            if "pdf" in mpl_targets:
-                if res_map.get("pdf") and _validate_pdf(mpl_targets["pdf"], require_embedded=True):
-                    attempts_pdf.append(f"matplotlib({ver}):ok")
-                    pdf_done = ExportItem("pdf", mpl_targets["pdf"], True, "matplotlib", ver, False, "", list(attempts_pdf))
+                    attempts_png.append(f"chromium:{err or 'validation_failed'}")
+                    if png_target.is_file():
+                        png_target.unlink()
+            if pdf_target:
+                if d_ok and _validate_pdf(pdf_target, require_embedded=True):
+                    attempts_pdf.append(f"chromium({ver}):ok")
+                    pdf_done = ExportItem("pdf", pdf_target, True, "chromium", ver, False, "", list(attempts_pdf))
                 else:
-                    attempts_pdf.append(f"matplotlib:{err or 'validation_failed'}")
-                    if mpl_targets["pdf"].is_file():
-                        mpl_targets["pdf"].unlink()
-            for ef in extra_fmts:
-                ok_ef = bool(res_map.get(ef))
-                bundle.items[ef] = ExportItem(
-                    ef, mpl_targets[ef] if ok_ef else None, ok_ef,
-                    "matplotlib" if ok_ef else "none", ver if ok_ef else "",
-                    False, "" if ok_ef else (err or "matplotlib_failed"),
-                    [f"matplotlib:{'ok' if ok_ef else 'fail'}"],
-                )
-    else:
+                    attempts_pdf.append(f"chromium:{err or 'pdf_validation_failed'}")
+                    if pdf_target.is_file():
+                        pdf_target.unlink()
+
+        # Route 1b: System Chromium/Chrome CLI fallback when Playwright failed/absent
+        if (
+            "chromium" not in disabled
+            and "chromium_cli" not in disabled
+            and ((png_target and not png_done) or (pdf_target and not pdf_done))
+        ):
+            need_p = png_target if (png_target and not png_done) else None
+            need_d = pdf_target if (pdf_target and not pdf_done) else None
+            p_ok, d_ok, ver, err = _export_chromium_cli(svg_path, need_p, need_d, w_mm, h_mm, dpi)
+            if need_p:
+                if p_ok and _validate_png(need_p):
+                    attempts_png.append(f"chromium_cli({ver}):ok")
+                    png_done = ExportItem("png", need_p, True, "chromium_cli", ver, False, "", list(attempts_png))
+                elif err != "chromium_cli_not_found":
+                    attempts_png.append(f"chromium_cli:{err or 'validation_failed'}")
+                    if need_p.is_file():
+                        need_p.unlink()
+            if need_d:
+                if d_ok and _validate_pdf(need_d, require_embedded=True):
+                    attempts_pdf.append(f"chromium_cli({ver}):ok")
+                    pdf_done = ExportItem("pdf", need_d, True, "chromium_cli", ver, False, "", list(attempts_pdf))
+                elif err != "chromium_cli_not_found":
+                    attempts_pdf.append(f"chromium_cli:{err or 'pdf_validation_failed'}")
+                    if need_d.is_file():
+                        need_d.unlink()
+
+        # Route 2: PyMuPDF (fitz)
+        if "pymupdf" not in disabled and ((png_target and not png_done) or (pdf_target and not pdf_done)):
+            need_p = png_target if (png_target and not png_done) else None
+            need_d = pdf_target if (pdf_target and not pdf_done) else None
+            p_ok, d_ok, ver, err = _export_pymupdf(svg_path, need_p, need_d, w_mm, h_mm, dpi)
+            if need_p:
+                if p_ok and _validate_png(need_p):
+                    attempts_png.append(f"pymupdf({ver}):ok")
+                    png_done = ExportItem("png", need_p, True, "pymupdf", ver, False, "", list(attempts_png))
+                else:
+                    attempts_png.append(f"pymupdf:{err or 'validation_failed'}")
+                    if need_p.is_file():
+                        need_p.unlink()
+            if need_d:
+                # Accept PyMuPDF PDF only if embedded fonts & selectable text pass; otherwise let matplotlib try
+                strict_ok = d_ok and _validate_pdf(need_d, require_embedded=True)
+                if strict_ok:
+                    attempts_pdf.append(f"pymupdf({ver}):ok")
+                    pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
+                elif d_ok and _validate_pdf(need_d, require_embedded=False) and (layout is None or "matplotlib" in disabled):
+                    attempts_pdf.append(f"pymupdf({ver}):ok_no_embed_fallback")
+                    pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
+                else:
+                    attempts_pdf.append(f"pymupdf:{err or 'pdf_font_or_text_check_failed'}")
+                    if need_d.is_file():
+                        need_d.unlink()
+
+        # Route 2b: CairoSVG / rsvg-convert full-SVG fallback when Chromium & PyMuPDF failed/disabled
+        if "svg_tools" not in disabled and ((png_target and not png_done) or (pdf_target and not pdf_done)):
+            need_p = png_target if (png_target and not png_done) else None
+            need_d = pdf_target if (pdf_target and not pdf_done) else None
+            p_ok, d_ok, ver, err = _export_svg_vector_tools(svg_path, need_p, need_d, w_mm, h_mm, dpi)
+            if need_p and p_ok:
+                if _validate_png(need_p):
+                    attempts_png.append(f"{ver}:ok")
+                    png_done = ExportItem("png", need_p, True, ver.split("-")[0], ver, False, "", list(attempts_png))
+                else:
+                    attempts_png.append(f"{ver}:validation_failed")
+                    if need_p.is_file():
+                        need_p.unlink()
+            if need_d and d_ok:
+                if _validate_pdf(need_d, require_embedded=True):
+                    attempts_pdf.append(f"{ver}:ok")
+                    pdf_done = ExportItem("pdf", need_d, True, ver.split("-")[0], ver, False, "", list(attempts_pdf))
+                else:
+                    attempts_pdf.append(f"{ver}:pdf_validation_failed")
+                    if need_d.is_file():
+                        need_d.unlink()
+
+        # Same-source TIFF/EPS derivation BEFORE matplotlib fallback (preserves Chromium/PyMuPDF typography & vector fidelity!)
         for ef in extra_fmts:
             ef_dest = out_dir / f"{stem}.{ef}"
-            ok_ef = False
-            route_ef = "none"
-            err_ef = "matplotlib disabled or layout unavailable"
-            if ef in ("tiff", "tif") and png_done is not None and png_done.path is not None and png_done.path.is_file():
+            if ef in ("tiff", "tif"):
+                derived = _derive_tiff_from_png(png_done, ef_dest)
+                if derived is not None:
+                    bundle.items[ef] = derived
+            elif ef == "eps":
+                derived = _derive_eps_from_pdf(pdf_done, ef_dest)
+                if derived is not None:
+                    bundle.items[ef] = derived
+
+        # Route 3: matplotlib (direct vector drawing from FigureLayout; last-resort TIFF/EPS only if same-source unavailable)
+        remaining_extra = [ef for ef in extra_fmts if ef not in bundle.items or not bundle.items[ef].ok]
+        if "matplotlib" not in disabled and layout is not None:
+            mpl_targets: dict[str, Path] = {}
+            if png_target and not png_done:
+                mpl_targets["png"] = png_target
+            if pdf_target and not pdf_done:
+                mpl_targets["pdf"] = pdf_target
+            for ef in remaining_extra:
+                mpl_targets[ef] = out_dir / f"{stem}.{ef}"
+            if mpl_targets:
+                res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
+                if "png" in mpl_targets:
+                    if res_map.get("png") and _validate_png(mpl_targets["png"]):
+                        attempts_png.append(f"matplotlib({ver}):ok")
+                        png_done = ExportItem("png", mpl_targets["png"], True, "matplotlib", ver, False, "", list(attempts_png))
+                    else:
+                        attempts_png.append(f"matplotlib:{err or 'validation_failed'}")
+                        if mpl_targets["png"].is_file():
+                            mpl_targets["png"].unlink()
+                if "pdf" in mpl_targets:
+                    if res_map.get("pdf") and _validate_pdf(mpl_targets["pdf"], require_embedded=True):
+                        attempts_pdf.append(f"matplotlib({ver}):ok")
+                        pdf_done = ExportItem("pdf", mpl_targets["pdf"], True, "matplotlib", ver, False, "", list(attempts_pdf))
+                    else:
+                        attempts_pdf.append(f"matplotlib:{err or 'validation_failed'}")
+                        if mpl_targets["pdf"].is_file():
+                            mpl_targets["pdf"].unlink()
+                for ef in remaining_extra:
+                    ok_ef = bool(res_map.get(ef))
+                    bundle.items[ef] = ExportItem(
+                        ef, mpl_targets[ef] if ok_ef else None, ok_ef,
+                        "matplotlib" if ok_ef else "none", ver if ok_ef else "",
+                        False, "" if ok_ef else (err or "matplotlib_failed"),
+                        [f"matplotlib:{'ok' if ok_ef else 'fail'}"],
+                    )
+        else:
+            for ef in remaining_extra:
+                bundle.items[ef] = ExportItem(
+                    ef, None, False, "none", "", False,
+                    "same-source derivation unavailable and matplotlib disabled/no layout",
+                )
+
+        # Route 4: Pure-Python stdlib degraded fallback writers (generated layouts only)
+        if "fallback" not in disabled and layout is not None:
+            if png_target and not png_done:
                 try:
-                    from PIL import Image  # type: ignore
-
-                    with Image.open(png_done.path) as im:
-                        im.convert("RGB").save(ef_dest, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
-                    ok_ef = ef_dest.is_file() and ef_dest.stat().st_size > 0
-                    route_ef = "pillow-from-png" if ok_ef else "none"
-                    err_ef = "" if ok_ef else "pillow_tiff_failed"
+                    _export_fallback_png(layout, png_target, dpi=dpi, w_mm=w_mm, h_mm=h_mm)
+                    attempts_png.append("fallback(stdlib):ok_degraded")
+                    png_done = ExportItem("png", png_target, True, "fallback", "stdlib", True, "", list(attempts_png))
                 except Exception as exc:
-                    err_ef = f"pillow_tiff_error: {exc}"
-            elif ef == "eps" and pdf_done is not None and pdf_done.path is not None and pdf_done.path.is_file():
-                pdftops = shutil.which("pdftops")
-                if pdftops:
-                    try:
-                        subprocess.run(
-                            [pdftops, "-eps", str(pdf_done.path), str(ef_dest)],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-                        )
-                        ok_ef = ef_dest.is_file() and ef_dest.stat().st_size > 0
-                        route_ef = "pdftops" if ok_ef else "none"
-                        err_ef = "" if ok_ef else "pdftops_eps_failed"
-                    except Exception as exc:
-                        err_ef = f"pdftops_eps_error: {exc}"
-            bundle.items[ef] = ExportItem(ef, ef_dest if ok_ef else None, ok_ef, route_ef, "", False, err_ef)
-
-    # Route 4: Pure-Python stdlib degraded fallback writers (generated layouts only)
-    if "fallback" not in disabled and layout is not None:
-        if png_target and not png_done:
-            try:
-                _export_fallback_png(layout, png_target, dpi=dpi, w_mm=w_mm, h_mm=h_mm)
-                attempts_png.append("fallback(stdlib):ok_degraded")
-                png_done = ExportItem("png", png_target, True, "fallback", "stdlib", True, "", list(attempts_png))
-            except Exception as exc:
-                attempts_png.append(f"fallback:{exc}")
-        if pdf_target and not pdf_done:
-            try:
-                _export_fallback_pdf(layout, pdf_target, w_mm=w_mm, h_mm=h_mm)
-                attempts_pdf.append("fallback(stdlib):ok_degraded")
-                pdf_done = ExportItem("pdf", pdf_target, True, "fallback", "stdlib", True, "", list(attempts_pdf))
-            except Exception as exc:
-                attempts_pdf.append(f"fallback:{exc}")
+                    attempts_png.append(f"fallback:{exc}")
+            if pdf_target and not pdf_done:
+                try:
+                    _export_fallback_pdf(layout, pdf_target, w_mm=w_mm, h_mm=h_mm)
+                    attempts_pdf.append("fallback(stdlib):ok_degraded")
+                    pdf_done = ExportItem("pdf", pdf_target, True, "fallback", "stdlib", True, "", list(attempts_pdf))
+                except Exception as exc:
+                    attempts_pdf.append(f"fallback:{exc}")
+            # Second-chance same-source TIFF/EPS if PNG/PDF only materialized in Route 4
+            for ef in extra_fmts:
+                if ef in bundle.items and bundle.items[ef].ok:
+                    continue
+                ef_dest = out_dir / f"{stem}.{ef}"
+                if ef in ("tiff", "tif"):
+                    derived = _derive_tiff_from_png(png_done, ef_dest)
+                    if derived is not None:
+                        bundle.items[ef] = derived
+                elif ef == "eps":
+                    derived = _derive_eps_from_pdf(pdf_done, ef_dest)
+                    if derived is not None:
+                        bundle.items[ef] = derived
+    finally:
+        # Always clean up ephemeral helper PNG/PDF created strictly to derive TIFF/EPS
+        for eph in ephemeral_paths:
+            if eph.is_file():
+                try:
+                    eph.unlink()
+                except Exception:
+                    pass
 
     # Finalize PNG & PDF items and log honest run_failures if any requested export failed
-    if png_target:
+    if want_png:
         if png_done is None:
             png_done = ExportItem("png", None, False, "none", "", False, "all PNG routes failed or disabled", attempts_png)
             bundle.run_failures.append({
@@ -1880,7 +1971,7 @@ def export_figure(
             })
         bundle.items["png"] = png_done
 
-    if pdf_target:
+    if want_pdf:
         if pdf_done is None:
             pdf_done = ExportItem("pdf", None, False, "none", "", False, "all PDF routes failed or disabled", attempts_pdf)
             bundle.run_failures.append({

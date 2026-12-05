@@ -136,6 +136,10 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             cmd = "remove"
         elif cmd == "translate":
             cmd = "move"
+        elif cmd in ("swap_marker", "flip-marker", "flip_marker", "reverse_arrow", "reverse-arrow"):
+            cmd = "swap-marker"
+        elif cmd in ("resize-bar", "resize_bar", "scale-bar", "scale_bar"):
+            cmd = "rebar"
 
         if cmd == "protect":
             pids = [t for t in tokens[1:] if "=" not in t]
@@ -149,7 +153,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             ops.append(PatchOp(idx, "style", tokens[1], {"display": "none"}, [], sources, raw_line))
             continue
 
-        if cmd not in ("set", "style", "attr", "move", "add", "remove"):
+        if cmd not in ("set", "style", "attr", "move", "add", "remove", "swap-marker", "rebar"):
             errors.append(f"L{idx}: unknown patch op {cmd!r}")
             continue
         if len(tokens) < 2:
@@ -379,13 +383,14 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
 _CSS_VISUAL_PROPS = {
     "fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "fill-opacity", "stroke-opacity",
     "font-size", "font-weight", "font-family", "font-style", "display", "visibility", "color",
+    "marker-start", "marker-end", "marker-mid",
 }
 
 
 def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
     """Update CSS property inside `style="..."` (beating `<style>` class rules!) or XML presentation attr."""
     prop_l = prop.strip().lower().replace("_", "-")
-    m_st = re.search(r'(?<=\s)style=(["\'])([^"\']*)\1', open_tag, flags=re.S)
+    m_st = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
     if m_st:
         style_body = m_st.group(2)
         prop_re = re.compile(rf"(^\s*|;\s*)({re.escape(prop_l)}\s*:\s*)([^;]*)", flags=re.I)
@@ -614,6 +619,10 @@ def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
         op_raw = "set_text"
     elif op_raw == "translate":
         op_raw = "move"
+    elif op_raw in ("swap-marker", "swap_marker", "flip-marker", "flip_marker", "reverse_arrow", "reverse-arrow"):
+        op_raw = "swap-marker"
+    elif op_raw in ("rebar", "resize-bar", "resize_bar", "scale-bar", "scale_bar"):
+        op_raw = "rebar"
 
     raw_prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip().lower()
     prop = _norm_css_prop_name(raw_prop)
@@ -677,7 +686,7 @@ def classify_applied_edits(
                 found_k = [_norm_css_prop_name(k) for k in ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color") if item.get(k) is not None]
                 for fk in (found_k or ["*"]):
                     req_slots.append((idx, eid, "style", fk))
-        elif op_raw in ("move", "add", "remove"):
+        elif op_raw in ("move", "add", "remove", "swap-marker", "rebar"):
             req_slots.append((idx, eid, op_raw, "*"))
 
     matched_req_indices: set[int] = set()
@@ -935,12 +944,32 @@ def _shift_connector_endpoint_in_fragment(frag: str, ep_name: str, dx: float, dy
             if not ms:
                 return None
             # Ensure next path command (if present) is not relative l/c/q/h/v (exclude 'e'/'E' in scientific notation!)
-            tail_cmds = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]", d_body[ms.end() :])
+            tail_str = d_body[ms.end() :]
+            tail_cmds = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]", tail_str)
             if tail_cmds and tail_cmds[0].islower():
                 return None
-            nx = _fmt_coord(float(ms.group(2)) + dx)
-            ny = _fmt_coord(float(ms.group(4)) + dy)
-            nd = ms.group(1) + nx + ms.group(3) + ny + d_body[ms.end() :]
+            # Build right-to-left replacements: shift M (x0,y0), plus first outgoing cubic C handle (x1,y1) if immediately followed by C
+            splices: list[tuple[int, int, str]] = [
+                (ms.start(2), ms.end(2), _fmt_coord(float(ms.group(2)) + dx)),
+                (ms.start(4), ms.end(4), _fmt_coord(float(ms.group(4)) + dy)),
+            ]
+            mc = re.match(r"^\s*C", tail_str)
+            if mc:
+                c_start_abs = ms.end() + mc.end()
+                nxt_cmd_m = re.search(r"[MmLlHhVvCcSsQqTtAaZz]", d_body[c_start_abs:])
+                c_seg = d_body[c_start_abs : (c_start_abs + nxt_cmd_m.start()) if nxt_cmd_m else len(d_body)]
+                c_nums = list(re.finditer(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", c_seg))
+                if len(c_nums) >= 6 and len(c_nums) % 6 == 0:
+                    splices.append((c_start_abs + c_nums[0].start(), c_start_abs + c_nums[0].end(), _fmt_coord(float(c_nums[0].group(0)) + dx)))
+                    splices.append((c_start_abs + c_nums[1].start(), c_start_abs + c_nums[1].end(), _fmt_coord(float(c_nums[1].group(0)) + dy)))
+            nd = d_body
+            for st_i, en_i, rep_s in sorted(splices, key=lambda t: t[0], reverse=True):
+                ins = rep_s
+                if st_i > 0 and ins and ins[0] in "0123456789." and nd[st_i - 1] in "0123456789.":
+                    ins = " " + ins
+                if en_i < len(nd) and nd[en_i] == "." and "." not in ins:
+                    ins = ins + " "
+                nd = nd[:st_i] + ins + nd[en_i:]
             return frag[: md.start(2)] + nd + frag[md.end(2) :]
         else:
             if d_body.strip().endswith(("Z", "z")):
@@ -948,18 +977,100 @@ def _shift_connector_endpoint_in_fragment(frag: str, ep_name: str, dx: float, dy
             cmds = list(re.finditer(r"[MmLlHhVvCcSsQqTtAaZz]", d_body))
             if not cmds or cmds[-1].group(0) not in ("M", "L", "C", "S", "Q", "T"):
                 return None
+            last_cmd = cmds[-1].group(0)
             seg = d_body[cmds[-1].end() :]
             num_ms = list(re.finditer(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", seg))
             if len(num_ms) < 2 or len(num_ms) % 2 != 0:
                 return None
-            ix, iy = num_ms[-2], num_ms[-1]
-            nx = _fmt_coord(float(ix.group(0)) + dx)
-            ny = _fmt_coord(float(iy.group(0)) + dy)
-            nseg = seg[: iy.start()] + ny + seg[iy.end() :]
-            nseg = nseg[: ix.start()] + nx + nseg[ix.end() :]
+            # Always shift final endpoint (x,y); for cubic Bezier C/S, also shift arrival control handle (x2,y2) to preserve tangent
+            splices_e: list[tuple[int, int, str]] = [
+                (num_ms[-2].start(), num_ms[-2].end(), _fmt_coord(float(num_ms[-2].group(0)) + dx)),
+                (num_ms[-1].start(), num_ms[-1].end(), _fmt_coord(float(num_ms[-1].group(0)) + dy)),
+            ]
+            if (last_cmd == "C" and len(num_ms) >= 6 and len(num_ms) % 6 == 0) or (
+                last_cmd == "S" and len(num_ms) >= 4 and len(num_ms) % 4 == 0
+            ):
+                splices_e.append((num_ms[-4].start(), num_ms[-4].end(), _fmt_coord(float(num_ms[-4].group(0)) + dx)))
+                splices_e.append((num_ms[-3].start(), num_ms[-3].end(), _fmt_coord(float(num_ms[-3].group(0)) + dy)))
+            nseg = seg
+            for st_i, en_i, rep_s in sorted(splices_e, key=lambda t: t[0], reverse=True):
+                ins = rep_s
+                if st_i > 0 and ins and ins[0] in "0123456789." and nseg[st_i - 1] in "0123456789.":
+                    ins = " " + ins
+                if en_i < len(nseg) and nseg[en_i] == "." and "." not in ins:
+                    ins = ins + " "
+                nseg = nseg[:st_i] + ins + nseg[en_i:]
             nd = d_body[: cmds[-1].end()] + nseg
             return frag[: md.start(2)] + nd + frag[md.end(2) :]
     return None
+
+
+def _swap_markers_in_open_tag(
+    open_tag: str,
+    css_classes: Optional[dict[str, dict[str, str]]] = None,
+) -> Optional[tuple[str, str, str]]:
+    """Byte-preserving single-pass swap of `marker-start` <-> `marker-end` inside `open_tag` (XML attrs, inline style=, and CSS classes)."""
+    m_cls = re.search(r'(?<=\s)class\s*=\s*(["\'])([^"\']+)\1', open_tag)
+    cls_names = [c for c in (m_cls.group(2).split() if m_cls else []) if c]
+    has_class = bool(cls_names)
+    m_style = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
+    style_body = m_style.group(2) if m_style else ""
+    non_style = (open_tag[: m_style.start()] + (" " * (m_style.end() - m_style.start())) + open_tag[m_style.end() :]) if m_style else open_tag
+
+    ms_xml_m = re.search(r'(?<=\s)marker-start\s*=\s*(["\'])([^"\']*)\1', non_style)
+    me_xml_m = re.search(r'(?<=\s)marker-end\s*=\s*(["\'])([^"\']*)\1', non_style)
+    ms_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-start\s*:\s*([^;]+)', style_body)
+    me_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-end\s*:\s*([^;]+)', style_body)
+
+    ms_cls_val = ""
+    me_cls_val = ""
+    if css_classes and cls_names:
+        for cn in cls_names:
+            rules = css_classes.get(cn) or {}
+            if "marker-start" in rules:
+                ms_cls_val = rules["marker-start"].strip()
+            if "marker-end" in rules:
+                me_cls_val = rules["marker-end"].strip()
+
+    ms_val = (ms_css_m.group(1).strip() if ms_css_m else (ms_cls_val if ms_cls_val else (ms_xml_m.group(2).strip() if ms_xml_m else "")))
+    me_val = (me_css_m.group(1).strip() if me_css_m else (me_cls_val if me_cls_val else (me_xml_m.group(2).strip() if me_xml_m else "")))
+    ms_active = bool(ms_val and ms_val.lower() != "none")
+    me_active = bool(me_val and me_val.lower() != "none")
+    if not ms_active and not me_active:
+        return None
+
+    before_desc = f"marker-start={ms_val or 'none'};marker-end={me_val or 'none'}"
+    after_desc = f"marker-start={me_val or 'none'};marker-end={ms_val or 'none'}"
+
+    # Class-only markers (no inline or XML marker attrs): write explicit inline style override for both sides
+    has_direct_marker = bool(ms_xml_m or me_xml_m or ms_css_m or me_css_m)
+    if not has_direct_marker:
+        new_open = _update_style_in_open_tag(open_tag, "marker-start", me_val or "none")
+        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none")
+        return new_open, before_desc, after_desc
+
+    def _flip_prop(m: re.Match[str]) -> str:
+        return "marker-end" if m.group(1).lower() == "start" else "marker-start"
+
+    def _swap_non_style(seg: str) -> str:
+        return re.sub(r'(?<=\s)marker-(start|end)(?=\s*=)', _flip_prop, seg, flags=re.I)
+
+    if m_style:
+        new_style_body = re.sub(r'(?<![A-Za-z0-9_-])marker-(start|end)(?=\s*:)', _flip_prop, style_body, flags=re.I)
+        new_open = (
+            _swap_non_style(open_tag[: m_style.start()])
+            + f'style={m_style.group(1)}{new_style_body}{m_style.group(1)}'
+            + _swap_non_style(open_tag[m_style.end() :])
+        )
+    else:
+        new_open = _swap_non_style(open_tag)
+
+    # If element has CSS class="...", inline style MUST hold BOTH swapped sides so stylesheet rules (e.g. `.arrow { marker-end: ... }`) never shadow XML attrs!
+    if has_class:
+        new_open = _update_style_in_open_tag(new_open, "marker-start", me_val or "none")
+        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none")
+
+    return new_open, before_desc, after_desc
 
 
 def apply_svg_patch(
@@ -1292,17 +1403,23 @@ def apply_svg_patch(
                 dist_thresh = 16.0
             if old_bbox is not None and (abs(dx) > 1.0 or abs(dy) > 1.0):
                 moved_end = start + len(new_frag)
+                # Pre-collect connectors nested INSIDE moved <g> BEFORE external reattach mutates `current` byte offsets!
+                nested_g_cids: set[str] = set()
+                if _tname.lower() == "g":
+                    for _cn in connectors_before:
+                        _cid_i = str(_cn.get("id") or "")
+                        if _cid_i and _cid_i != op.target_id:
+                            _csp_chk = find_element_span(current, _cid_i)
+                            if _csp_chk is not None and start <= _csp_chk[0] and _csp_chk[2] <= moved_end:
+                                nested_g_cids.add(_cid_i)
                 for conn in connectors_before:
                     cid = str(conn.get("id") or "")
                     if cid == op.target_id:
                         continue
-                    # Skip connectors nested INSIDE a moved <g> (they already translate with their parent group!)
-                    if _tname.lower() == "g" and cid:
-                        _csp_chk = find_element_span(current, cid)
-                        if _csp_chk is not None and start <= _csp_chk[0] and _csp_chk[2] <= moved_end:
-                            conn["start"] = [round(conn["start"][0] + dx, 2), round(conn["start"][1] + dy, 2)]
-                            conn["end"] = [round(conn["end"][0] + dx, 2), round(conn["end"][1] + dy, 2)]
-                            continue
+                    if cid in nested_g_cids:
+                        conn["start"] = [round(conn["start"][0] + dx, 2), round(conn["start"][1] + dy, 2)]
+                        conn["end"] = [round(conn["end"][0] + dx, 2), round(conn["end"][1] + dy, 2)]
+                        continue
                     for ep_name in ("start", "end"):
                         ex, ey = conn[ep_name]
                         ax, ay = _nearest_bbox_perimeter_pt(ex, ey, old_bbox)
@@ -1361,6 +1478,172 @@ def apply_svg_patch(
             applied.append({
                 "line_no": op.line_no, "op": "remove", "id": op.target_id,
                 "before": _visible_text_of_fragment(frag)[:80], "after": "(removed)",
+                "reason": op.params.get("reason", ""), "sources": op.sources,
+            })
+
+        elif op.op == "swap-marker":
+            open_tag = current[start:open_end]
+            try:
+                _css_sm = _parse_svg_css_classes(ET.fromstring(current))
+            except Exception:
+                _css_sm = {}
+            swapped = _swap_markers_in_open_tag(open_tag, css_classes=_css_sm)
+            if swapped is None:
+                refused.append({
+                    "line_no": op.line_no, "op": "swap-marker", "id": op.target_id,
+                    "reason": "no_active_marker: element has neither marker-start nor marker-end",
+                })
+                continue
+            new_open, before_m, after_m = swapped
+            new_frag = new_open + current[open_end:end]
+            nxt = prefix + new_frag + suffix
+            if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
+                byte_preserved = False
+            current = nxt
+            applied.append({
+                "line_no": op.line_no, "op": "swap-marker", "id": op.target_id,
+                "before": before_m, "after": after_m,
+                "reason": op.params.get("reason", ""), "sources": op.sources,
+            })
+
+        elif op.op == "rebar":
+            open_tag = current[start:open_end]
+            if _tname.lower() != "rect":
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": f"non_rect_element: rebar requires <rect>, found <{_tname}>",
+                })
+                continue
+            m_tr_rb = re.search(r'(?<=\s)transform=(["\'])([^"\']*)\1', open_tag)
+            if m_tr_rb and m_tr_rb.group(2).strip():
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": f"transformed_rect_unsupported: {m_tr_rb.group(2)!r}",
+                })
+                continue
+            try:
+                base_v = float(op.params["baseline"])
+                old_v = float(op.params["old"])
+                new_v = float(op.params["new"])
+            except (KeyError, ValueError):
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": "missing_or_non_numeric: rebar requires numeric baseline=, old=, new=",
+                })
+                continue
+            if not (math.isfinite(base_v) and math.isfinite(old_v) and math.isfinite(new_v)):
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": "non_finite_param: baseline, old, and new must be finite numbers",
+                })
+                continue
+            if abs(old_v) < 1e-12:
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": "zero_old_value: cannot compute proportional scale from old=0",
+                })
+                continue
+            orient = (op.params.get("orientation") or op.params.get("orient") or "v").strip().lower()
+            if orient not in ("v", "vertical", "h", "horizontal"):
+                refused.append({
+                    "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                    "reason": f"invalid_orientation: {orient!r} (expected v or h)",
+                })
+                continue
+            ratio = new_v / old_v
+            _unit_re = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)\s*$")
+            if orient in ("v", "vertical"):
+                my = re.search(r'(?<=\s)y=(["\'])([^"\']*)\1', open_tag)
+                mh = re.search(r'(?<=\s)height=(["\'])([^"\']*)\1', open_tag)
+                if not my or not mh:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": "missing_rect_geom: <rect> lacks y or height attribute",
+                    })
+                    continue
+                my_u = _unit_re.match(my.group(2))
+                mh_u = _unit_re.match(mh.group(2))
+                if not my_u or not mh_u:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": "non_numeric_rect_geom: cannot parse y/height",
+                    })
+                    continue
+                y_old, u_y = float(my_u.group(1)), my_u.group(2)
+                h_old, u_h = float(mh_u.group(1)), mh_u.group(2)
+                if u_y.lower() != u_h.lower():
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"mismatched_units: y uses {u_y!r} vs height uses {u_h!r}",
+                    })
+                    continue
+                if not (math.isfinite(y_old) and math.isfinite(h_old)) or h_old <= 0.0:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"non_positive_bar_height: height={h_old}",
+                    })
+                    continue
+                h_new = max(0.0, abs(h_old * ratio))
+                upward = abs((y_old + h_old) - base_v) <= abs(y_old - base_v)
+                if upward:
+                    y_new = (base_v - h_new) if ratio >= 0 else base_v
+                else:
+                    y_new = base_v if ratio >= 0 else (base_v - h_new)
+                new_open = _update_attr_in_open_tag(open_tag, "y", f"{_fmt_coord(y_new)}{u_y}")
+                new_open = _update_attr_in_open_tag(new_open, "height", f"{_fmt_coord(h_new)}{u_h}")
+                before_rb = f"y={_fmt_coord(y_old)}{u_y},height={_fmt_coord(h_old)}{u_h} (old={op.params['old']})"
+                after_rb = f"y={_fmt_coord(y_new)}{u_y},height={_fmt_coord(h_new)}{u_h} (new={op.params['new']})"
+            else:
+                mx = re.search(r'(?<=\s)x=(["\'])([^"\']*)\1', open_tag)
+                mw = re.search(r'(?<=\s)width=(["\'])([^"\']*)\1', open_tag)
+                if not mx or not mw:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": "missing_rect_geom: <rect> lacks x or width attribute",
+                    })
+                    continue
+                mx_u = _unit_re.match(mx.group(2))
+                mw_u = _unit_re.match(mw.group(2))
+                if not mx_u or not mw_u:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": "non_numeric_rect_geom: cannot parse x/width",
+                    })
+                    continue
+                x_old, u_x = float(mx_u.group(1)), mx_u.group(2)
+                w_old, u_w = float(mw_u.group(1)), mw_u.group(2)
+                if u_x.lower() != u_w.lower():
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"mismatched_units: x uses {u_x!r} vs width uses {u_w!r}",
+                    })
+                    continue
+                if not (math.isfinite(x_old) and math.isfinite(w_old)) or w_old <= 0.0:
+                    refused.append({
+                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                        "reason": f"non_positive_bar_width: width={w_old}",
+                    })
+                    continue
+                w_new = max(0.0, abs(w_old * ratio))
+                rightward = abs(x_old - base_v) <= abs((x_old + w_old) - base_v)
+                if rightward:
+                    x_new = base_v if ratio >= 0 else (base_v - w_new)
+                else:
+                    x_new = (base_v - w_new) if ratio >= 0 else base_v
+                new_open = _update_attr_in_open_tag(open_tag, "x", f"{_fmt_coord(x_new)}{u_x}")
+                new_open = _update_attr_in_open_tag(new_open, "width", f"{_fmt_coord(w_new)}{u_w}")
+                before_rb = f"x={_fmt_coord(x_old)}{u_x},width={_fmt_coord(w_old)}{u_w} (old={op.params['old']})"
+                after_rb = f"x={_fmt_coord(x_new)}{u_x},width={_fmt_coord(w_new)}{u_w} (new={op.params['new']})"
+            if re.search(r'(?<=\s)data-value=(["\'])', new_open):
+                new_open = _update_attr_in_open_tag(new_open, "data-value", op.params["new"].strip())
+            new_frag = new_open + current[open_end:end]
+            nxt = prefix + new_frag + suffix
+            if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
+                byte_preserved = False
+            current = nxt
+            applied.append({
+                "line_no": op.line_no, "op": "rebar", "id": op.target_id,
+                "before": before_rb, "after": after_rb,
                 "reason": op.params.get("reason", ""), "sources": op.sources,
             })
 
@@ -1804,6 +2087,55 @@ def verify_workorder_edits_on_svg(
                     same_pos = ET.tostring(e_now, encoding="unicode") == ET.tostring(e_org, encoding="unicode")
                     if same_pos:
                         unmet.append(f"edit#{idx} move {eid}: coordinates unchanged from original SVG")
+            elif op_raw == "swap-marker":
+                if not eid or eid not in el_by_id:
+                    unmet.append(f"edit#{idx} swap-marker {eid}: element missing in saved SVG")
+                elif eid not in orig_by_id:
+                    unmet.append(f"edit#{idx} swap-marker {eid}: original SVG unavailable to verify marker swap")
+                else:
+                    o_ms = _read_effective_svg_prop(orig_by_id[eid], "marker-start", css_classes) or "none"
+                    o_me = _read_effective_svg_prop(orig_by_id[eid], "marker-end", css_classes) or "none"
+                    n_ms = _read_effective_svg_prop(el_by_id[eid], "marker-start", css_classes) or "none"
+                    n_me = _read_effective_svg_prop(el_by_id[eid], "marker-end", css_classes) or "none"
+                    if not (n_ms.lower() == o_me.lower() and n_me.lower() == o_ms.lower() and (o_ms.lower() != o_me.lower())):
+                        unmet.append(
+                            f"edit#{idx} swap-marker {eid}: expected marker-start={o_me!r}, marker-end={o_ms!r}; "
+                            f"observed marker-start={n_ms!r}, marker-end={n_me!r}"
+                        )
+            elif op_raw == "rebar":
+                if not eid or eid not in el_by_id:
+                    unmet.append(f"edit#{idx} rebar {eid}: element missing in saved SVG")
+                elif el_by_id[eid].tag.rsplit("}", 1)[-1].lower() != "rect":
+                    unmet.append(f"edit#{idx} rebar {eid}: target element is not <rect>")
+                elif eid not in orig_by_id:
+                    unmet.append(f"edit#{idx} rebar {eid}: original SVG unavailable to verify bar recalibration")
+                else:
+                    e_now, e_org = el_by_id[eid], orig_by_id[eid]
+                    g_keys = ("x", "y", "width", "height")
+                    if all(e_now.attrib.get(k) == e_org.attrib.get(k) for k in g_keys):
+                        unmet.append(f"edit#{idx} rebar {eid}: bar geometry unchanged from original SVG")
+                    else:
+                        if new_v is not None and "data-value" in e_now.attrib:
+                            try:
+                                if abs(float(e_now.attrib["data-value"]) - float(str(new_v))) > 1e-6:
+                                    unmet.append(f"edit#{idx} rebar {eid}: data-value={e_now.attrib['data-value']!r} != {new_v!r}")
+                            except ValueError:
+                                pass
+                        # When old & new are specified in workorder item, verify rendered bar length matches |new/old| ratio
+                        old_w = item.get("old") if item.get("old") is not None else item.get("from")
+                        if old_w is not None and new_v is not None:
+                            try:
+                                f_old, f_new = float(str(old_w)), float(str(new_v))
+                                if abs(f_old) >= 1e-12:
+                                    orient_w = str(item.get("orientation") or item.get("orient") or "v").strip().lower()
+                                    dim_k = "width" if orient_w in ("h", "horizontal") else "height"
+                                    d_org = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get(dim_k, "")).strip()))
+                                    d_now = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get(dim_k, "")).strip()))
+                                    exp_d = abs(d_org * (f_new / f_old))
+                                    if abs(d_now - exp_d) > max(0.5, 0.025 * max(exp_d, d_org)):
+                                        unmet.append(f"edit#{idx} rebar {eid}: expected {dim_k}={exp_d:.2f}, observed {d_now:.2f}")
+                            except (ValueError, TypeError):
+                                pass
             else:
                 unmet.append(f"edit#{idx}: unsupported/ambiguous op {op_raw!r} on {eid!r}")
 

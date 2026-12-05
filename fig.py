@@ -13,8 +13,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Optional
 
@@ -321,6 +323,7 @@ def _effective_wo_export(wo: dict[str, Any]) -> dict[str, Any]:
         ("min_font_pt", "min_font_pt"),
         ("min_stroke_pt", "min_stroke_pt"),
         ("color_mode", "color_mode"),
+        ("panel_label_style", "panel_label_style"),
     ):
         if wo.get(top_k) is not None and dst_k not in out:
             out[dst_k] = wo[top_k]
@@ -491,6 +494,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
     req_color = str(wo_exp.get("color_mode") or j_preset.get("color_mode") or "RGB")
+    panel_label_style = str(wo_exp.get("panel_label_style") or j_preset.get("panel_label_style") or "")
+    panel_label_upper = ("uppercase" in panel_label_style.lower()) or ("(A, B, C)" in panel_label_style)
     target_source = "workorder" if wo_exp else (f"preset:{j_preset_name}" if j_preset else "default")
 
     data_in_dir = in_dir
@@ -589,6 +594,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         draw_ledger,
         target_max_height_mm=target_max_height_mm,
         target_min_font_pt=target_min_font_pt,
+        panel_label_upper=panel_label_upper,
     )
     extra_panel_svgs_v1, bound_panels, data_errs = build_data_panels(
         layout_v1, input_dir=data_in_dir, work_dir=work_dir, table_overrides=loaded_tables
@@ -621,6 +627,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 locked_schematic_y2=layout_v1.schematic_rect.y2,
                 target_max_height_mm=target_max_height_mm,
                 target_min_font_pt=target_min_font_pt,
+                panel_label_upper=panel_label_upper,
             )
             extra_panel_svgs_v2, bound_panels, _ = build_data_panels(
                 layout_v2, input_dir=data_in_dir, work_dir=work_dir
@@ -1657,13 +1664,505 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
 
 
+def _has_authored_ledger_or_patch(work_dir: Path) -> bool:
+    """Return True if work_dir has an authored patch.txt (non-protect edit op) or any non-starter ledger*.txt."""
+    if not work_dir.is_dir():
+        return False
+    patch_p = work_dir / "patch.txt"
+    if patch_p.is_file():
+        for raw in patch_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            cmd = s.split(None, 1)[0].lower()
+            if cmd != "protect":
+                return True
+    for lp in sorted(work_dir.glob("ledger*.txt")):
+        if lp.is_file() and not _is_empty_starter_ledger(lp):
+            return True
+    return False
+
+
+def _extract_custom_svg_content_map(
+    svg_path: Path,
+    unit_map: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Build canonical content_map entries and visible text list from an author-crafted custom SVG."""
+    entries: list[dict[str, Any]] = []
+    vis_texts: list[str] = []
+    try:
+        tree = ET.parse(svg_path)
+        root = tree.getroot()
+        idx_t = 0
+        for el in root.iter():
+            tag = el.tag.rsplit("}", 1)[-1].lower()
+            if tag != "text":
+                continue
+            txt = " ".join("".join(el.itertext()).split()).strip()
+            if not txt:
+                continue
+            idx_t += 1
+            vis_texts.append(txt)
+            eid = str(el.attrib.get("id") or f"custom-text-{idx_t}")
+            ds_raw = str(el.attrib.get("data-source") or el.attrib.get("data-source-id") or "").strip()
+            sids = [s.strip().lstrip("@") for s in re.split(r"[,\s]+", ds_raw) if s.strip().lstrip("@")] if ds_raw else []
+            resolved = [s for s in sids if s in unit_map]
+            primary_sid = resolved[0] if resolved else (sids[0] if sids else "custom_svg")
+            u_obj = unit_map.get(primary_sid)
+            loc = f"{u_obj.source_file} {u_obj.locator}".strip() if u_obj is not None else ""
+            sent = _word_trunc(u_obj.text, 600) if u_obj is not None else ""
+            entries.append({
+                "id": eid,
+                "kind": "custom_svg_text",
+                "label": txt[:140],
+                "source_id": primary_sid,
+                "sources": resolved or sids or ["custom_svg"],
+                "locator": loc,
+                "sentence": sent,
+                "version": "custom_svg",
+                "export_check": {},
+                "provenance_mode": "annotated_custom_svg" if resolved else "manual_custom_svg",
+            })
+        return entries, vis_texts
+    except Exception:
+        inv = inspect_svg(svg_path)
+        for i, t in enumerate(inv.get("texts") or [], 1):
+            txt = str(t.get("text") or "").strip()
+            if not txt:
+                continue
+            vis_texts.append(txt)
+            entries.append({
+                "id": str(t.get("id") or f"custom-text-{i}"),
+                "kind": "custom_svg_text",
+                "label": txt[:140],
+                "source_id": "custom_svg",
+                "sources": ["custom_svg"],
+                "locator": "",
+                "sentence": "",
+                "version": "custom_svg",
+                "export_check": {},
+                "provenance_mode": "manual_custom_svg",
+            })
+        return entries, vis_texts
+
+
+def _prepare_custom_svg_audit(
+    svg_src: Path,
+    *,
+    in_dir: Path,
+    work_dir: Path,
+    out_dir: Path,
+    dpi_arg: int,
+    no_export: bool,
+    t0: float,
+) -> tuple[bool, str]:
+    """Run full multi-route export + editability/DOM/contract audit on a bespoke custom SVG (escape hatch)."""
+    if not svg_src.is_file() or svg_src.stat().st_size == 0:
+        return False, f"Custom SVG not found or empty: {svg_src}"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    svg_path = out_dir / "figure.svg"
+    if svg_src.resolve() != svg_path.resolve():
+        shutil.copy2(svg_src, svg_path)
+
+    contract = load_case_contract(in_dir)
+    wo_audit = _record_workorder_audit(work_dir, "audit", contract)
+    wo_exp = _effective_wo_export(contract.workorder)
+    j_preset_name = str(
+        wo_exp.get("journal_preset")
+        or wo_exp.get("journal")
+        or contract.workorder.get("journal_preset")
+        or ""
+    ).strip()
+    j_preset = _load_journal_preset(j_preset_name) if j_preset_name else {}
+    target_dpi = int(wo_exp.get("dpi") or j_preset.get("dpi_raster") or dpi_arg or 300)
+    target_width_mm: Optional[float] = None
+    raw_w = wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset.get("width_mm")
+    if raw_w is not None:
+        try:
+            target_width_mm = float(raw_w)
+        except (TypeError, ValueError):
+            target_width_mm = None
+    target_max_height_mm: Optional[float] = None
+    max_height_explicit = (wo_exp.get("max_height_mm") is not None)
+    raw_mh = wo_exp.get("max_height_mm") if max_height_explicit else j_preset.get("max_height_mm")
+    if raw_mh is not None:
+        try:
+            target_max_height_mm = float(raw_mh)
+        except (TypeError, ValueError):
+            target_max_height_mm = None
+    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
+    if "svg" not in req_formats:
+        req_formats.insert(0, "svg")
+    req_color = str(wo_exp.get("color_mode") or j_preset.get("color_mode") or "RGB")
+    target_source = "workorder" if wo_exp else (f"preset:{j_preset_name}" if j_preset else "default")
+
+    format_paths: dict[str, Path] = {"svg": svg_path}
+    export_bundle = None
+    run_failures: list[dict[str, Any]] = []
+    if not no_export:
+        export_bundle = export_figure(
+            svg_path, out_dir,
+            layout=None,
+            formats=req_formats,
+            dpi=target_dpi,
+            target_width_mm=target_width_mm,
+            collect_dom=True,
+        )
+        run_failures.extend(export_bundle.run_failures)
+        for fmt, it in export_bundle.items.items():
+            if it.ok and it.path:
+                format_paths[fmt] = it.path
+
+    svg_info = measure_svg(svg_path, require_standard_layers=False)
+    png_info = (
+        measure_png(format_paths["png"], expected_width_mm=target_width_mm, target_dpi=target_dpi)
+        if "png" in format_paths
+        else None
+    )
+    units_path = work_dir / "evidence_units.json"
+    unit_map = {u.id: u for u in load_evidence_units(units_path)} if units_path.is_file() else {}
+    cmap, vis_texts = _extract_custom_svg_content_map(svg_path, unit_map)
+    exp_labels = {
+        e["id"]: e["label"]
+        for e in cmap[:40]
+        if e.get("id") and len(str(e.get("label") or "").strip()) >= 2
+    } or None
+    pdf_info = measure_pdf(format_paths["pdf"], expected_labels=exp_labels) if "pdf" in format_paths else None
+    png_item_a = export_bundle.items.get("png") if export_bundle else None
+    pdf_item_a = export_bundle.items.get("pdf") if export_bundle else None
+    png_deg_a = bool(png_item_a and png_item_a.degraded)
+    pdf_deg_a = bool(pdf_item_a and pdf_item_a.degraded)
+
+    meas_checks, export_checks_a = build_compliance_checks(
+        svg_info=svg_info,
+        png_info=png_info,
+        pdf_info=pdf_info,
+        layout=None,
+        requested_formats=(["svg"] if no_export else req_formats),
+        target_dpi=target_dpi,
+        target_width_mm=target_width_mm,
+        target_max_height_mm=target_max_height_mm,
+        max_height_explicit=max_height_explicit,
+        target_source=target_source,
+        requested_color_mode=req_color,
+        png_degraded=png_deg_a,
+        pdf_degraded=pdf_deg_a,
+        format_paths=format_paths,
+    )
+    for cm_e in cmap:
+        cm_e["export_check"] = export_checks_a.get(cm_e["id"], {})
+
+    ve5_checks: list[dict[str, Any]] = []
+    if not no_export and svg_path.is_file():
+        gen_dom = (
+            export_bundle.dom_audit
+            if (export_bundle is not None and isinstance(export_bundle.dom_audit, dict) and export_bundle.dom_audit.get("ran"))
+            else audit_rendered_svg_dom(svg_path, w_mm=target_width_mm, dpi=min(150, target_dpi))
+        )
+        if gen_dom.get("ran"):
+            g_ov_list = gen_dom.get("overlaps") or []
+            g_ov = len(g_ov_list)
+            g_cl_list = gen_dom.get("clipped") or []
+            g_cl = len(g_cl_list)
+            g_severe_cl = sum(1 for c in g_cl_list if float(c.get("overflow_px") or 0.0) > 12.0)
+            ve5_v = "fail" if (g_ov >= 2 or g_severe_cl >= 1) else ("warn" if (g_ov == 1 or g_cl >= 1) else "pass")
+            ov_s = ", ".join(f"{p.get('a')}~{p.get('b')}({p.get('frac')})" for p in g_ov_list[:3])
+            cl_s = ", ".join(f"{c.get('id') or c.get('text')}({c.get('overflow_px')}px)" for c in g_cl_list[:3])
+            ve5_obs = f"texts={gen_dom.get('text_count', 0)} overlaps={g_ov} clipped={g_cl}"
+            if ov_s:
+                ve5_obs += f" ov=[{ov_s}]"
+            if cl_s:
+                ve5_obs += f" clip=[{cl_s}]"
+            ve5_checks.append({
+                "id": "VE5",
+                "target": "rendered custom SVG has zero severe DOM text overlap or viewport clip",
+                "target_source": "visual_audit",
+                "method": "chromium_dom_bbox_audit",
+                "expected": "0 overlaps, 0 severe canvas clips",
+                "observed": ve5_obs,
+                "verdict": ve5_v,
+            })
+
+    cp_checks = evaluate_completeness_checks(
+        contract=contract,
+        ledger=None,
+        layout=None,
+        patched_texts=vis_texts,
+        exports_ran=(not no_export),
+        custom_svg=True,
+    )
+
+    svg_raw_txt = svg_path.read_text(encoding="utf-8", errors="replace")
+    req_font_a = str(wo_exp.get("font") or "").strip()
+    if not req_font_a:
+        svg_fams = re.findall(r"""font-family\s*[:=]\s*['"]?([A-Za-z][A-Za-z0-9 _-]{1,40})""", svg_raw_txt, flags=re.I)
+        _gen_fams = {"sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "inherit"}
+        req_font_a = next((f.strip() for f in svg_fams if f.strip().lower() not in _gen_fams), "Arial")
+    fn_chk_a, fn_note_a = check_font_availability(req_font_a, work_dir / "tools.json")
+
+    wo_sha_a = str(wo_audit.get("workorder_sha256") or wo_audit.get("original_sha256") or "none")
+    wo1_a = {
+        "id": "WO1",
+        "target": "workorder read across scan/audit/check matches untouched original SHA-256",
+        "target_source": "contract",
+        "method": "workorder_sha256_audit",
+        "expected": "identical workorder SHA-256 across all stages",
+        "observed": (
+            f"sha256={wo_sha_a[:16]} consistent={wo_audit.get('consistent', True)}"
+            if wo_audit.get("consistent", True)
+            else str(wo_audit.get("mismatch_note") or "workorder hash mismatch")
+        ),
+        "verdict": "pass" if wo_audit.get("consistent", True) else "fail",
+    }
+
+    bypass_checks = [
+        {
+            "id": "PR1",
+            "target": "every drawn entity and relation cites a verified source sentence",
+            "target_source": "default",
+            "method": "custom_svg_bypass",
+            "expected": "verified manually on custom SVG or via data-source attributes",
+            "observed": f"custom_svg mode: {sum(1 for e in cmap if e.get('provenance_mode') == 'annotated_custom_svg')}/{len(cmap)} texts carry data-source annotations",
+            "verdict": "not_run",
+        },
+        {
+            "id": "RL1",
+            "target": "ledger-to-SVG geometry and relation read-back",
+            "target_source": "default",
+            "method": "custom_svg_bypass",
+            "expected": "not applicable without ledger.txt",
+            "observed": "custom_svg mode: authored directly as SVG without ledger.txt",
+            "verdict": "not_run",
+        },
+    ]
+    all_checks = bypass_checks + cp_checks + ve5_checks + [fn_chk_a, wo1_a] + meas_checks
+
+    human_conf_a: list[dict[str, Any]] = [
+        {
+            "element_id": "custom-svg-audit",
+            "reason": "custom_svg escape hatch used: verify scientific relations and source citations directly against primary material",
+        }
+    ]
+    if fn_note_a:
+        human_conf_a.append(fn_note_a)
+    if req_color.upper() == "CMYK":
+        human_conf_a.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
+
+    scan_missing: list[dict[str, Any]] = []
+    prev_res_path = out_dir / "result.json"
+    if prev_res_path.is_file():
+        try:
+            prev_res = json.loads(prev_res_path.read_text(encoding="utf-8"))
+            prev_exc = prev_res.get("exceptions")
+            if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
+                scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+        except Exception:
+            pass
+
+    exceptions = build_exceptions(
+        ledger=None,
+        scan_missing_material=scan_missing,
+        run_failures=run_failures,
+        contract_notes=contract.notes,
+    )
+    missing_req_fmts = [] if no_export else [f for f in req_formats if f not in format_paths]
+    status = compute_status(
+        has_figure=svg_path.is_file() and svg_path.stat().st_size > 0,
+        compliance_checks=all_checks,
+        missing_deliverables=missing_req_fmts,
+        stage="audit",
+    )
+    if exceptions["missing_material"] and status == "complete":
+        status = "partial"
+
+    elapsed = _elapsed_seconds(work_dir, t0)
+    build_hist = update_build_history(
+        work_dir,
+        stage="audit",
+        status=status,
+        checks=all_checks,
+        elapsed_s=elapsed,
+    )
+    rework_rec = build_rework_record(
+        stage="audit",
+        human_confirmation=human_conf_a,
+        edit_record=None,
+        total_elements=max(1, int(svg_info.get("total_ids") or len(cmap))),
+    )
+
+    _write_json(out_dir / "content_map.json", cmap)
+    _write_json(
+        out_dir / "compliance_report.json",
+        {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info},
+    )
+    export_summary = (
+        " ".join(f"{k}={export_bundle.items[k].route}" for k in sorted(export_bundle.items))
+        if export_bundle
+        else "svg only (--no-export)"
+    )
+    report_path = write_report_md(
+        out_dir / "REPORT.md",
+        contract=contract,
+        status=status,
+        stage="audit",
+        layout=None,
+        ledger=None,
+        unit_map=unit_map,
+        format_paths=format_paths,
+        export_summary=export_summary,
+        all_checks=all_checks,
+        exceptions=exceptions,
+        human_confirmation=human_conf_a,
+        resolved_decisions=[],
+        edit_record=None,
+        build_history=build_hist,
+        rework_record=rework_rec,
+        wo_audit=wo_audit,
+    )
+
+    mirrored_a = mirror_contract_deliverables(
+        contract,
+        out_dir,
+        format_paths,
+        {
+            "report": report_path,
+            "content_map": out_dir / "content_map.json",
+            "compliance_report": out_dir / "compliance_report.json",
+        },
+    )
+    art_hashes_a: dict[str, dict[str, Any]] = {}
+    for fmt_k, fp in format_paths.items():
+        if fp.is_file():
+            raw_b = fp.read_bytes()
+            art_hashes_a[fp.name] = {"format": fmt_k, "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
+
+    cited_sources_a = sorted({
+        sid for e in cmap
+        for sid in (e.get("sources") or [])
+        if sid and sid != "custom_svg"
+    })
+    passes_n = sum(1 for c in all_checks if c.get("verdict") == "pass")
+    warns_n = sum(1 for c in all_checks if c.get("verdict") == "warn")
+    fails_n = sum(1 for c in all_checks if c.get("verdict") == "fail")
+    payload = {
+        "case_id": contract.case_id,
+        "status": status,
+        "summary": [
+            f"case_id={contract.case_id} status={status} stage=audit mode=custom_svg attempt={len(build_hist)}",
+            f"custom_svg={svg_path.name} live_text={svg_info.get('live_text_count', 0)} ids={svg_info.get('total_ids', 0)} exports={export_summary}",
+            f"checks: pass={passes_n} warn={warns_n} fail={fails_n}",
+        ],
+        "editable_source": {
+            "path": str(svg_path),
+            "mode": "custom_svg",
+            "live_text_count": svg_info.get("live_text_count", 0),
+            "layers": svg_info.get("layers", []),
+        },
+        "export_artifact": {
+            "path": str(format_paths.get("png") or format_paths.get("pdf") or svg_path),
+            "artifacts": {k: v.to_dict() for k, v in (export_bundle.items.items() if export_bundle else [])},
+            "color_mode": "RGB",
+        },
+        "content_map": cmap,
+        "compliance_checks": all_checks,
+        "exceptions": exceptions,
+        "human_confirmation": human_conf_a,
+        "build_history": build_hist,
+        "rework_record": rework_rec,
+        "sources": cited_sources_a,
+        "uncertainty": [],
+        "run_record": {
+            "stage": "audit",
+            "case_mode": "custom_svg",
+            "elapsed_s": round(elapsed, 2),
+            "report": str(report_path),
+            "expected_panels": 0,
+            "export_targets": {
+                "dpi": target_dpi,
+                "width_mm": target_width_mm,
+                "max_height_mm": target_max_height_mm,
+                "max_height_explicit": max_height_explicit,
+                "formats": (["svg"] if no_export else req_formats),
+                "require_standard_layers": False,
+            },
+            "artifact_hashes": art_hashes_a,
+            "workorder_audit": wo_audit,
+        },
+    }
+    for ck, cpath in mirrored_a.items():
+        if ck not in payload:
+            payload[ck] = cpath
+    write_result_json(out_dir / "result.json", payload, contract)
+    return True, f"custom_svg audited ({svg_path.name}, exports={export_summary})"
+
+
+def cmd_audit(args: argparse.Namespace, t0: float) -> int:
+    in_dir, work_dir, out_dir = _dirs()
+    svg_src = Path(args.svg) if getattr(args, "svg", None) else (out_dir / "figure.svg")
+    if not svg_src.is_file() or svg_src.stat().st_size == 0:
+        print(f"FAIL: custom SVG not found: {svg_src}")
+        print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: write /app/output/figure.svg or pass --svg PATH")
+        return 1
+    ok_a, msg_a = _prepare_custom_svg_audit(
+        svg_src,
+        in_dir=in_dir,
+        work_dir=work_dir,
+        out_dir=out_dir,
+        dpi_arg=int(getattr(args, "dpi", 300) or 300),
+        no_export=bool(getattr(args, "no_export", False)),
+        t0=t0,
+    )
+    if not ok_a:
+        print(f"FAIL: {msg_a}")
+        print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: fix custom SVG and re-run `fig.py audit`")
+        return 1
+    # Delegate immediately to cmd_check for one-shot CT1-CT3 + selfcheck + READY_TO_FINISH
+    chk_ns = argparse.Namespace(command="check", custom_svg=None, dpi=getattr(args, "dpi", 300), _already_audited=True)
+    return cmd_check(chk_ns, t0)
+
+
 def cmd_check(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
+    res_path = out_dir / "result.json"
+    pre_stage = ""
+    if res_path.is_file():
+        try:
+            _pre_obj = json.loads(res_path.read_text(encoding="utf-8"))
+            _pre_rr = _pre_obj.get("run_record") if isinstance(_pre_obj.get("run_record"), dict) else {}
+            pre_stage = str(_pre_rr.get("stage") or "")
+        except Exception:
+            pre_stage = ""
+
+    custom_svg_arg = getattr(args, "custom_svg", None)
+    already_audited = bool(getattr(args, "_already_audited", False))
+    auto_custom = (
+        (not already_audited)
+        and (not res_path.is_file() or pre_stage in ("", "scan"))
+        and (out_dir / "figure.svg").is_file()
+        and (out_dir / "figure.svg").stat().st_size > 0
+        and not _has_authored_ledger_or_patch(work_dir)
+    )
+    if (custom_svg_arg or auto_custom) and not already_audited:
+        svg_src_c = Path(custom_svg_arg) if custom_svg_arg else (out_dir / "figure.svg")
+        ok_ca, msg_ca = _prepare_custom_svg_audit(
+            svg_src_c,
+            in_dir=in_dir,
+            work_dir=work_dir,
+            out_dir=out_dir,
+            dpi_arg=int(getattr(args, "dpi", 300) or 300),
+            no_export=False,
+            t0=t0,
+        )
+        if not ok_ca:
+            print(f"FAIL: {msg_ca}")
+            print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: fix custom SVG and re-run `fig.py audit`")
+            return 1
+
     contract = load_case_contract(in_dir)
     wo_audit_c = _record_workorder_audit(work_dir, "check", contract)
-    res_path = out_dir / "result.json"
     if not res_path.is_file():
-        print(f"FAIL: {res_path} does not exist. Run `fig.py build` or `fig.py patch` first.")
+        print(f"FAIL: {res_path} does not exist. Run `fig.py build`, `fig.py patch`, or `fig.py audit` first.")
         print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: run `fig.py build`")
         return 1
 
@@ -1707,9 +2206,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             target_max_height_mm = float(raw_mh_c)
         except (TypeError, ValueError):
             target_max_height_mm = None
-    req_std_layers = bool(exp_targets.get("require_standard_layers", run_rec.get("stage") != "patch"))
+    req_std_layers = bool(exp_targets.get("require_standard_layers", run_rec.get("stage") not in ("patch", "audit")))
     expected_panels = int(run_rec.get("expected_panels", 0) or 0)
-    if expected_panels == 0:
+    if expected_panels == 0 and run_rec.get("stage") != "audit":
         # Also cross-check saved ledger snapshot on disk so tampered panels never hide
         snap = out_dir / "figure.ledger.txt"
         if snap.is_file():
@@ -1783,28 +2282,30 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         elif cid in ("EX3", "EX4", "EX5") and pdf_dirty:
             live_overrides[cid] = mc
 
-    # Load saved ledger on disk if present (for live RL3-RL5/RL7, DT4 paired-error/table audit, and CP5 data-edit audit)
+    # Load saved ledger on disk if present (skip in custom_svg `audit` mode so stale starter ledgers never interfere)
     saved_ledger: Optional[Ledger] = None
-    for cand_lp in (out_dir / "figure.ledger.txt", work_dir / "ledger.txt"):
-        if cand_lp.is_file():
-            try:
-                saved_ledger = parse_ledger_files([cand_lp])
-                if saved_ledger.edits:
-                    saved_ledger, _, _ = apply_ledger_edits(saved_ledger)
-                break
-            except Exception:
-                saved_ledger = None
+    if run_rec.get("stage") != "audit":
+        for cand_lp in (out_dir / "figure.ledger.txt", work_dir / "ledger.txt"):
+            if cand_lp.is_file():
+                try:
+                    saved_ledger = parse_ledger_files([cand_lp])
+                    if saved_ledger.edits:
+                        saved_ledger, _, _ = apply_ledger_edits(saved_ledger)
+                    break
+                except Exception:
+                    saved_ledger = None
 
     # Live disk node/group/relation read-back, visible-arrow & legend audit directly on saved figure.svg (RL3-RL5 + RL7)
-    if saved_ledger is not None and svg_p.is_file() and run_rec.get("stage") != "patch":
+    if saved_ledger is not None and svg_p.is_file() and run_rec.get("stage") not in ("patch", "audit"):
         try:
             rb_live = readback_generated_svg(svg_p, saved_ledger)
             for rbc in rb_live.get("checks") or []:
                 live_overrides[rbc["id"]] = rbc
         except Exception:
             pass
-    for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
-        live_overrides[rlc["id"]] = rlc
+    if run_rec.get("stage") != "audit":
+        for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
+            live_overrides[rlc["id"]] = rlc
 
     # Live disk evidence/judgement re-audit when saved ledger & evidence_units exist on disk
     units_path_chk = work_dir / "evidence_units.json"
@@ -2231,7 +2732,14 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--patch", default=None, help="Explicit patch.txt path")
     pp.add_argument("--dpi", type=int, default=300, help="Export DPI (default 300)")
     pp.add_argument("--no-export", action="store_true", help="Patch SVG only (skip PNG/PDF export)")
-    sub.add_parser("check", help="Audit /app/output against contract and run in-run defect self-check")
+    pa = sub.add_parser("audit", help="Export, audit, and package a custom author-crafted SVG (escape hatch)")
+    pa.add_argument("--svg", default=None, help="Path to custom SVG (default: /app/output/figure.svg)")
+    pa.add_argument("--dpi", type=int, default=300, help="Export DPI (default 300)")
+    pa.add_argument("--no-export", action="store_true", help="Audit SVG only (skip PNG/PDF export)")
+
+    pc = sub.add_parser("check", help="Audit /app/output against contract and run in-run defect self-check")
+    pc.add_argument("--custom-svg", default=None, help="Audit and export a custom SVG before final check")
+    pc.add_argument("--dpi", type=int, default=300, help="Export DPI when auditing a custom SVG (default 300)")
     sub.add_parser("selftest", help="Run bundled self-tests in a temporary folder")
     return p
 
@@ -2299,6 +2807,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_svg(args, t0)
         if args.command == "patch":
             return cmd_patch(args, t0)
+        if args.command == "audit":
+            return cmd_audit(args, t0)
         if args.command == "check":
             return cmd_check(args, t0)
         if args.command == "selftest":
@@ -2307,7 +2817,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as exc:
         _, work_dir, _ = _dirs()
         elapsed = _elapsed_seconds(work_dir, t0)
-        if args.command in ("scan", "build", "patch", "check"):
+        if args.command in ("scan", "build", "patch", "audit", "check"):
             _write_crash_fallback_result(args.command, exc, elapsed)
         print(f"FATAL [{args.command}] {type(exc).__name__}: {exc}")
         print(f"Elapsed: {elapsed:.1f}s | Next: inspect error and fix input/ledger, fallback result.json written")

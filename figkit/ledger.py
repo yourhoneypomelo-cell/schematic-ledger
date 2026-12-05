@@ -930,7 +930,8 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                         raw_line=raw,
                     )
                 )
-            valid_charts = ("bar", "line", "hbar", "scatter", "heatmap", "box")
+            from . import VALID_CHARTS
+            valid_charts = VALID_CHARTS
             chart_v = kv.get("chart", "bar").lower()
             if chart_v not in valid_charts:
                 ledger.errors.append(

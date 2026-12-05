@@ -1296,6 +1296,7 @@ def _render_hbar_panel_svg(
     font_stack: str,
     color_map: Optional[dict[str, str]] = None,
     axis_override: Optional[tuple[float, float, list[float]]] = None,
+    panel_label_upper: bool = False,
 ) -> BoundPanel:
     """Render a horizontal bar chart (categories on Y-axis, values + error bars on X-axis)."""
     pspec = placed_panel.spec
@@ -1423,7 +1424,7 @@ def _render_hbar_panel_svg(
         f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
-            f"letter-panel-{letter}", [letter], r.x + 2.0, r.y + 12.0, 12.0,
+            f"letter-panel-{letter}", [letter.upper() if panel_label_upper else letter], r.x + 2.0, r.y + 12.0, 12.0,
             font_stack, 10.5, "#000000", anchor="start", all_bold=True, css_class="panel-letter",
         ),
         "      "
@@ -1632,6 +1633,7 @@ def _render_heatmap_panel_svg(
     x_axis_label: str,
     y_axis_label: str,
     font_stack: str,
+    panel_label_upper: bool = False,
 ) -> BoundPanel:
     """Render a matrix heatmap with luminance-aware cell labels and right-side continuous colorbar."""
     pspec = placed_panel.spec
@@ -1694,7 +1696,7 @@ def _render_heatmap_panel_svg(
         f'width="{_f(r.w)}" height="{_f(r.h)}" fill="none" stroke="none"/>',
         "      "
         + _render_multiline_text(
-            f"letter-panel-{letter}", [letter], r.x + 2.0, r.y + 12.0, 12.0,
+            f"letter-panel-{letter}", [letter.upper() if panel_label_upper else letter], r.x + 2.0, r.y + 12.0, 12.0,
             font_stack, 10.5, "#000000", anchor="start", all_bold=True, css_class="panel-letter",
         ),
         "      "
@@ -1847,6 +1849,7 @@ def render_data_panel_svg(
     font_family: str = "Arial",
     color_map: Optional[dict[str, str]] = None,
     axis_override: Optional[tuple[float, float, list[float]]] = None,
+    panel_label_upper: bool = False,
 ) -> BoundPanel:
     """Render a publication-grade bar, line, hbar, scatter, heatmap, or box SVG panel inside `placed_panel.rect`."""
     pspec = placed_panel.spec
@@ -1912,6 +1915,7 @@ def render_data_panel_svg(
             placed_panel, data_spec, table, x_col, y_cols, err_cols,
             title_raw, cat_lbl, val_lbl, font_stack,
             color_map=color_map, axis_override=axis_override,
+            panel_label_upper=panel_label_upper,
         )
 
     if chart == "heatmap":
@@ -1920,6 +1924,7 @@ def render_data_panel_svg(
         return _render_heatmap_panel_svg(
             placed_panel, data_spec, table, x_col, y_cols,
             title_raw, _format_axis_label(hm_xlabel), _format_axis_label(hm_ylabel), font_stack,
+            panel_label_upper=panel_label_upper,
         )
 
     # Detect replicate-group box plot mode vs unique-key summary box plot mode
@@ -2146,7 +2151,7 @@ def render_data_panel_svg(
         "      "
         + _render_multiline_text(
             f"letter-panel-{letter}",
-            [letter],
+            [letter.upper() if panel_label_upper else letter],
             r.x + 2.0,
             r.y + 12.0,
             12.0,
@@ -3185,7 +3190,10 @@ def build_data_panels(
             )
         table = tables_cache[dspec.id]
         ax_ov = (axis_overrides or {}).get(pp.spec.id)
-        bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family, axis_override=ax_ov)
+        bp = render_data_panel_svg(
+            pp, dspec, table, font_family=layout.font_family, axis_override=ax_ov,
+            panel_label_upper=bool(getattr(layout, "panel_label_upper", False)),
+        )
         extra_svgs[pp.spec.id] = bp.svg_fragment
         bound.append(bp)
 

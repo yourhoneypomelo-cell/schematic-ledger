@@ -230,6 +230,7 @@ class FigureLayout:
     scale_drawn_ratio: float = 0.0
     scale_distortion: float = 1.0
     legend_font_size: float = 7.4
+    panel_label_upper: bool = False
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -961,6 +962,7 @@ def layout_figure(
     locked_schematic_y2: Optional[float] = None,
     target_max_height_mm: Optional[float] = None,
     target_min_font_pt: float = 6.0,
+    panel_label_upper: bool = False,
     _compact_level: int = 0,
     _h_compact_level: int = 0,
 ) -> FigureLayout:
@@ -1787,6 +1789,7 @@ def layout_figure(
         scale_drawn_ratio=round(scale_drawn_ratio, 3),
         scale_distortion=round(scale_distortion, 3),
         legend_font_size=legend_font,
+        panel_label_upper=panel_label_upper,
     )
 
     # Width-aware horizontal compaction when spacing bloat widens SVG past target width_mm and shrinks printed font < LY6 floor (D25-10)
@@ -1812,6 +1815,7 @@ def layout_figure(
                     locked_schematic_y2=locked_schematic_y2,
                     target_max_height_mm=target_max_height_mm,
                     target_min_font_pt=target_min_font_pt,
+                    panel_label_upper=panel_label_upper,
                     _compact_level=0,
                     _h_compact_level=hlvl,
                 )
@@ -1861,6 +1865,7 @@ def layout_figure(
                     locked_schematic_y2=locked_schematic_y2,
                     target_max_height_mm=None,
                     target_min_font_pt=target_min_font_pt,
+                    panel_label_upper=panel_label_upper,
                     _compact_level=lvl,
                     _h_compact_level=h_lvl,
                 )
@@ -1929,6 +1934,7 @@ def layout_figure(
                         locked_schematic_y2=locked_schematic_y2,
                         target_max_height_mm=None,
                         target_min_font_pt=target_min_font_pt,
+                        panel_label_upper=panel_label_upper,
                         _compact_level=1,
                         _h_compact_level=1,
                     )

@@ -50,3 +50,15 @@ When evaluating agent runs with and without `schematic-ledger` on the same bench
 1. Run each case multiple times under identical model and prompt budgets.
 2. Score relation precision, relation recall (requiring exact sign and direction), cross-run relation-set agreement, evidence recall, out-of-material label count, request count, and wall-clock seconds against independently spot-checked gold ledgers.
 3. Compare error counts per named failure mode (inverted sign, reversed direction, containment-as-edge, ungrounded labels, missing exports, layout overlaps, non-source-preserving redraws).
+
+## Tool-Boundary Comparison (Capability & Scope)
+
+The table below states concrete architectural boundaries relative to existing workflows and plotting tools (factual capability coverage only; no self-assigned scores):
+
+| Dimension | Base Agent (No Skill) | BioRender / Illustrator | Matplotlib / Graphviz | `schematic-ledger` |
+| --- | --- | --- | --- | --- |
+| **Sentence/cell provenance & polarity audit** | Manual prose; frequent inverted KO sign or passive-voice flips | No automated source-sentence binding | No scientific text/negation/perturbation audit | Mandatory `@unit_id` citations + deterministic `PR1`-`PR5`, `JD1`-`JD7`, `NT1`, `RL1`-`RL7` |
+| **Table-driven charts & propagation proof** | Ad-hoc plotting scripts; silent column/error-bar swaps | Manual redrawing on data updates | Plots data, no automated SVG geometry read-back or single-cell diff proof | 6 chart types + 2D grids + `DT1`-`DT7` geometry/error-bar read-back & `DT5` single-cell diff |
+| **Source-preserving third-party SVG editing** | Often rewrites or re-serializes entire SVG | Manual GUI editing; no scripted byte audit | Cannot patch third-party Inkscape/Illustrator SVGs in place | Raw-byte span patching (`set`/`style`/`attr`/`move reattach`/`swap-marker`/`rebar`), `protect`, differential DOM `VE5` |
+| **Post-export physical compliance & self-check** | Rarely verifies PNG DPI/blankness or PDF embedded fonts | Visual export; no automated `result.json` compliance profile | Single backend; no physical PDF/PNG audit or defect self-check | Multi-route ladder + pure-Python `EX1`-`EX7`, `ED1`-`ED4`, `WO1`, `< 3 s` 20-defect live `selfcheck` |
+| **Where other tools lead (explicit scope boundary)** | Ad-hoc exploratory scripting | Freeform organic art, 3D anatomy, CMYK prepress | Custom statistical modeling & arbitrary non-standard plots | Freeform bespoke SVGs use `fig.py audit`; statistical inference & CMYK prepress are explicitly out of scope |

@@ -116,6 +116,7 @@ def evaluate_completeness_checks(
     exports_ran: bool = True,
     has_input_tables: bool = False,
     rendered_mark_count: Optional[int] = None,
+    custom_svg: bool = False,
 ) -> list[dict[str, Any]]:
     """Evaluate strict CP1-CP6: drawn workorder coverage, legend/units, panel letters, caption/scale, edits, data panels."""
     checks: list[dict[str, Any]] = []
@@ -312,6 +313,14 @@ def evaluate_completeness_checks(
             "observed": f"legend_items={len(layout.legend_items)} data_units_ok={data_units_ok}",
             "verdict": "pass" if cp2_ok else "fail",
         })
+    elif custom_svg:
+        checks.append({
+            "id": "CP2", "target": "visual grammar legend and data units present where needed",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: not inferred from ledger (inspect rendered figure)",
+            "verdict": "not_run",
+        })
     else:
         checks.append({
             "id": "CP2", "target": "legend and units preserved in provided SVG",
@@ -328,6 +337,14 @@ def evaluate_completeness_checks(
             "target_source": "default", "method": "completeness_audit",
             "expected": "letters a, b, ...", "observed": f"letters={letters}",
             "verdict": "pass" if cp3_ok else "fail",
+        })
+    elif custom_svg:
+        checks.append({
+            "id": "CP3", "target": "panel letters present when multi-panel",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: panel lettering not governed by ledger",
+            "verdict": "not_run",
         })
     else:
         checks.append({
@@ -351,6 +368,14 @@ def evaluate_completeness_checks(
             "expected": "non-empty authored caption with 'not to scale' when scale=none",
             "observed": f"authored_caption_len={len(authored_cap)} scale_note_ok={has_scale_note}",
             "verdict": "pass" if cp4_ok else ("fail" if strict_cp4 else "warn"),
+        })
+    elif custom_svg:
+        checks.append({
+            "id": "CP4", "target": "authored caption present with honest scale note",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: caption/scale note not generated from ledger",
+            "verdict": "not_run",
         })
     else:
         checks.append({
@@ -745,7 +770,11 @@ def build_rework_record(
             "total_elements": total_elements,
             "redrawn": redrawn,
         },
-        "one_command_rebuild": "python3 /skills/weekly-skill/fig.py patch" if stage == "patch" else "python3 /skills/weekly-skill/fig.py build",
+        "one_command_rebuild": (
+            "python3 /skills/weekly-skill/fig.py audit"
+            if stage == "audit"
+            else ("python3 /skills/weekly-skill/fig.py patch" if stage == "patch" else "python3 /skills/weekly-skill/fig.py build")
+        ),
         "data_propagation_verified": (dt5["verdict"] == "pass") if dt5 else None,
     }
 
@@ -1024,6 +1053,8 @@ def write_report_md(
             cap_txt_r = str(getattr(cap_obj, "text", cap_obj) or "").strip()
         if cap_txt_r:
             lines.append(f"- Figure caption: {_md_cell(cap_txt_r, 480)}")
+    elif stage == "audit":
+        lines.append("- Mode: Custom SVG audit (`custom_svg` escape hatch: multi-route export, DOM/editability/contract checks, manual provenance).")
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched).")
 
@@ -1128,7 +1159,12 @@ def write_report_md(
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
         lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")
-    lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record.get('one_command_rebuild', 'fig.py build')}`.")
+    _edit_src_hint = (
+        "`/app/output/figure.svg`"
+        if stage == "audit"
+        else "`/app/work/ledger.txt` (or `patch.txt`)"
+    )
+    lines.append(f"- To edit and re-export all formats: update {_edit_src_hint} and run `{rework_record.get('one_command_rebuild', 'fig.py build')}`.")
 
     # Enforce <= 150 lines strictly (AC12)
     final_lines = lines[:149]

@@ -1417,8 +1417,9 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
     return out
 
 
-def _render_panel_placeholder(p: PlacedPanel, font_stack: str) -> list[str]:
+def _render_panel_placeholder(p: PlacedPanel, font_stack: str, panel_label_upper: bool = False) -> list[str]:
     r = p.rect
+    disp_letter = p.letter.upper() if panel_label_upper else p.letter
     return [
         f'    <g id="panel-{_esc(p.letter)}" class="data-panel" data-kind="panel" data-panel-id="{_esc(p.spec.id)}">',
         f'      <rect id="box-panel-{_esc(p.letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
@@ -1426,7 +1427,7 @@ def _render_panel_placeholder(p: PlacedPanel, font_stack: str) -> list[str]:
         "      "
         + _render_multiline_text(
             f"letter-panel-{p.letter}",
-            [p.letter],
+            [disp_letter],
             r.x + 2.0,
             r.y + 12.0,
             12.0,
@@ -1550,12 +1551,13 @@ def render_svg(
     lines.append("  </g>")
 
     # Layer 5: Data Panels
+    panel_upper = bool(getattr(layout, "panel_label_upper", False))
     lines.append('  <g id="layer-panels" inkscape:groupmode="layer" inkscape:label="Data Panels">')
     for p in layout.panels:
         if extra_panel_svgs and p.spec.id in extra_panel_svgs:
             lines.append(extra_panel_svgs[p.spec.id])
         else:
-            lines.extend(_render_panel_placeholder(p, font_stack))
+            lines.extend(_render_panel_placeholder(p, font_stack, panel_label_upper=panel_upper))
     lines.append("  </g>")
 
     # Layer 6: Annotations (title, panel letter a, legend, caption)
@@ -1581,11 +1583,12 @@ def render_svg(
         )
     if layout.schematic_letter:
         sr = layout.schematic_rect
+        disp_sch_letter = layout.schematic_letter.upper() if panel_upper else layout.schematic_letter
         lines.append(
             "    "
             + _render_multiline_text(
                 "letter-panel-a",
-                [layout.schematic_letter],
+                [disp_sch_letter],
                 sr.x + 2.0,
                 sr.y + 12.0,
                 12.0,

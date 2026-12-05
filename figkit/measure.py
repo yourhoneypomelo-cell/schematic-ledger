@@ -931,13 +931,6 @@ def build_compliance_checks(
             if (ly1_hard_ok and m.label_other_edge_crossings == 0 and m.label_group_border_overlaps == 0)
             else ("warn" if ly1_hard_ok else "fail")
         )
-        _nov_ids = list(getattr(m, "node_overlap_ids", None) or [])
-        _gov_ids = list(getattr(m, "group_overlap_ids", None) or [])
-        _ly1_extra = ""
-        if _nov_ids:
-            _ly1_extra += f" node_pairs={_nov_ids[:4]}"
-        if _gov_ids:
-            _ly1_extra += f" group_pairs={_gov_ids[:4]}"
         checks.append({
             "id": "LY1", "target": "zero node, group, or edge-label overlap or foreign-edge label crossing", "target_source": target_source,
             "method": "layout_geometry", "expected": "0 overlaps, 0 label-to-other-edge crossings",
@@ -946,22 +939,20 @@ def build_compliance_checks(
                 f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}, "
                 f"label_other_edge_crossings={m.label_other_edge_crossings}, "
                 f"label_group_border_overlaps={m.label_group_border_overlaps}, "
-                f"label_max_drift_pt={m.label_max_drift_pt:.1f}{_ly1_extra}"
+                f"label_max_drift_pt={m.label_max_drift_pt:.1f}"
             ),
             "verdict": ly1_verdict,
         })
-        _ov_ids = list(getattr(m, "overflow_ids", None) or [])
         checks.append({
             "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,
             "method": "layout_typography", "expected": "0 overflows",
-            "observed": f"text_overflows={m.text_overflows}" + (f" ({', '.join(_ov_ids[:4])})" if _ov_ids else ""),
+            "observed": f"text_overflows={m.text_overflows}",
             "verdict": "pass" if m.text_overflows == 0 else "fail",
         })
-        _etn_ids = list(getattr(m, "edge_thru_node_ids", None) or [])
         checks.append({
             "id": "LY3", "target": "zero edges passing through nodes", "target_source": target_source,
             "method": "edge_segment_intersection", "expected": "0 edges_through_nodes",
-            "observed": f"edges_through_nodes={m.edges_through_nodes}" + (f" ({', '.join(_etn_ids[:4])})" if _etn_ids else ""),
+            "observed": f"edges_through_nodes={m.edges_through_nodes}",
             "verdict": "pass" if m.edges_through_nodes == 0 else "fail",
         })
         ly4_verdict = "pass" if m.edge_crossings <= 2 else "warn"
@@ -971,11 +962,10 @@ def build_compliance_checks(
             "observed": f"edge_crossings={m.edge_crossings}",
             "verdict": ly4_verdict,
         })
-        _bv_ids = list(getattr(m, "bounds_violation_ids", None) or [])
         checks.append({
             "id": "LY5", "target": "all elements inside canvas bounds", "target_source": target_source,
             "method": "canvas_bounds_check", "expected": "0 bounds_violations",
-            "observed": f"bounds_violations={m.bounds_violations}" + (f" ({', '.join(_bv_ids[:4])})" if _bv_ids else ""),
+            "observed": f"bounds_violations={m.bounds_violations}",
             "verdict": "pass" if m.bounds_violations == 0 else "fail",
         })
         print_scale = (
@@ -1013,11 +1003,10 @@ def build_compliance_checks(
             "observed": "0 orphans" if m.orphan_nodes == 0 else f"orphan_nodes={m.orphan_nodes}: {m.orphan_node_ids[:6]}",
             "verdict": "pass" if m.orphan_nodes == 0 else "fail",
         })
-        _eh_ids = list(getattr(m, "edge_thru_header_ids", None) or [])
         checks.append({
             "id": "LY9", "target": "zero edges crossing group header text", "target_source": target_source,
             "method": "layout_header_clearance_audit", "expected": "0 header collisions",
-            "observed": f"edges_through_group_headers={m.edges_through_group_headers}" + (f" ({', '.join(_eh_ids[:4])})" if _eh_ids else ""),
+            "observed": f"edges_through_group_headers={m.edges_through_group_headers}",
             "verdict": "pass" if m.edges_through_group_headers == 0 else "fail",
         })
         sq_ids = list(getattr(m, "squished_arrowhead_ids", None) or [])

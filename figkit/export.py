@@ -224,8 +224,6 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
 
     svg_raw = svg_path.read_text(encoding="utf-8-sig", errors="replace")
     svg_body = re.sub(r"<\?xml[^>]*\?>", "", svg_raw, count=1).strip()
-    # Strip Illustrator/Inkscape <!DOCTYPE svg ... [ <!ENTITY ...> ]> so HTML5 never leaks raw "]>" text
-    svg_body = re.sub(r"<!DOCTYPE\b[^>\[]*(?:\[[\s\S]*?\])?\s*>", "", svg_body, count=1, flags=re.I).strip()
     svg_body = _normalize_legacy_svg_css_for_render(svg_body)
     # For third-party SVGs with numeric width/height and no viewBox (e.g. Inkscape), add viewBox in HTML wrapper only
     m_svg_open = re.search(r"<svg\b[^>]*>", svg_body, flags=re.S)
@@ -262,20 +260,11 @@ _DOM_TEXT_BBOX_JS = r"""() => {
     };
     const out = [];
     for (const el of document.querySelectorAll('svg text')) {
-        if (el.closest('defs,symbol,marker,clipPath,mask,pattern')) continue;
         const txt = (el.textContent || '').trim();
         if (!txt) continue;
-        const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
-        let ancHidden = false;
-        for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
-            const pcs = getComputedStyle(p);
-            if (pcs.display === 'none' || parseFloat(pcs.opacity) === 0) { ancHidden = true; break; }
-        }
-        if (ancHidden) continue;
         const r = el.getBoundingClientRect();
         if (r.width < 1 || r.height < 1) continue;
-        const fs = parseFloat(cs.fontSize) || 12;
+        const fs = parseFloat(getComputedStyle(el).fontSize) || 12;
         const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
         const cls = (el.getAttribute('class') || '').toLowerCase();
         let angled = false;
@@ -342,116 +331,6 @@ _DOM_TEXT_BBOX_JS = r"""() => {
     }
     return out;
 }"""
-
-
-_DOM_ARROW_AUDIT_JS = r"""() => {
-    const inDefs = (el) => !!el.closest('defs,marker,clipPath,mask,pattern,symbol');
-    const svg = document.querySelector('svg');
-    if (!svg) return {connectors: [], shapes: []};
-    const svgR = svg.getBoundingClientRect();
-    const svgArea = Math.max(1, svgR.width * svgR.height);
-
-    const shapes = [];
-    for (const el of svg.querySelectorAll('[data-kind="node"], rect, circle, ellipse, polygon, text, path')) {
-        if (inDefs(el)) continue;
-        if (el.closest('[data-kind="edge"], [data-kind="legend"], [data-kind="annotation"]')) continue;
-        // Exclude group container boxes/headers (keep actual nodes inside groups) so detached arrows inside groups don't report d=0
-        if (el.closest('[data-kind="group"]') && !el.closest('[data-kind="node"]')) continue;
-        const tag = el.tagName.toLowerCase();
-        const r = el.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) continue;
-        if ((r.width * r.height) > 0.80 * svgArea) continue;
-        if (tag === 'path') {
-            if (el.getAttribute('marker-end') || el.getAttribute('marker-start')) continue;
-            const pst = getComputedStyle(el);
-            const pfill = (pst.fill || '').trim().toLowerCase();
-            if (!pfill || pfill === 'none' || pfill === 'transparent' || pfill === 'rgba(0, 0, 0, 0)') continue;
-            if (r.width < 14 || r.height < 10) continue;
-        }
-        shapes.push({
-            id: el.getAttribute('id') || '',
-            kind: el.getAttribute('data-kind') || tag,
-            x1: r.left, y1: r.top, x2: r.right, y2: r.bottom
-        });
-    }
-
-    const ptDist = (px, py, b) => {
-        if (px >= b.x1 && px <= b.x2 && py >= b.y1 && py <= b.y2) return 0;
-        const cx = Math.min(Math.max(px, b.x1), b.x2);
-        const cy = Math.min(Math.max(py, b.y1), b.y2);
-        return Math.hypot(px - cx, py - cy);
-    };
-
-    const connectors = [];
-    const seen = new Set();
-    const cands = svg.querySelectorAll('[data-kind="edge"] path, [data-kind="edge"] line, path[marker-end], path[marker-start], line[marker-end], line[marker-start], polyline[marker-end], polyline[marker-start], path[style*="marker-"], line[style*="marker-"], polyline[style*="marker-"]');
-    for (const el of cands) {
-        if (seen.has(el) || inDefs(el)) continue;
-        seen.add(el);
-        const st = getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden') continue;
-        const edgeGrp = el.closest('[data-kind="edge"]');
-        // Skip T-bar head <line> stubs inside generated edge groups that already have a backbone <path>
-        if (edgeGrp && el.tagName.toLowerCase() === 'line' && edgeGrp.querySelector('path')) continue;
-        if (typeof el.getTotalLength !== 'function' || typeof el.getPointAtLength !== 'function') continue;
-        let len = 0;
-        try { len = el.getTotalLength(); } catch (e) { continue; }
-        if (!isFinite(len) || len < 4) continue;
-        let ctm = null;
-        try { ctm = el.getScreenCTM(); } catch (e) { continue; }
-        if (!ctm) continue;
-        let p0, p1;
-        try {
-            p0 = el.getPointAtLength(0);
-            p1 = el.getPointAtLength(len);
-        } catch (e) { continue; }
-        const mapPt = (pt) => ({
-            x: ctm.a * pt.x + ctm.c * pt.y + ctm.e,
-            y: ctm.b * pt.x + ctm.d * pt.y + ctm.f
-        });
-        const sPt = mapPt(p0);
-        const ePt = mapPt(p1);
-        const cid = el.getAttribute('id') || (edgeGrp ? (edgeGrp.getAttribute('id') || '') : '');
-        const isGen = !!edgeGrp;
-        let dStart = 9999, dEnd = 9999;
-        for (const sh of shapes) {
-            if (cid && sh.id && sh.id === cid) continue;
-            const ds = ptDist(sPt.x, sPt.y, sh);
-            if (ds < dStart) dStart = ds;
-            const de = ptDist(ePt.x, ePt.y, sh);
-            if (de < dEnd) dEnd = de;
-        }
-        connectors.push({
-            id: cid,
-            is_gen: isGen,
-            d_start: shapes.length ? Math.round(dStart * 10) / 10 : null,
-            d_end: shapes.length ? Math.round(dEnd * 10) / 10 : null
-        });
-    }
-    return {connectors: connectors, shape_count: shapes.length};
-}"""
-
-
-def _summarize_dom_arrows(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {"ran": False, "connector_count": 0, "shape_count": 0, "connectors": [], "detached_gen": []}
-    conns = raw.get("connectors") or []
-    detached_gen: list[dict[str, Any]] = []
-    for c in conns:
-        if not isinstance(c, dict) or not c.get("is_gen"):
-            continue
-        ds = c.get("d_start")
-        de = c.get("d_end")
-        worst = max(float(ds) if ds is not None else 0.0, float(de) if de is not None else 0.0)
-        if worst > 16.0:
-            detached_gen.append({"id": c.get("id") or "", "d_start": ds, "d_end": de})
-    return {
-        "ran": True,
-        "connector_count": len(conns),
-        "shape_count": int(raw.get("shape_count") or 0),
-        "connectors": conns,
-        "detached_gen": detached_gen,
-    }
 
 
 def _summarize_dom_boxes(
@@ -600,10 +479,6 @@ def _export_chromium(
                         try:
                             boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
                             dom_audit = _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
-                            try:
-                                dom_audit["arrow_audit"] = _summarize_dom_arrows(page.evaluate(_DOM_ARROW_AUDIT_JS))
-                            except Exception:
-                                dom_audit["arrow_audit"] = {"ran": False, "connector_count": 0, "connectors": [], "detached_gen": []}
                         except Exception:
                             dom_audit = None
                     if png_path is not None:
@@ -668,10 +543,6 @@ def _export_chromium_pair_png(
                 if collect_before_dom:
                     try:
                         b_dom = _summarize_dom_boxes(page_b.evaluate(_DOM_TEXT_BBOX_JS), vw_b, vh_b, edited_ids=edited_ids)
-                        try:
-                            b_dom["arrow_audit"] = _summarize_dom_arrows(page_b.evaluate(_DOM_ARROW_AUDIT_JS))
-                        except Exception:
-                            b_dom["arrow_audit"] = {"ran": False, "connector_count": 0, "connectors": [], "detached_gen": []}
                     except Exception:
                         b_dom = None
                 before_png.parent.mkdir(parents=True, exist_ok=True)
@@ -728,10 +599,6 @@ def audit_rendered_svg_dom(
                 _attach_offline_route(page)
                 page.set_content(html, wait_until="domcontentloaded", timeout=30000)
                 boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
-                try:
-                    raw_arr = page.evaluate(_DOM_ARROW_AUDIT_JS)
-                except Exception:
-                    raw_arr = None
             finally:
                 browser.close()
     except Exception as exc:
@@ -739,9 +606,7 @@ def audit_rendered_svg_dom(
             _PLAYWRIGHT_FAILED_REASON = f"chromium_error: {exc}"
         return {"ran": False, "error": str(exc), "clipped": [], "overlaps": [], "edited_issues": []}
 
-    out_dom = _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
-    out_dom["arrow_audit"] = _summarize_dom_arrows(raw_arr)
-    return out_dom
+    return _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
 
 
 def _find_chromium_cli() -> Optional[str]:
@@ -1076,25 +941,15 @@ def _export_matplotlib(
         plt.rcParams["ps.fonttype"] = 42
         plt.rcParams["font.family"] = "sans-serif"
         font_list_mpl = list(mpl_font_stack(layout.font_family or "Arial"))
-        # Append CJK sans-serif fonts when figure contains CJK text (nodes/groups/edges/captions/panels) so matplotlib fallback never renders tofu boxes
-        _panel_txt_parts: list[str] = []
-        for _pp in (layout.panels or []):
-            _panel_txt_parts.extend([_pp.title or "", _pp.spec.title or "", _pp.spec.xlabel or "", _pp.spec.ylabel or ""])
-        for _bp in (bound_panels or []):
-            _panel_txt_parts.extend(list(getattr(_bp.table, "columns", None) or []))
-            for _rw in (getattr(_bp.table, "rows", None) or [])[:20]:
-                _panel_txt_parts.extend(str(v) for v in _rw.values())
+        # Append CJK sans-serif fonts when figure contains CJK text so matplotlib fallback never renders tofu boxes
         _has_cjk_layout = bool(
             re.search(
                 r"[\u4e00-\u9fff]",
                 " ".join(
                     list(layout.title_lines or [])
-                    + list(layout.caption_lines or [])
                     + [n.spec.label for n in layout.nodes]
                     + [g.spec.label for g in layout.groups]
                     + [e.label_text for e in layout.edges]
-                    + [it.label for it in (layout.legend_items or [])]
-                    + _panel_txt_parts
                 ),
             )
         )

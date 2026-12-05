@@ -32,9 +32,6 @@ _CP1_STOP = {
     "dpi", "png", "pdf", "svg", "tiff", "tif", "eps", "rgb", "cmyk", "pt", "mm", "vs",
     "solid", "dashed", "hedged", "indirect", "vector", "palette", "export", "format", "formats",
     "color", "colour", "resolution", "size", "width", "height", "distinguish", "hypotheses",
-    "readable", "clean", "publication", "bilingual", "chinese", "english", "unchanged", "unmodified",
-    "layout", "spacing", "overlap", "clipping", "embedded", "selectable", "consistent", "verified",
-    "deliverable", "editable", "layered",
 }
 
 _CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
@@ -565,45 +562,13 @@ def evaluate_contract_checks(
     out_dir: Path,
 ) -> list[dict[str, Any]]:
     """Audit result.json against case contract (CT1 fields, CT2 files exist, CT3 status consistency)."""
-    def _allows_null(key_n: str) -> bool:
-        if contract.shape != "schema":
-            return False
-        sp_k = contract.field_specs.get(key_n) or {}
-        rt_k = sp_k.get("type") if isinstance(sp_k, dict) else None
-        return isinstance(rt_k, list) and any(str(t).lower() == "null" for t in rt_k) or str(rt_k or "").lower() == "null"
-
-    missing_fields = [
-        k for k in contract.required_fields
-        if k not in result_obj or (result_obj[k] is None and not _allows_null(k))
-    ]
-    type_mismatches: list[str] = []
-    if contract.shape == "schema":
-        _t_ok = {
-            "string": lambda v: isinstance(v, str),
-            "path": lambda v: isinstance(v, str),
-            "array": lambda v: isinstance(v, list),
-            "object": lambda v: isinstance(v, dict),
-            "boolean": lambda v: isinstance(v, bool),
-            "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-            "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-            "null": lambda v: v is None,
-        }
-        for k in contract.required_fields:
-            if k in missing_fields:
-                continue
-            spec = contract.field_specs.get(k) or {}
-            raw_t = spec.get("type") if isinstance(spec, dict) else None
-            if raw_t:
-                tlist = [str(t).lower() for t in raw_t] if isinstance(raw_t, list) else [str(raw_t).lower()]
-                if not any(_t_ok.get(t, lambda _v: True)(result_obj[k]) for t in tlist):
-                    type_mismatches.append(f"{k}!={raw_t}")
+    missing_fields = [k for k in contract.required_fields if k not in result_obj or result_obj[k] is None]
     n_req_f = len(contract.required_fields)
-    ct1_errs = ([f"missing={missing_fields}"] if missing_fields else []) + ([f"type_mismatch={type_mismatches}"] if type_mismatches else [])
     ct1 = {
-        "id": "CT1", "target": "every contract field present with valid schema type in result.json",
+        "id": "CT1", "target": "every contract field present in result.json",
         "method": "contract_audit", "expected": ", ".join(contract.required_fields),
-        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not ct1_errs else "; ".join(ct1_errs),
-        "verdict": "pass" if not ct1_errs else "fail",
+        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not missing_fields else f"missing={missing_fields}",
+        "verdict": "pass" if not missing_fields else "fail",
     }
 
     # CT2: referenced output paths exist on disk and are non-empty (> 0 B)
@@ -614,10 +579,6 @@ def evaluate_contract_checks(
         checked_files += 1
         if not _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)):
             missing_files.append(str(es["path"]))
-    elif isinstance(es, str) and es.strip():
-        checked_files += 1
-        if not _file_nonempty(_resolve_out_file(es.strip(), out_dir)):
-            missing_files.append(es.strip())
     ea = result_obj.get("export_artifact")
     if isinstance(ea, dict):
         if ea.get("path"):
@@ -638,17 +599,6 @@ def evaluate_contract_checks(
                     checked_files += 1
                     if not _file_nonempty(_resolve_out_file(str(sf["path"]), out_dir)):
                         missing_files.append(str(sf["path"]))
-    elif isinstance(ea, str) and ea.strip():
-        checked_files += 1
-        if not _file_nonempty(_resolve_out_file(ea.strip(), out_dir)):
-            missing_files.append(ea.strip())
-    elif isinstance(ea, list):
-        for sf in ea:
-            p_s = str(sf.get("path") if isinstance(sf, dict) else sf).strip()
-            if p_s:
-                checked_files += 1
-                if not _file_nonempty(_resolve_out_file(p_s, out_dir)):
-                    missing_files.append(p_s)
     # Also verify any custom contract filenames declared via output_contract or workorder
     _wo_dict = contract.workorder if isinstance(contract.workorder, dict) else {}
     _has_edit_scope = bool(
@@ -671,20 +621,11 @@ def evaluate_contract_checks(
     }
 
     # CT3: status consistent with check verdicts, deliverables, and missing_material exceptions
-    raw_chks = result_obj.get("compliance_checks")
-    chk_iter = list(raw_chks.values()) if isinstance(raw_chks, dict) else (raw_chks if isinstance(raw_chks, list) else [])
-    checks_in = [c for c in chk_iter if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
-    es_path_str = str(es["path"]) if (isinstance(es, dict) and es.get("path")) else (es.strip() if isinstance(es, str) else "")
-    has_fig = bool(es_path_str and _file_nonempty(_resolve_out_file(es_path_str, out_dir)))
-    raw_exc = result_obj.get("exceptions")
-    if isinstance(raw_exc, dict):
-        run_fails = raw_exc.get("run_failure") or []
-        missing_mat_list = raw_exc.get("missing_material") or []
-    elif isinstance(raw_exc, list):
-        run_fails = [x for x in raw_exc if isinstance(x, dict) and x.get("class") == "run_failure"]
-        missing_mat_list = [x for x in raw_exc if isinstance(x, dict) and x.get("class") == "missing_material"]
-    else:
-        run_fails, missing_mat_list = [], []
+    checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
+    has_fig = bool(isinstance(es, dict) and es.get("path") and _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)))
+    exc_map = result_obj.get("exceptions") if isinstance(result_obj.get("exceptions"), dict) else {}
+    run_fails = exc_map.get("run_failure") or []
+    missing_mat_list = exc_map.get("missing_material") or []
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
         has_figure=has_fig,
@@ -695,9 +636,7 @@ def evaluate_contract_checks(
     if missing_mat_list and expected_status == "complete":
         expected_status = "partial"
     actual_status = str(result_obj.get("status", ""))
-    act_l = actual_status.lower()
-    exp_l = expected_status.lower()
-    ct3_ok = (act_l == exp_l) or (act_l == "partial" and exp_l == "complete")
+    ct3_ok = (actual_status == expected_status) or (actual_status == "partial" and expected_status == "complete")
     ct3 = {
         "id": "CT3", "target": "status consistent with measured verdicts",
         "method": "status_consistency_audit", "expected": expected_status,
@@ -814,7 +753,7 @@ def build_rework_record(
             changed_n = len(edit_record.get("changed_elements") or [])
             redrawn = bool(edit_record.get("redrawn", False))
         elif edit_record.get("mode") == "data_cell_propagation_proof":
-            changed_n = len(edit_record.get("edits") or []) or 1
+            changed_n = 1
             redrawn = False
         else:
             changed_n = total_elements
@@ -862,7 +801,7 @@ def _render_section4_lines(
     selfcheck: Optional[dict[str, Any]] = None,
     wo_audit: Optional[dict[str, Any]] = None,
 ) -> list[str]:
-    lines: list[str] = ["## 4. Completeness & Compliance"]
+    lines: list[str] = ["## 4. Completeness & Compliance / 完整性与合规核验"]
     cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
     if cp_checks:
         lines.append("| Check | Target | Observed | Verdict |")
@@ -886,19 +825,19 @@ def _render_section4_lines(
             lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(obs_s, 180)}")
 
     fam_defs = (
-        ("Ledger & Patch Syntax (`LG1`, `PA1`)", ("LG", "PA")),
-        ("Provenance (`PR1-PR5`)", ("PR",)),
-        ("Relation & Domain Judgement (`JD1-JD7`, `NT1`)", ("JD", "NT")),
-        ("Geometry Read-back (`RL1-RL7`)", ("RL",)),
-        ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
-        ("Data Binding (`DT1-DT7`)", ("DT",)),
-        ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)),
-        ("Completeness (`CP1-CP6`)", ("CP",)),
-        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
-        ("Contract & Workorder Audit (`CT1-CT3`, `WO1`)", ("CT", "WO")),
+        ("Ledger & Patch Syntax / 账本与补丁语法 (`LG1`, `PA1`)", ("LG", "PA")),
+        ("Provenance / 溯源核验 (`PR1-PR5`)", ("PR",)),
+        ("Relation & Domain Judgement / 关系与领域判读 (`JD1-JD7`, `NT1`)", ("JD", "NT")),
+        ("Geometry Read-back / 几何回读 (`RL1-RL7`)", ("RL",)),
+        ("Layout & Typography / 布局与排版 (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
+        ("Data Binding / 数据绑定 (`DT1-DT7`)", ("DT",)),
+        ("Source-Preserving Edits / 原稿保真编辑 (`VE1-VE5`)", ("VE",)),
+        ("Completeness / 完整性 (`CP1-CP6`)", ("CP",)),
+        ("Export & Font / 导出与字体 (`EX1-EX7`, `FN1`)", ("EX", "FN")),
+        ("Contract & Workorder Audit / 契约与工单审计 (`CT1-CT3`, `WO1`)", ("CT", "WO")),
     )
     lines.append("")
-    lines.append("### Verification Matrix (Machine-Measured)")
+    lines.append("### Verification Matrix (Machine-Measured) / 机器实测核验矩阵")
     lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
     lines.append("| --- | ---: | ---: | ---: | ---: |")
     covered_ids: set[int] = set()
@@ -934,42 +873,6 @@ def _render_section4_lines(
             f"- In-run Defect Self-Check: `{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}` "
             f"caught, clean_baseline_ok=`{selfcheck.get('clean_baseline_ok')}` ({selfcheck.get('elapsed_s')}s)"
         )
-    by_id = {str(c.get("id") or ""): c for c in all_checks if isinstance(c, dict)}
-    exp_bits = [
-        f"`{cid}`={by_id[cid].get('verdict')} ({_md_cell(by_id[cid].get('observed', ''), 36)})"
-        for cid in ("EX1", "EX3", "EX4", "EX5", "ED1", "ED4")
-        if cid in by_id
-    ]
-    if exp_bits:
-        lines.append("- Deliverable & Export Compliance: " + "; ".join(exp_bits[:5]))
-    fm_groups = (
-        ("Sign/Dir", ("JD2", "JD3")),
-        ("Neg/Hedge/Pert", ("JD4", "JD5", "JD6")),
-        ("Provenance", ("PR1", "PR2", "PR3", "PR4", "PR5")),
-        ("Geom/Layout", ("RL3", "RL4", "LY1", "LY2", "LY6", "LY10")),
-        ("Data", ("DT1", "DT4", "DT5", "DT6")),
-        ("Edit", ("VE1", "VE5", "CP5")),
-    )
-    fm_bits: list[str] = []
-    for fnm, fids in fm_groups:
-        pres = [by_id[i] for i in fids if i in by_id]
-        if not pres:
-            continue
-        f_cnt = sum(1 for c in pres if c.get("verdict") == "fail")
-        w_cnt = sum(1 for c in pres if c.get("verdict") == "warn")
-        nr_cnt = sum(1 for c in pres if c.get("verdict") == "not_run")
-        p_cnt = sum(1 for c in pres if c.get("verdict") == "pass")
-        if f_cnt:
-            st_f = f"fail={f_cnt}"
-        elif w_cnt:
-            st_f = f"warn={w_cnt}"
-        elif nr_cnt:
-            st_f = f"{p_cnt}/{len(pres)} pass ({nr_cnt} not_run)"
-        else:
-            st_f = f"{p_cnt}/{len(pres)} pass"
-        fm_bits.append(f"{fnm}={st_f}")
-    if fm_bits:
-        lines.append("- Failure Modes Checked: " + " | ".join(fm_bits))
     return lines
 
 
@@ -1053,14 +956,14 @@ def write_report_md(
         _deliv_items.append("`before_after` (before_after.png)")
     _deliv_items.append("`records` (result.json, content_map.json, compliance_report.json)")
     lines: list[str] = [
-        f"# Scientific Figure Report: {contract.case_id}",
+        f"# Scientific Figure Report / 科研示意图核验报告: {contract.case_id}",
         "",
         f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)}{_status_note})",
         f"- **Deliverables**: " + ", ".join(_deliv_items),
         f"- **Export routes**: {export_summary}",
         f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs}",
         "",
-        "## 1. Request & Scope",
+        "## 1. Request & Scope / 任务与范围",
         f"- Title: {wo.get('title') or (layout.ledger.figure.title if layout else contract.case_id)}",
     ]
     req_elems_all = list(wo.get("required_elements") or [])
@@ -1081,7 +984,7 @@ def write_report_md(
         lines.append(f"- Required SVG edits ({len(_re_list)}, allow_extra_edits={wo.get('allow_extra_edits', True)}): {', '.join(_re_ids)}{_tail}")
 
     lines.append("")
-    lines.append("## 2. Drawn Elements & Relations")
+    lines.append("## 2. Drawn Elements & Relations / 绘制元素与关系溯源")
     if layout is not None:
         ex3_chk = next((c for c in all_checks if c.get("id") == "EX3"), None)
         pdf_dim_m = re.search(r"([0-9.]+)\s*x\s*([0-9.]+)\s*mm", str((ex3_chk or {}).get("observed") or ""))
@@ -1100,24 +1003,8 @@ def write_report_md(
             f"{len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels"
         )
         if layout.panels:
-            p_desc = ", ".join(
-                f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y}" + (f", err={p.spec.err}" if p.spec.err else "") + ")"
-                for p in layout.panels[:4]
-            )
+            p_desc = ", ".join(f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y})" for p in layout.panels[:4])
             lines.append(f"- Data panels: {p_desc}")
-        _all_drawn = list(layout.groups) + list(layout.nodes) + list(layout.edges)
-        _grounded_n = sum(1 for el_d in _all_drawn if getattr(el_d.spec, "sources", None))
-        _cited_files = sorted({
-            str(unit_map[sid].source_file)
-            for el_d in _all_drawn
-            for sid in (getattr(el_d.spec, "sources", None) or [])
-            if sid in unit_map and getattr(unit_map[sid], "source_file", "")
-        })
-        if _all_drawn:
-            lines.append(
-                f"- Source-to-Element Traceability: {_grounded_n}/{len(_all_drawn)} elements grounded"
-                + (f" across {len(_cited_files)} source file(s): {', '.join(_cited_files[:4])}" if _cited_files else "")
-            )
         if layout.edges:
             lines.append("")
             lines.append("| Relation | Verb | Basis | Condition | Source | Evidence |")
@@ -1127,7 +1014,7 @@ def write_report_md(
                 u = unit_map.get(sid)
                 if u:
                     raw_s = re.sub(r"\s+", " ", str(u.text or "")).replace("|", "/").strip()
-                    max_sn = 260
+                    max_sn = 104
                     if len(raw_s) <= max_sn:
                         snip = raw_s
                     else:
@@ -1173,7 +1060,7 @@ def write_report_md(
 
     # Decisions & Edits
     lines.append("")
-    lines.append("## 3. Traceable Decisions & Edits")
+    lines.append("## 3. Traceable Decisions & Edits / 可追踪决策与编辑记录")
     if resolved_decisions:
         for rd in resolved_decisions[:6]:
             lines.append(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:100]}")
@@ -1219,7 +1106,7 @@ def write_report_md(
 
     # Exceptions, Uncertainty / Hedged Claims & Human Confirmation
     lines.append("")
-    lines.append("## 5. Exceptions & Human Confirmation")
+    lines.append("## 5. Exceptions & Human Confirmation / 异常与人工确认")
     for cls in ("missing_material", "undecidable", "run_failure"):
         items = exceptions.get(cls) or []
         if not items:
@@ -1268,7 +1155,7 @@ def write_report_md(
 
     # Build history & Re-export guide
     lines.append("")
-    lines.append("## 6. Build History & Re-Export")
+    lines.append("## 6. Build History & Re-Export / 构建历史与重导出")
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
         lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")

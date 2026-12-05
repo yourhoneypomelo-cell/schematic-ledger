@@ -23,7 +23,7 @@ from typing import Any, Optional
 from .contract import CaseContract, load_case_contract, write_result_json
 from .ledger import write_starter
 
-_ABBREVS = ("Fig.", "Figs.", "Supp.", "Ref.", "Refs.", "e.g.", "i.e.", "et al.", "vs.", "adj.", "ca.", "No.", "Vol.")
+_ABBREVS = ("Fig.", "Figs.", "Ref.", "Refs.", "e.g.", "i.e.", "et al.", "vs.", "adj.", "ca.", "No.", "Vol.")
 
 _STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this", "not", "into", "over", "each",
@@ -132,32 +132,9 @@ def split_sentences(text: str) -> list[str]:
         r"(?:(?<=[.!?])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])|(?<=[。！？])\s*)",
         masked,
     )
-    # Re-attach standalone caption headers (e.g. "Figure 1.", "Fig. 3a.", "Figs. 1-2.", "Supp. Fig. 1.", "图 1.")
-    # plus chained single-letter subpanel markers ("A.") to their following title/body sentence.
-    _cap_hdr_only_re = re.compile(
-        r"^(?:(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:figs?(?:ure)?\.?|scheme)\s*s?\d+(?:\s*[–\-]\s*s?\d+)?(?:[a-z](?:\s*[,–\-]\s*[a-z])*)?|(?:补充|附)?图\s*s?\d+(?:[a-z](?:\s*[,–\-]\s*[a-z])*)?)\.$",
-        re.IGNORECASE,
-    )
-    _subpanel_tok_re = re.compile(r"^[A-Za-z]\.$")
-    merged_parts: list[str] = []
-    i_p = 0
-    while i_p < len(parts):
-        cur_p = parts[i_p].replace("<D>", ".").strip()
-        if _cap_hdr_only_re.match(cur_p) and (i_p + 1) < len(parts):
-            i_p += 1
-            acc = cur_p
-            while i_p < len(parts):
-                nxt_p = parts[i_p].replace("<D>", ".").strip()
-                acc = f"{acc} {nxt_p}".strip()
-                i_p += 1
-                if not _subpanel_tok_re.match(nxt_p):
-                    break
-            merged_parts.append(acc)
-            continue
-        merged_parts.append(cur_p)
-        i_p += 1
     out: list[str] = []
-    for ps in merged_parts:
+    for p in parts:
+        ps = p.replace("<D>", ".").strip()
         min_len = 5 if re.search(r"[\u4e00-\u9fff]", ps) else 12
         if len(ps) >= min_len:
             out.append(ps)
@@ -274,173 +251,6 @@ def probe_environment() -> dict[str, Any]:
 # Source extractors (PDF, text/HTML, CSV/TSV, JSON workorder, SVG)
 # ---------------------------------------------------------------------------
 
-_SUBSCRIPT_NUM_RE = re.compile(r"^[1-9]\d?$")
-_CHEM_TRAIL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9()+\-−]{0,12}$")
-
-
-def _extract_pymupdf_page_text(page: Any) -> str:
-    """Extract PyMuPDF page text with span-geometry chemical subscript joining and triggered 2-column reading order.
-
-    Preserves native block order on well-ordered PDFs (0 sentence-ID drift) while repairing genuinely
-    row-interleaved 2-column PDFs and line-broken subscripts (e.g. CO\\n2 -> CO2, H\\n2\\nO -> H2O).
-    """
-    try:
-        _fitz_mod = sys.modules.get("fitz")
-        _dict_flags = getattr(_fitz_mod, "TEXTFLAGS_TEXT", 195) if _fitz_mod is not None else 195
-        try:
-            pdict = page.get_text("dict", flags=_dict_flags)
-        except TypeError:
-            pdict = page.get_text("dict")
-        pw = float(pdict.get("width") or (page.rect.width if page.rect else 0.0))
-    except Exception:
-        return page.get_text("text") or ""
-
-    raw_blocks = pdict.get("blocks") or []
-    t_blocks: list[tuple[float, float, float, float, str]] = []
-
-    for blk in raw_blocks:
-        if blk.get("type") != 0:
-            continue
-        bb = blk.get("bbox") or (0.0, 0.0, 0.0, 0.0)
-        lines_out: list[str] = []
-        # Flatten spans per line while recording bbox/size to join lowered lone subscript digits cleanly
-        line_items: list[tuple[str, float, float, float, float, float, float]] = []
-        for ln in blk.get("lines") or []:
-            spans = [sp for sp in (ln.get("spans") or []) if str(sp.get("text") or "")]
-            if not spans:
-                continue
-            buf = ""
-            prev_sp: Optional[dict[str, Any]] = None
-            for sp in spans:
-                stxt = str(sp.get("text") or "")
-                s_sz = float(sp.get("size") or 0.0)
-                s_bb = sp.get("bbox") or (0.0, 0.0, 0.0, 0.0)
-                if prev_sp is not None:
-                    p_sz = float(prev_sp.get("size") or 0.0)
-                    p_bb = prev_sp.get("bbox") or (0.0, 0.0, 0.0, 0.0)
-                    st_strip = stxt.strip()
-                    is_sub_num = (
-                        bool(_SUBSCRIPT_NUM_RE.match(st_strip))
-                        and p_sz > 0.0
-                        and s_sz < p_sz * 0.92
-                        and abs(float(s_bb[0]) - float(p_bb[2])) <= 6.0
-                        and (float(p_bb[1]) - 2.0) <= float(s_bb[1]) <= (float(p_bb[3]) + 4.0)
-                        and bool(buf)
-                        and buf[-1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz)"
-                    )
-                    if is_sub_num:
-                        buf = buf.rstrip() + st_strip + (" " if stxt != stxt.rstrip() else "")
-                        prev_sp = sp
-                        continue
-                buf += stxt
-                prev_sp = sp
-            lbb = ln.get("bbox") or (0.0, 0.0, 0.0, 0.0)
-            sz_max = max((float(sp.get("size") or 0.0) for sp in spans), default=0.0)
-            sz_min = min((float(sp.get("size") or 0.0) for sp in spans if str(sp.get("text") or "").strip()), default=sz_max)
-            line_items.append((buf, float(lbb[0]), float(lbb[1]), float(lbb[2]), float(lbb[3]), sz_max, sz_min))
-
-        # Join cross-line chemical/gene subscripts when PyMuPDF placed the lone subscript digit on its own line
-        i_l = 0
-        while i_l < len(line_items):
-            ltxt, lx0, ly0, lx1, ly1, lsz_max, _ = line_items[i_l]
-            cur_txt = ltxt
-            cur_x1, cur_y0, cur_y1, cur_sz = lx1, ly0, ly1, lsz_max
-            while (i_l + 1) < len(line_items):
-                ntxt, nx0, ny0, nx1, ny1, nsz_max, _ = line_items[i_l + 1]
-                ns = ntxt.strip()
-                if (
-                    _SUBSCRIPT_NUM_RE.match(ns)
-                    and cur_sz > 0.0
-                    and nsz_max < cur_sz * 0.92
-                    and abs(nx0 - cur_x1) <= 6.0
-                    and (cur_y0 - 2.0) <= ny0 <= (cur_y1 + 4.0)
-                    and cur_txt.rstrip()
-                    and cur_txt.rstrip()[-1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz)"
-                ):
-                    cur_txt = cur_txt.rstrip() + ns
-                    cur_x1 = nx1
-                    i_l += 1
-                    # Also re-attach immediate trailing element/ion span on the next line (e.g. H2 + O -> H2O)
-                    if (i_l + 1) < len(line_items):
-                        ttxt, tx0, ty0, tx1, ty1, tsz_max, _ = line_items[i_l + 1]
-                        ts = ttxt.strip()
-                        if (
-                            ts
-                            and ts[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZ()+-−"
-                            and _CHEM_TRAIL_RE.match(ts)
-                            and abs(tx0 - cur_x1) <= 2.2
-                            and abs(ty0 - cur_y0) <= max(4.0, 0.45 * cur_sz)
-                        ):
-                            cur_txt = cur_txt + ts
-                            cur_x1 = tx1
-                            i_l += 1
-                    continue
-                break
-            lines_out.append(cur_txt)
-            i_l += 1
-
-        btxt = "\n".join(lines_out).strip()
-        if btxt:
-            t_blocks.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]), btxt))
-
-    if not t_blocks:
-        return page.get_text("text") or ""
-
-    # Trigger spanning-zone L->R column reorder ONLY when genuine row-interleaving is detected
-    def _col_side(b: tuple[float, float, float, float, str]) -> int:
-        if pw <= 100.0:
-            return 0
-        x0, _, x1, _, txt = b
-        w = x1 - x0
-        if len(txt) < 40 or w < 0.22 * pw or w > 0.56 * pw:
-            return 0
-        if x1 <= 0.56 * pw:
-            return -1
-        if x0 >= 0.44 * pw:
-            return 1
-        return 0
-
-    sides = [_col_side(b) for b in t_blocks]
-    n_left = sum(1 for s in sides if s == -1)
-    n_right = sum(1 for s in sides if s == 1)
-    switches = 0
-    prev_side = 0
-    prev_y = 0.0
-    for b, sd in zip(t_blocks, sides):
-        if sd == 0:
-            continue
-        if prev_side and sd != prev_side and abs(b[1] - prev_y) <= 24.0:
-            switches += 1
-        prev_side = sd
-        prev_y = b[1]
-
-    if n_left >= 3 and n_right >= 3 and switches >= 3:
-        # Partition into spanning-block zones and order Left column then Right column within each zone
-        ordered: list[tuple[float, float, float, float, str]] = []
-        zone: list[tuple[float, float, float, float, str]] = []
-        mid_x = 0.50 * pw
-        for b in sorted(t_blocks, key=lambda r: (round(r[1], 1), round(r[0], 1))):
-            is_span = (b[2] - b[0]) > 0.58 * pw or (b[0] < 0.42 * pw and b[2] > 0.58 * pw)
-            if is_span:
-                if zone:
-                    left_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) < mid_x], key=lambda r: (r[1], r[0]))
-                    right_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) >= mid_x], key=lambda r: (r[1], r[0]))
-                    ordered.extend(left_z)
-                    ordered.extend(right_z)
-                    zone = []
-                ordered.append(b)
-            else:
-                zone.append(b)
-        if zone:
-            left_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) < mid_x], key=lambda r: (r[1], r[0]))
-            right_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) >= mid_x], key=lambda r: (r[1], r[0]))
-            ordered.extend(left_z)
-            ordered.extend(right_z)
-        return "\n".join(b[4] for b in ordered)
-
-    return "\n".join(b[4] for b in t_blocks)
-
-
 def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tuple[int, str]], str, list[int]]:
     """Return ([(page_no, text), ...], extractor_name, unread_pages)."""
     pages: list[tuple[int, str]] = []
@@ -453,7 +263,7 @@ def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tupl
 
             doc = fitz.open(str(pdf_path))
             for idx, page in enumerate(doc, 1):
-                pages.append((idx, _extract_pymupdf_page_text(page)))
+                pages.append((idx, page.get_text("text") or ""))
             doc.close()
             extractor = "pymupdf"
         except Exception:
@@ -668,9 +478,25 @@ def _detect_figure_bbox(
     non_margin = [r for r in raw_rects if r[3] >= 36.0 and r[1] <= ph - 36.0]
     g_rects = non_margin if non_margin else raw_rects
 
+    # Cluster graphic rects into vertical bands (24 pt merge gap)
+    g_rects.sort(key=lambda r: (r[1], r[0]))
+    bands: list[list[float]] = []
+    for x0, y0, x1, y1 in g_rects:
+        if bands and y0 <= bands[-1][3] + 24.0:
+            b = bands[-1]
+            b[0] = min(b[0], x0)
+            b[1] = min(b[1], y0)
+            b[2] = max(b[2], x1)
+            b[3] = max(b[3], y1)
+        else:
+            bands.append([x0, y0, x1, y1])
+
+    valid_bands = [b for b in bands if (b[2] - b[0]) >= 40.0 and (b[3] - b[1]) >= 40.0]
+    if not valid_bands:
+        return None
+
     text_blocks: list[tuple[float, float, float, float, str]] = []
     cap_blocks: list[tuple[float, float, float, float, str, bool]] = []
-    body_prose_blocks: list[tuple[float, float, float, float]] = []
     try:
         for blk in page.get_text("blocks") or []:
             if len(blk) >= 7 and blk[6] == 0:
@@ -679,53 +505,11 @@ def _detect_figure_bbox(
                 if not btxt:
                     continue
                 text_blocks.append((bx0, by0, bx1, by1, btxt))
-                is_cb = bool(_CAPTION_RE.search(btxt) or _RAW_CAP_LINE_RE.search(btxt))
-                if is_cb:
+                if _CAPTION_RE.search(btxt) or _RAW_CAP_LINE_RE.search(btxt):
                     hit_target = bool(fig_re is not None and fig_re.search(btxt))
                     cap_blocks.append((bx0, by0, bx1, by1, btxt, hit_target))
-                elif len(btxt) >= 120 and (bx1 - bx0) >= 0.35 * pw:
-                    body_prose_blocks.append((bx0, by0, bx1, by1))
     except Exception:
         pass
-
-    # Cluster graphic rects into vertical bands (24 pt tight merge, then prose-aware <= 60 pt multi-panel merge)
-    g_rects.sort(key=lambda r: (r[1], r[0]))
-    raw_bands: list[list[float]] = []
-    for x0, y0, x1, y1 in g_rects:
-        if raw_bands and y0 <= raw_bands[-1][3] + 24.0:
-            b = raw_bands[-1]
-            b[0] = min(b[0], x0)
-            b[1] = min(b[1], y0)
-            b[2] = max(b[2], x1)
-            b[3] = max(b[3], y1)
-        else:
-            raw_bands.append([x0, y0, x1, y1])
-
-    bands: list[list[float]] = []
-    for rb in raw_bands:
-        if bands and (rb[1] - bands[-1][3]) <= 60.0:
-            prev_b = bands[-1]
-            prev_margin_thin = (prev_b[1] < 36.0 and (prev_b[3] - prev_b[1]) < 32.0)
-            rb_margin_thin = (rb[3] > ph - 36.0 and (rb[3] - rb[1]) < 32.0)
-            prose_between = any(
-                (py1 > prev_b[3] + 2.0 and py0 < rb[1] - 2.0)
-                for _px0, py0, _px1, py1 in body_prose_blocks
-            )
-            cap_between = any(
-                (cy1 > prev_b[3] + 2.0 and cy0 < rb[1] - 2.0)
-                for _cx0, cy0, _cx1, cy1, _, _ in cap_blocks
-            )
-            if not prev_margin_thin and not rb_margin_thin and not prose_between and not cap_between:
-                prev_b[0] = min(prev_b[0], rb[0])
-                prev_b[1] = min(prev_b[1], rb[1])
-                prev_b[2] = max(prev_b[2], rb[2])
-                prev_b[3] = max(prev_b[3], rb[3])
-                continue
-        bands.append(list(rb))
-
-    valid_bands = [b for b in bands if (b[2] - b[0]) >= 40.0 and (b[3] - b[1]) >= 40.0]
-    if not valid_bands:
-        return None
 
     target_caps = [c for c in cap_blocks if c[5]] or cap_blocks
     cap_spans = {(round(c[0], 1), round(c[1], 1), round(c[2], 1), round(c[3], 1)) for c in cap_blocks}
@@ -1216,20 +1000,12 @@ def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[Eviden
 # ---------------------------------------------------------------------------
 
 def _tokenize_query(text: str) -> list[str]:
-    toks = re.findall(r"[A-Za-z0-9αβγμ\-/]{2,}|[\u4e00-\u9fff]{2,}", text)
+    toks = re.findall(r"[A-Za-z0-9αβγμ\u4e00-\u9fff\-/]{2,}", text)
     out: list[str] = []
     for t in toks:
         tl = t.lower().strip("-/")
-        if len(tl) < 2 or tl in _STOP_WORDS:
-            continue
-        if tl not in out:
+        if len(tl) >= 2 and tl not in _STOP_WORDS and tl not in out:
             out.append(tl)
-        # Split long unspaced CJK phrases into overlapping bigrams so Chinese retrieval hits matching PDF text
-        if len(tl) >= 3 and all("\u4e00" <= ch <= "\u9fff" for ch in tl):
-            for bi_i in range(min(len(tl) - 1, 14)):
-                bg = tl[bi_i : bi_i + 2]
-                if bg not in _STOP_WORDS and bg not in out:
-                    out.append(bg)
     return out
 
 
@@ -1299,40 +1075,23 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
         raw_fig = ""
     title_s = str(wo.get("title") or "").strip()
     task_head = contract.task_text[:1800]
-    _fig_num_re = re.compile(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)", re.IGNORECASE)
-    _supp_re = re.compile(
-        r"(?:\b(?:supplementary|extended\s+data)\s+(?:figs?\.?|figure|scheme)"
-        r"|(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S\d+[a-z]?(?![A-Za-z])"
-        r"|附图|补充图)",
-        re.IGNORECASE,
-    )
+    search_blob = " ".join(x for x in (raw_fig, title_s, contract.case_id, task_head) if x)
     nums: list[str] = []
-    if raw_fig:
-        for m in _fig_num_re.finditer(raw_fig):
-            n = str(int(m.group(1)))
-            if n not in nums:
-                nums.append(n)
-        if not nums:
-            m_bare = re.fullmatch(r"(S?)0*(\d+)[a-z]?", raw_fig.strip(), re.IGNORECASE)
-            if m_bare:
-                nums.append(str(int(m_bare.group(2))))
-    # When explicit figure_id provides figure number(s), isolate from task.md prose ("Do not confuse with Figure 1")!
-    if nums:
-        want_supp = bool(
-            re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
-            or _supp_re.search(raw_fig)
+    supp_blob = " ".join(x for x in (raw_fig, title_s, task_head) if x)
+    want_supp = bool(
+        re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
+        or re.search(
+            r"(?:\b(?:supplementary|extended\s+data)\s+(?:figs?\.?|figure|scheme)"
+            r"|(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S\d+[a-z]?(?![A-Za-z])"
+            r"|附图|补充图)",
+            supp_blob,
+            re.IGNORECASE,
         )
-    else:
-        search_blob = " ".join(x for x in (raw_fig, title_s, contract.case_id, task_head) if x)
-        supp_blob = " ".join(x for x in (raw_fig, title_s, task_head) if x)
-        want_supp = bool(
-            re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
-            or _supp_re.search(supp_blob)
-        )
-        for m in _fig_num_re.finditer(search_blob):
-            n = str(int(m.group(1)))
-            if n not in nums:
-                nums.append(n)
+    )
+    for m in re.finditer(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)", search_blob, re.IGNORECASE):
+        n = str(int(m.group(1)))
+        if n not in nums:
+            nums.append(n)
     if not nums:
         return None
     n_alt = "|".join(re.escape(n) for n in nums[:3])
@@ -1749,9 +1508,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
-            # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text & shape geom
+            # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text
             inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in (svg_inv.get("texts") or [])}
-            inv_shape_map = {str(s.get("id") or ""): s for s in (svg_inv.get("shapes") or []) if s.get("id")}
             req_eds = wo.get("required_edits")
             if isinstance(req_eds, list) and req_eds:
                 p_lines.append("# Workorder required_edits stubs (verify values & uncomment or edit):")
@@ -1770,18 +1528,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     if eid and op_s in ("swap-marker", "swap_marker", "flip-marker", "reverse-arrow", "reverse_arrow"):
                         p_lines.append(f"#   swap-marker {eid} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("rebar", "rescale-bar", "rescale_bar", "resize-bar", "resize_bar", "scale-bar", "scale_bar"):
-                        ori = str(item.get("orientation") or item.get("orient") or "v").strip().lower()
-                        if item.get("baseline") is not None:
-                            b0: Any = item["baseline"]
-                        else:
-                            sh_info = inv_shape_map.get(eid)
-                            if isinstance(sh_info, dict) and sh_info.get("tag") == "rect":
-                                if ori in ("h", "horizontal"):
-                                    b0 = round(float(sh_info.get("x", 0.0)), 2)
-                                else:
-                                    b0 = round(float(sh_info.get("y", 0.0)) + float(sh_info.get("h", 0.0)), 2)
-                            else:
-                                b0 = "<svg_baseline_xy>"
+                        b0 = item["baseline"] if item.get("baseline") is not None else 0
+                        ori = item.get("orientation") or item.get("orient") or "v"
                         ov_rb = old_v if (old_v is not None and str(old_v) != "") else 1
                         nv_rb = new_v if new_v is not None else 1
                         p_lines.append(f"#   rebar {eid} baseline={b0} old={ov_rb} new={nv_rb} orientation={ori} @W:/required_edits/{r_i}")
@@ -1792,14 +1540,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f"#   move  {eid} dx={dx_v} dy={dy_v}{ra} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("remove", "delete", "drop"):
                         p_lines.append(f"#   remove {eid} @W:/required_edits/{r_i}")
-                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color", "font-family", "font_family")):
+                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color")):
                         pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
                         nv = new_v if new_v is not None else (item[pk] if item.get(pk) is not None else "")
-                        nv_s = _esc_stub(nv)
-                        if not nv_s or re.search(r"[\s(),;'\"]", str(nv)):
-                            p_lines.append(f'#   style {eid} {pk}="{nv_s}" @W:/required_edits/{r_i}')
-                        else:
-                            p_lines.append(f"#   style {eid} {pk}={nv_s} @W:/required_edits/{r_i}")
+                        p_lines.append(f"#   style {eid} {pk}={_esc_stub(nv)} @W:/required_edits/{r_i}")
                     elif eid and (op_s in ("attr", "set_attr") or (prop_s and prop_s not in ("text", "label"))):
                         ak = prop_s or str(item.get("name") or "data-value")
                         nv_esc = _esc_stub(new_v if new_v is not None else "")
@@ -1950,9 +1694,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         try:
                             st_name = stem_map[rel]
                             page_obj = doc_p[pno - 1]
-                            p_max_pt = max(float(page_obj.rect.width), float(page_obj.rect.height), 1.0)
-                            page_dpi = min(150, max(36, int((2800.0 * 72.0) / p_max_pt)))
-                            pix = page_obj.get_pixmap(dpi=page_dpi)
+                            pix = page_obj.get_pixmap(dpi=150)
                             out_png = sp_dir / f"{st_name}_p{pno}.png"
                             pix.save(str(out_png))
                             ent: dict[str, Any] = {
@@ -1965,7 +1707,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                                 if bbox is not None:
                                     bw = max(1.0, bbox[2] - bbox[0])
                                     bh = max(1.0, bbox[3] - bbox[1])
-                                    crop_dpi = min(200, max(36, int((3600.0 * 72.0) / max(bw, bh))))
+                                    crop_dpi = min(200, max(100, int((4000.0 * 72.0) / max(bw, bh))))
                                     cpix = page_obj.get_pixmap(clip=fitz.Rect(*bbox), dpi=crop_dpi)
                                     crop_png = sp_dir / f"{st_name}_p{pno}_crop.png"
                                     cpix.save(str(crop_png))
@@ -2028,12 +1770,6 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
 
     def _is_err_col_name(cname: str, col_letter: str = "", dup_stems: Optional[set[str]] = None) -> bool:
         s = _strip_excel_disambig(cname, col_letter, dup_stems)
-        if re.search(
-            r"[A-Za-z0-9\u4e00-\u9fff%)）]\s*(?:±|\+/-|\+-)\s*(?:sd|sem|se|std\.?\s*dev\.?|std\.?\s*err\.?|standard\s+dev(?:iation)?|standard\s+err(?:or)?|err(?:or)?|(?:95%\s*)?ci|标准差|误差)",
-            s,
-            re.IGNORECASE,
-        ):
-            return False
         if re.search(r"(?:^|\b)(?:err|error|sem|std\.?\s*err|std\.?\s*dev|stdev|s\.d\.|s\.e\.)(?:\b|\.)", s, re.IGNORECASE):
             return True
         # Require uppercase SD / SE so chemical element "Se" (Selenium) is never misclassified as error
@@ -2143,7 +1879,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         sp_cmp_parts = []
         for ent in source_page_entries[:3]:
             if ent.get("crop_png"):
-                sp_cmp_parts.append(f"{ent['page_png']} (crop: {ent['crop_png']} box_display_pt={ent['box_display_pt']})")
+                sp_cmp_parts.append(f"{ent['crop_png']} box_display_pt={ent['box_display_pt']}")
             else:
                 sp_cmp_parts.append(ent["page_png"])
         more_sp = f" (+{len(source_page_entries) - 3} in brief_full.md)" if len(source_page_entries) > 3 else ""
@@ -2155,14 +1891,13 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         t_all = contract.task_text.strip().splitlines()
         full_lines.extend(t_all[:120])
         compact_lines.extend(["", "## Task (`task.md`)"])
-        t_lim = 24 if has_req_elems else 48
-        t_cap_b = 1800 if has_req_elems else 2600
+        t_lim = 12 if has_req_elems else 40
         t_bytes = 0
         t_shown = 0
         for tln in t_all[:t_lim]:
             clipped = tln[:180] + ("..." if len(tln) > 180 else "")
             cb = len((clipped + "\n").encode("utf-8"))
-            if t_bytes + cb > t_cap_b:
+            if t_bytes + cb > 2600:
                 break
             compact_lines.append(clipped)
             t_bytes += cb
@@ -2174,22 +1909,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     compact_lines.extend(["", "## Work Order Requirements"])
     _reqs_raw = wo.get("required_elements")
     reqs_all = _reqs_raw if isinstance(_reqs_raw, list) else []
-    req_bytes = 0
-    req_shown = 0
     for idx_r, req in enumerate(reqs_all, 1):
         full_lines.append(f"{idx_r}. {req}")
-    for idx_r, req in enumerate(reqs_all, 1):
         rs = str(req)
-        r_ln = f"{idx_r}. {rs[:140]}" + ("..." if len(rs) > 140 else "")
-        rb = len((r_ln + "\n").encode("utf-8"))
-        if req_bytes + rb <= 1600 or req_shown < 6:
-            compact_lines.append(r_ln)
-            req_bytes += rb
-            req_shown += 1
-        else:
-            break
-    if len(reqs_all) > req_shown:
-        compact_lines.append(f"*(+{len(reqs_all) - req_shown} more required_elements in brief_full.md)*")
+        compact_lines.append(f"{idx_r}. {rs[:140]}" + ("..." if len(rs) > 140 else ""))
     if wo.get("edit_request"):
         er_raw = wo["edit_request"]
         er_json = json.dumps(er_raw, ensure_ascii=False)
@@ -2277,7 +2000,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     )
                     full_lines.append(bline)
                     if b_i < 4:
-                        compact_lines.append(bline[:240])
+                        compact_lines.append(bline[:175])
                     if b_i < 2 and blk.get("preview"):
                         for bpv in blk["preview"][:1]:
                             full_lines.append(f"    * {bpv}")
@@ -2323,16 +2046,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     pltr = chr(ord("b") + s_i)
                     xl_c = _safe_xlabel(cols_o[0])
                     max_r_csv = min(max(1, int(tm_o["row_count"])), 200)
-                    val_col_c = next((c for c in cols_o[1:] if not _is_err_col_name(c)), cols_o[1])
-                    val_idx_c = cols_o.index(val_col_c) if val_col_c in cols_o else 1
-                    err_col_c = ""
-                    if val_idx_c + 1 < len(cols_o) and _is_err_col_name(cols_o[val_idx_c + 1]):
-                        err_col_c = cols_o[val_idx_c + 1]
-                    else:
-                        err_col_c = next((c for c in cols_o[1:] if c != val_col_c and _is_err_col_name(c)), "")
-                    err_frag_c = f' err="{err_col_c}"' if err_col_c else ""
-                    compact_lines.append(f'data {tm_o["id"]} file="{tm_o["file"]}" key="{cols_o[0]}" value="{val_col_c}"{err_frag_c} unit="" map=fill legend="{val_col_c}"')
-                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{val_col_c}"{err_frag_c} unit="" xlabel="{xl_c}" ylabel="{val_col_c}" title="{val_col_c}" @{tm_o["id"]}:r1-r{max_r_csv}')
+                    compact_lines.append(f'data {tm_o["id"]} file="{tm_o["file"]}" key="{cols_o[0]}" value="{cols_o[1]}" unit="" map=fill legend="{cols_o[1]}"')
+                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{cols_o[1]}" unit="" xlabel="{xl_c}" ylabel="{cols_o[1]}" title="{cols_o[1]}" @{tm_o["id"]}:r1-r{max_r_csv}')
             compact_lines.append("```")
 
     if svg_inv:
@@ -2407,7 +2122,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             svg_cmp_b += b
             return True
 
-        for t in texts_pri[:16]:
+        for t in texts_pri[:10]:
             t_str = f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
             if not _add_svg_cmp(t_str[:135]):
                 break

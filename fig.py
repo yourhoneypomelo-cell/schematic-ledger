@@ -29,7 +29,6 @@ from figkit.contract import (  # noqa: E402
     compute_status,
     load_case_contract,
     mirror_contract_deliverables,
-    prepare_contract_result,
     write_result_json,
 )
 from figkit.data import (  # noqa: E402
@@ -308,36 +307,6 @@ def _word_trunc(text: str, max_len: int = 600) -> str:
     return cut.rstrip(" ,;:") + "..."
 
 
-def _parse_wo_num(val: Any, default: Optional[float] = None) -> Optional[float]:
-    """Safely parse numeric workorder fields including unit-suffixed strings like '300 dpi' or '180mm'."""
-    if val is None or isinstance(val, bool):
-        return default
-    if isinstance(val, (int, float)):
-        return float(val)
-    m = re.search(r"[-+]?(?:\d+\.?\d*|\.\d+)", str(val))
-    return float(m.group(0)) if m else default
-
-
-_KNOWN_FIG_FORMATS = frozenset({"svg", "png", "pdf", "tif", "tiff", "eps", "jpg", "jpeg", "webp", "ps"})
-
-
-def _parse_wo_formats(val: Any) -> list[str]:
-    """Parse workorder formats from either a JSON list or a comma/prose string like 'svg, png and pdf (300 dpi)'."""
-    if not val:
-        return ["svg", "png", "pdf"]
-    if isinstance(val, str):
-        raw_items = [p.strip().lower().strip(".,;:()[]{}").lstrip(".") for p in re.split(r"[,;/\s]+", val) if p.strip()]
-    elif isinstance(val, (list, tuple, set)):
-        raw_items = [str(p).strip().lower().strip(".,;:()[]{}").lstrip(".") for p in val if str(p).strip()]
-    else:
-        raw_items = []
-    out: list[str] = []
-    for it in raw_items:
-        if it in _KNOWN_FIG_FORMATS and it not in out:
-            out.append(it)
-    return out or ["svg", "png", "pdf"]
-
-
 def _effective_wo_export(wo: dict[str, Any]) -> dict[str, Any]:
     """Merge top-level workorder export hints with nested wo['export'] (nested takes precedence)."""
     out: dict[str, Any] = {}
@@ -448,20 +417,14 @@ def cmd_find(args: argparse.Namespace, t0: float) -> int:
         print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s (step {time.time() - t_step0:.2f}s) | Next: run `fig.py scan`")
         return 1
     units = load_evidence_units(units_path)
-    kind_f = getattr(args, "kind", None) or ""
-    if not args.terms and not kind_f:
-        print("FAIL: provide search terms or --kind (caption|table|svg|perturbation).")
-        print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s (step {time.time() - t_step0:.2f}s) | Next: run `fig.py find <term>` or `fig.py find --kind caption`")
-        return 1
-    hits = find_units(units, args.terms, limit=min(max(1, args.limit), 25), kind_filter=kind_f)
+    hits = find_units(units, args.terms, limit=min(max(1, args.limit), 25))
     split_note = ""
-    if hits and len(args.terms) == 1 and len(args.terms[0].split()) >= 2 and not args.terms[0].strip().startswith("@"):
+    if hits and len(args.terms) == 1 and len(args.terms[0].split()) >= 4:
         if all(args.terms[0].lower() not in u.text.lower() for _, u in hits[:3]):
             split_note = " [auto-split phrase]"
-    kind_note = f" kind={kind_f}" if kind_f else ""
-    lines = [f"FIND terms={args.terms}{kind_note}{split_note} matches={len(hits)} (of {len(units)} units)"]
+    lines = [f"FIND terms={args.terms}{split_note} matches={len(hits)} (of {len(units)} units)"]
     for sc, u in hits[:20]:
-        snippet = u.text[:240] + ("..." if len(u.text) > 240 else "")
+        snippet = u.text[:180] + ("..." if len(u.text) > 180 else "")
         lines.append(f"  {u.id} [{u.source_file} {u.locator}] (s={sc:.0f}): {snippet}")
     step_s = time.time() - t_step0
     elapsed = _elapsed_seconds(work_dir, t0)
@@ -509,17 +472,25 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         or ""
     ).strip()
     j_preset = _load_journal_preset(j_preset_name) if j_preset_name else {}
-    target_dpi = int(round(_parse_wo_num(wo_exp.get("dpi"), None) or _parse_wo_num(j_preset.get("dpi_raster"), None) or args.dpi or 300))
-    target_width_mm: Optional[float] = _parse_wo_num(
-        wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset.get("width_mm"), None
-    )
+    target_dpi = int(wo_exp.get("dpi") or j_preset.get("dpi_raster") or args.dpi or 300)
+    target_width_mm: Optional[float] = None
+    raw_w = wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset.get("width_mm")
+    if raw_w is not None:
+        try:
+            target_width_mm = float(raw_w)
+        except (TypeError, ValueError):
+            target_width_mm = None
+    target_max_height_mm: Optional[float] = None
     max_height_explicit = (wo_exp.get("max_height_mm") is not None)
-    target_max_height_mm: Optional[float] = _parse_wo_num(
-        wo_exp.get("max_height_mm") if max_height_explicit else j_preset.get("max_height_mm"), None
-    )
-    target_min_font_pt = float(_parse_wo_num(wo_exp.get("min_font_pt"), None) or _parse_wo_num(j_preset.get("min_font_pt"), None) or 5.0)
-    target_min_stroke_pt = float(_parse_wo_num(wo_exp.get("min_stroke_pt"), None) or _parse_wo_num(j_preset.get("min_stroke_pt"), None) or 0.5)
-    req_formats = _parse_wo_formats(wo_exp.get("formats"))
+    raw_mh = wo_exp.get("max_height_mm") if max_height_explicit else j_preset.get("max_height_mm")
+    if raw_mh is not None:
+        try:
+            target_max_height_mm = float(raw_mh)
+        except (TypeError, ValueError):
+            target_max_height_mm = None
+    target_min_font_pt = float(wo_exp.get("min_font_pt") or j_preset.get("min_font_pt") or 5.0)
+    target_min_stroke_pt = float(wo_exp.get("min_stroke_pt") or j_preset.get("min_stroke_pt") or 0.5)
+    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
     req_color = str(wo_exp.get("color_mode") or j_preset.get("color_mode") or "RGB")
@@ -607,17 +578,13 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         uncertainty = list(audit.uncertainty)
         fails_att = [a for a in audit.attention if a.severity == "fail"]
         warns_att = [a for a in audit.attention if a.severity == "warn"]
-        att_lines: list[str] = []
         if fails_att or warns_att:
-            att_lines.append(f"ATTENTION fail={len(fails_att)} warn={len(warns_att)} confirm={len(human_conf)}:")
+            out_lines.append(f"ATTENTION fail={len(fails_att)} warn={len(warns_att)} confirm={len(human_conf)}:")
             for a in (fails_att + warns_att)[:5]:
-                att_lines.append(f"  L{a.line_no} [{a.check_id} {a.severity.upper()}] {a.element_id}: {a.message}")
+                out_lines.append(f"  L{a.line_no} [{a.check_id} {a.severity.upper()}] {a.element_id}: {a.message}")
     elif ledger.calcs:
-        att_lines = []
         dt6_c, _ = verify_derived_values(ledger, unit_map, loaded_tables)
         dt6_checks.append(dt6_c)
-    else:
-        att_lines = []
 
     # Honor workorder or journal preset target width_mm automatically when ledger omits width_mm=
     if draw_ledger.figure.width_mm is None and target_width_mm is not None:
@@ -767,8 +734,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             row_key=str(er_resolved["row_key"]) if er_resolved.get("row_key") is not None else None,
             col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
             new_value=er_resolved.get("new_value"),
-            new_error=er_resolved.get("new_error"),
-            edits=er_resolved.get("edits"),
             error_reason=str(er_resolved.get("error") or ""),
             base_layout=layout,
         )
@@ -788,9 +753,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "column": dt5_raw.get("column"),
                 "before_value": dt5_raw.get("before_value"),
                 "after_value": dt5_raw.get("after_value"),
-                "before_error": dt5_raw.get("before_error"),
-                "after_error": dt5_raw.get("after_error"),
-                "edits": dt5_raw.get("edits") or [],
                 "protected_rows": er_resolved.get("protected_rows") or [],
                 "verdict": dt5_raw.get("verdict"),
                 "observed": dt5_raw.get("observed"),
@@ -999,20 +961,12 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         if gen_dom.get("ran"):
             g_ov_list = gen_dom.get("overlaps") or []
             g_ov = len(g_ov_list)
-            # Exclude dense chart tick-tick pairs from VE5 hard-fail (keep as warn); real schematic/label collisions still hard-fail!
-            g_ov_hard = [
-                p for p in g_ov_list
-                if not (
-                    str(p.get("a") or "").startswith(("xtick-lbl-", "ytick-lbl-"))
-                    and str(p.get("b") or "").startswith(("xtick-lbl-", "ytick-lbl-"))
-                )
-            ]
             g_cl_list = gen_dom.get("clipped") or []
             g_cl = len(g_cl_list)
             g_severe_cl = sum(1 for c in g_cl_list if float(c.get("overflow_px") or 0.0) > 12.0)
-            # Hard-fail on real non-tick text-on-text collisions (>=2) or severe (>12px) viewport clips;
-            # minor 4-12px edge grazes or dense chart tick overlaps warn without forcing partial.
-            ve5_gen_v = "fail" if (len(g_ov_hard) >= 2 or g_severe_cl >= 1) else ("warn" if (g_ov >= 1 or g_cl >= 1) else "pass")
+            # Hard-fail on real text-on-text collisions (>=2) or severe (>12px) viewport clips;
+            # minor 4-12px edge grazes (common under wider Linux fallback fonts) warn without forcing partial.
+            ve5_gen_v = "fail" if (g_ov >= 2 or g_severe_cl >= 1) else ("warn" if (g_ov == 1 or g_cl >= 1) else "pass")
             ov_sample = ", ".join(f"{p.get('a')}~{p.get('b')}({p.get('frac')})" for p in g_ov_list[:3])
             cl_sample = ", ".join(f"{c.get('id') or c.get('text')}({c.get('overflow_px')}px)" for c in g_cl_list[:3])
             ve5_obs = f"texts={gen_dom.get('text_count', 0)} overlaps={g_ov} clipped={g_cl}"
@@ -1029,22 +983,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "observed": ve5_obs,
                 "verdict": ve5_gen_v,
             })
-            arr_g = gen_dom.get("arrow_audit") if isinstance(gen_dom.get("arrow_audit"), dict) else {}
-            if arr_g.get("ran") and int(arr_g.get("connector_count") or 0) > 0:
-                det_g = arr_g.get("detached_gen") or []
-                det_sample = ", ".join(f"{d.get('id')}({d.get('d_start')}/{d.get('d_end')}px)" for d in det_g[:3])
-                ve_checks.append({
-                    "id": "VE6",
-                    "target": "rendered generated connector endpoints land within 16 px of node shapes (getScreenCTM)",
-                    "target_source": "visual_audit",
-                    "method": "chromium_screenctm_arrow_audit",
-                    "expected": "0 detached generated connectors (>16 px)",
-                    "observed": (
-                        f"connectors={arr_g.get('connector_count', 0)} detached={len(det_g)}"
-                        + (f" [{det_sample}]" if det_sample else "")
-                    ),
-                    "verdict": "warn" if det_g else "pass",
-                })
 
     # Preserve any missing_material and case_mode recorded during `scan`
     scan_missing: list[dict[str, Any]] = []
@@ -1056,8 +994,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
-            elif isinstance(prev_exc, list):
-                scan_missing = [m for m in prev_exc if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
             prev_rr = prev_res.get("run_record")
             if isinstance(prev_rr, dict):
                 prev_case_mode = str(prev_rr.get("case_mode") or "")
@@ -1226,9 +1162,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     # Compact printout ending with Step + Elapsed + Next (expand multi-item FAIL reasons cleanly so model never needs ad-hoc scripts)
     tmap_lines = render_text_map(layout).splitlines()
     failed_items = [c for c in all_checks if c.get("verdict") == "fail"]
-    # Append ATTENTION only when there are no FAILED_CHECKS (keeping LEDGER_ERRORS intact and avoiding duplicate fail echo!)
-    if not failed_items and att_lines:
-        out_lines.extend(att_lines)
     fail_lines: list[str] = []
     if failed_items:
         fail_lines.append(f"FAILED_CHECKS ({len(failed_items)}):")
@@ -1248,7 +1181,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                     fail_lines.append(f"    - ... (+{len(parts) - 6} more in output/compliance_report.json)")
             else:
                 fail_lines.append(f"  [{fc['id']} FAIL] {obs_s[:240]}{hint_s}")
-    budget_map = min(6, max(3, 34 - len(out_lines) - min(len(fail_lines), 24))) if failed_items else max(4, 34 - len(out_lines))
+    budget_map = max(4, 34 - len(out_lines) - min(len(fail_lines), 18))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
     out_lines.extend(fail_lines)
@@ -1359,9 +1292,14 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
     wo_exp = _effective_wo_export(wo)
-    target_dpi = int(round(_parse_wo_num(wo_exp.get("dpi"), None) or args.dpi or 300))
-    target_width_mm: Optional[float] = _parse_wo_num(wo_exp.get("width_mm"), None)
-    req_formats = _parse_wo_formats(wo_exp.get("formats"))
+    target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
+    target_width_mm: Optional[float] = None
+    if wo_exp.get("width_mm") is not None:
+        try:
+            target_width_mm = float(wo_exp["width_mm"])
+        except (TypeError, ValueError):
+            target_width_mm = None
+    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
 
@@ -1539,33 +1477,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "observed": obs_ve5,
                 "verdict": verdict_ve5,
             })
-            arr_now = dom_aud.get("arrow_audit") if isinstance(dom_aud.get("arrow_audit"), dict) else {}
-            arr_orig = orig_dom_aud.get("arrow_audit") if (orig_dom_aud.get("ran") and isinstance(orig_dom_aud.get("arrow_audit"), dict)) else {}
-            if arr_now.get("ran") and int(arr_now.get("connector_count") or 0) > 0:
-                orig_by_id = {str(c.get("id") or ""): c for c in (arr_orig.get("connectors") or []) if isinstance(c, dict) and c.get("id")}
-                newly_det: list[str] = []
-                for c in (arr_now.get("connectors") or []):
-                    cid = str(c.get("id") or "")
-                    if not cid or cid not in orig_by_id:
-                        continue
-                    ob = orig_by_id[cid]
-                    for dk, ep_lbl in (("d_start", "start"), ("d_end", "end")):
-                        d0 = ob.get(dk)
-                        d1 = c.get(dk)
-                        if d0 is not None and d1 is not None and float(d0) <= 14.0 and float(d1) > float(d0) + 10.0 and float(d1) > 18.0:
-                            newly_det.append(f"{cid}.{ep_lbl}({d0}->{d1}px)")
-                ve5_checks.append({
-                    "id": "VE6",
-                    "target": "patched SVG introduces 0 newly detached connector endpoints (differential getScreenCTM)",
-                    "target_source": "visual_audit",
-                    "method": "chromium_screenctm_arrow_audit",
-                    "expected": "0 newly detached connector endpoints",
-                    "observed": (
-                        f"connectors={arr_now.get('connector_count', 0)} newly_detached={len(newly_det)}"
-                        + (f" [{', '.join(newly_det[:3])}]" if newly_det else "")
-                    ),
-                    "verdict": "warn" if newly_det else "pass",
-                })
     req_font_p = str(wo_exp.get("font") or "").strip()
     if not req_font_p:
         svg_fams = re.findall(r"""font-family\s*[:=]\s*['"]?([A-Za-z][A-Za-z0-9 _-]{1,40})""", pres.patched_svg_text, flags=re.I)
@@ -1617,8 +1528,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             prev_exc_p = json.loads(prev_res_p.read_text(encoding="utf-8")).get("exceptions")
             if isinstance(prev_exc_p, dict) and isinstance(prev_exc_p.get("missing_material"), list):
                 scan_missing_p = [m for m in prev_exc_p["missing_material"] if isinstance(m, dict) and m.get("source")]
-            elif isinstance(prev_exc_p, list):
-                scan_missing_p = [m for m in prev_exc_p if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
         except Exception:
             pass
     exceptions = build_exceptions(scan_missing_material=scan_missing_p, run_failures=run_failures, contract_notes=contract.notes)
@@ -1737,10 +1646,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         f"PATCH: orig={orig_svg.name} applied={len(pres.applied)} refused={len(pres.refused)} byte_preserved={pres.untouched_bytes_identical}",
         f"Status: {status} | pass={passes_n} warn={warns_n} fail={fails_n} | before_after={before_after_path.is_file()}",
     ]
-    if parse_errs:
-        out_lines.append(f"PATCH_ERRORS ({len(parse_errs)}):")
-        for pe in parse_errs[:6]:
-            out_lines.append(f"  {str(pe)[:180]}")
     for r in pres.refused[:5]:
         out_lines.append(f"  REFUSED L{r['line_no']} {r['op']} #{r['id']}: {r['reason']}")
     failed_p = [c for c in all_checks if c.get("verdict") == "fail"]
@@ -1749,16 +1654,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         for fc in failed_p[:6]:
             hint = _CHECK_FIX_HINTS.get(str(fc.get("id", "")), "")
             hint_s = f" -> {hint}" if hint else ""
-            obs_p = str(fc.get("observed", "") or "")
-            parts_p = [p.strip() for p in obs_p.split("; ") if p.strip()]
-            if len(parts_p) > 1:
-                out_lines.append(f"  [{fc['id']} FAIL] ({len(parts_p)} items){hint_s}")
-                for sp_i in parts_p[:6]:
-                    out_lines.append(f"    - {sp_i[:180]}")
-                if len(parts_p) > 6:
-                    out_lines.append(f"    - ... (+{len(parts_p) - 6} more)")
-            else:
-                out_lines.append(f"  [{fc['id']} FAIL] {obs_p[:240]}{hint_s}")
+            out_lines.append(f"  [{fc['id']} FAIL] {str(fc.get('observed', ''))[:240]}{hint_s}")
     nxt = "fix refused/FAIL patch lines and re-run `fig.py patch`" if (pres.refused or parse_errs or failed_p) else "run `fig.py check`"
     step_p = max(0.0, time.time() - t0)
     tail_p = f"Elapsed: {elapsed:.1f}s (step {step_p:.1f}s) | {_time_guidance(elapsed)} | Next: {nxt}"
@@ -2063,8 +1959,6 @@ def _prepare_custom_svg_audit(
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
-            elif isinstance(prev_exc, list):
-                scan_missing = [m for m in prev_exc if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
         except Exception:
             pass
 
@@ -2292,12 +2186,18 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         or ""
     ).strip()
     j_preset_c = _load_journal_preset(j_preset_name_c) if j_preset_name_c else {}
-    req_formats = _parse_wo_formats(exp_targets.get("formats") or wo_exp.get("formats"))
+    req_formats = [str(f).lower() for f in (exp_targets.get("formats") or wo_exp.get("formats") or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
-    target_dpi = int(round(_parse_wo_num(exp_targets.get("dpi"), None) or _parse_wo_num(wo_exp.get("dpi"), None) or _parse_wo_num(j_preset_c.get("dpi_raster"), None) or 300))
+    target_dpi = int(exp_targets.get("dpi") or wo_exp.get("dpi") or j_preset_c.get("dpi_raster") or 300)
+    target_width_mm: Optional[float] = None
     raw_tw = exp_targets.get("width_mm") if exp_targets.get("width_mm") is not None else (wo_exp.get("width_mm") if wo_exp.get("width_mm") is not None else j_preset_c.get("width_mm"))
-    target_width_mm: Optional[float] = _parse_wo_num(raw_tw, None)
+    if raw_tw is not None:
+        try:
+            target_width_mm = float(raw_tw)
+        except (TypeError, ValueError):
+            target_width_mm = None
+    target_max_height_mm: Optional[float] = None
     max_height_explicit_c = (
         bool(exp_targets.get("max_height_explicit"))
         if ("max_height_explicit" in exp_targets)
@@ -2308,7 +2208,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         if exp_targets.get("max_height_mm") is not None
         else (wo_exp.get("max_height_mm") if wo_exp.get("max_height_mm") is not None else j_preset_c.get("max_height_mm"))
     )
-    target_max_height_mm: Optional[float] = _parse_wo_num(raw_mh_c, None)
+    if raw_mh_c is not None:
+        try:
+            target_max_height_mm = float(raw_mh_c)
+        except (TypeError, ValueError):
+            target_max_height_mm = None
     req_std_layers = bool(exp_targets.get("require_standard_layers", run_rec.get("stage") not in ("patch", "audit")))
     expected_panels = int(run_rec.get("expected_panels", 0) or 0)
     if expected_panels == 0 and run_rec.get("stage") != "audit":
@@ -2607,18 +2511,12 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             comp_rep_disk = json.loads(comp_rep_path.read_text(encoding="utf-8"))
         except Exception:
             comp_rep_disk = {}
-    raw_res_chks = res_obj.get("compliance_checks")
-    res_chks_list = (
-        [v for v in raw_res_chks.values() if isinstance(v, dict)]
-        if isinstance(raw_res_chks, dict)
-        else ([c for c in raw_res_chks if isinstance(c, dict)] if isinstance(raw_res_chks, list) else [])
-    )
     base_checks = (
         comp_rep_disk.get("checks")
-        if isinstance(comp_rep_disk.get("checks"), list) and len(comp_rep_disk["checks"]) >= len(res_chks_list)
-        else res_chks_list
+        if isinstance(comp_rep_disk.get("checks"), list) and len(comp_rep_disk["checks"]) >= len(res_obj.get("compliance_checks") or [])
+        else (res_obj.get("compliance_checks") or [])
     )
-    existing_checks = [c for c in base_checks if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
+    existing_checks = [c for c in base_checks if c.get("id") not in ("CT1", "CT2", "CT3")]
     merged_checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for c in existing_checks:
@@ -2674,19 +2572,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
 
     # Recompute honest status from live checks (allowing clean restoration to "complete" when all issues & missing_material cleared)
     missing_req_fmts = [f for f in req_formats if f not in live_paths]
-    raw_exc_c = res_obj.get("exceptions")
-    if isinstance(raw_exc_c, dict):
-        has_missing_mat = bool(raw_exc_c.get("missing_material"))
-        run_fail_list_c = raw_exc_c.get("run_failure") or []
-    elif isinstance(raw_exc_c, list):
-        has_missing_mat = any(isinstance(m, dict) and m.get("class") == "missing_material" for m in raw_exc_c)
-        run_fail_list_c = [m for m in raw_exc_c if isinstance(m, dict) and m.get("class") == "run_failure"]
-    else:
-        has_missing_mat = False
-        run_fail_list_c = []
+    exc_obj = res_obj.get("exceptions") if isinstance(res_obj.get("exceptions"), dict) else {}
+    has_missing_mat = bool(exc_obj.get("missing_material"))
     has_export_fail = any(
         isinstance(rf, dict) and rf.get("kind") == "export_failed"
-        for rf in run_fail_list_c
+        for rf in (exc_obj.get("run_failure") or [])
     )
     pre_ct_fails = sum(1 for c in merged_checks if c.get("verdict") == "fail")
     if not svg_p.is_file() or svg_p.stat().st_size == 0:
@@ -2696,21 +2586,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     else:
         res_obj["status"] = "complete"
 
-    # Reload full content_map from output/content_map.json BEFORE CT1-CT3 preview & final write so stale build trims never persist!
-    cmap_disk_p = out_dir / "content_map.json"
-    if cmap_disk_p.is_file():
-        try:
-            _cm_full = json.loads(cmap_disk_p.read_text(encoding="utf-8"))
-            if isinstance(_cm_full, list) and _cm_full:
-                res_obj["content_map"] = _cm_full
-                for _hk in ("source_excerpts", "source_files", "export_check_summary", "data_marks", "_truncated", "_full_sidecars"):
-                    res_obj.pop(_hk, None)
-        except Exception:
-            pass
-
-    # Evaluate contract checks (CT1-CT3) on the schema-coerced preview AFTER live merge, reload & deliverable mirroring
-    coerced_preview = prepare_contract_result(res_obj, contract, out_dir)
-    ct_checks = evaluate_contract_checks(coerced_preview, contract, out_dir)
+    # Evaluate contract checks (CT1-CT3) AFTER live merge & deliverable mirroring
+    ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
     merged_checks.extend(ct_checks)
     res_obj["compliance_checks"] = merged_checks
     fails_n = sum(1 for c in merged_checks if c.get("verdict") == "fail")
@@ -2846,9 +2723,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("scan", help="Inventory /input, build evidence units, probe tools, write starter and partial result.json")
 
     pf = sub.add_parser("find", help="Search evidence units by terms")
-    pf.add_argument("terms", nargs="*", help="Search terms (or @unit_id for direct ±1 context lookup; optional with --kind)")
+    pf.add_argument("terms", nargs="+", help="Search terms")
     pf.add_argument("--limit", type=int, default=12, help="Max matches to print (default 12)")
-    pf.add_argument("--kind", default="", choices=["", "caption", "table", "svg", "perturbation"], help="Optional unit kind filter")
 
     pb = sub.add_parser("build", help="Check ledger, lay out, write SVG, export and verify")
     pb.add_argument("--ledger", nargs="*", default=None, help="Explicit ledger file path(s)")

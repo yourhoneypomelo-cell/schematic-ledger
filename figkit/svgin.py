@@ -35,7 +35,7 @@ def _parse_style(style_str: str) -> dict[str, str]:
 
 
 def parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
-    """Extract `.classname`, `#id`, and bare tag rules from `<style>` blocks (rightmost compound selector)."""
+    """Extract `.classname { prop: val; }` rules from `<style>` blocks (rightmost compound selector only)."""
     rules: dict[str, dict[str, str]] = {}
     for el in root.iter():
         if el.tag.split("}", 1)[-1].lower() != "style":
@@ -55,26 +55,13 @@ def parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
                 parts_sel = [p for p in re.split(r"[\s>+~]+", sel.strip()) if p]
                 if not parts_sel:
                     continue
-                last_p = parts_sel[-1]
-                if ":" in last_p:
+                if ":" in parts_sel[-1]:
                     continue
-                id_hits = [im.group(1).strip() for im in re.finditer(r"#([A-Za-z0-9_-]+)", last_p)]
-                if id_hits:
-                    for iid in id_hits:
-                        d = rules.setdefault(f"#{iid}", {})
-                        for k, v in decls:
-                            d[k] = v
-                else:
-                    cls_hits = [cm.group(1).strip() for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", last_p)]
-                    if cls_hits:
-                        for cls in cls_hits:
-                            d = rules.setdefault(cls, {})
-                            for k, v in decls:
-                                d[k] = v
-                    elif len(parts_sel) == 1 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", last_p):
-                        d = rules.setdefault(f"tag:{last_p.lower()}", {})
-                        for k, v in decls:
-                            d[k] = v
+                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", parts_sel[-1]):
+                    cls = cm.group(1).strip()
+                    d = rules.setdefault(cls, {})
+                    for k, v in decls:
+                        d[k] = v
     return rules
 
 
@@ -84,29 +71,20 @@ def _eff_prop(
     st: dict[str, str],
     css_classes: dict[str, dict[str, str]],
 ) -> str:
-    """Resolve effective SVG property with CSS precedence: inline `style` > `#id` > `.class` > `tag` > XML attr."""
+    """Resolve effective SVG property with CSS precedence: inline `style` > `<style>` class > XML attr."""
     pl = prop.strip().lower()
     v = (st.get(pl) or "").strip()
     if v:
         return v
-    if css_classes:
-        eid = (el.attrib.get("id") or "").strip()
-        if eid:
-            iv = (css_classes.get(f"#{eid}") or {}).get(pl, "").strip()
-            if iv:
-                return iv
-        cls_str = (el.attrib.get("class") or "").strip()
-        if cls_str:
-            css_v = ""
-            for cls in cls_str.split():
-                cv = (css_classes.get(cls) or {}).get(pl, "").strip()
-                if cv:
-                    css_v = cv
-            if css_v:
-                return css_v
-        tv = (css_classes.get(f"tag:{_ltag(el.tag).lower()}") or {}).get(pl, "").strip()
-        if tv:
-            return tv
+    cls_str = (el.attrib.get("class") or "").strip()
+    if cls_str and css_classes:
+        css_v = ""
+        for cls in cls_str.split():
+            cv = (css_classes.get(cls) or {}).get(pl, "").strip()
+            if cv:
+                css_v = cv
+        if css_v:
+            return css_v
     return (el.attrib.get(prop) or el.attrib.get(pl) or "").strip()
 
 

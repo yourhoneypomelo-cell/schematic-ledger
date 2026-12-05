@@ -159,27 +159,21 @@ class LegendItem:
 @dataclass
 class LayoutMetrics:
     node_overlaps: int = 0
-    node_overlap_ids: list[str] = field(default_factory=list)
     group_overlaps: int = 0
-    group_overlap_ids: list[str] = field(default_factory=list)
     label_overlaps: int = 0
     label_node_overlaps: int = 0
     label_other_edge_crossings: int = 0
     label_group_border_overlaps: int = 0
     label_max_drift_pt: float = 0.0
     text_overflows: int = 0
-    overflow_ids: list[str] = field(default_factory=list)
     edges_through_nodes: int = 0
-    edge_thru_node_ids: list[str] = field(default_factory=list)
     edges_through_group_headers: int = 0
-    edge_thru_header_ids: list[str] = field(default_factory=list)
     squished_arrowheads: int = 0
     squished_arrowhead_ids: list[str] = field(default_factory=list)
     orphan_nodes: int = 0
     orphan_node_ids: list[str] = field(default_factory=list)
     edge_crossings: int = 0
     bounds_violations: int = 0
-    bounds_violation_ids: list[str] = field(default_factory=list)
     min_font_pt: float = 0.0
     min_stroke_pt: float = 0.0
 
@@ -237,7 +231,6 @@ class FigureLayout:
     scale_distortion: float = 1.0
     legend_font_size: float = 7.4
     panel_label_upper: bool = False
-    group_stroke_pt: float = 0.68
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -898,7 +891,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                         before = g.label
                         g.label = val
                         _merge_ed_sources(g)
-                        allowed_ids.update({f"group-{tgt}", f"label-group-{tgt}", f"text-group-{tgt}"})
+                        allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
                         edit_log.append({
                             "line_no": ed.line_no, "action": act, "target": tgt,
                             "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -930,7 +923,6 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     })
                     break
         elif act in ("relabel", "verb"):
-            found_rl = False
             for e in v2.edges:
                 if e.id == tgt:
                     before = e.label or e.verb
@@ -941,36 +933,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
                     })
-                    found_rl = True
                     break
-            if not found_rl and act == "relabel":
-                for n in v2.nodes:
-                    if n.id == tgt:
-                        before = n.label
-                        n.label = val
-                        _merge_ed_sources(n)
-                        allowed_ids.update({
-                            f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}",
-                            f"box-node-{tgt}", f"shape-node-{tgt}", f"icon-node-{tgt}",
-                        })
-                        edit_log.append({
-                            "line_no": ed.line_no, "action": act, "target": tgt,
-                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
-                        })
-                        found_rl = True
-                        break
-            if not found_rl and act == "relabel":
-                for g in v2.groups:
-                    if g.id == tgt:
-                        before = g.label
-                        g.label = val
-                        _merge_ed_sources(g)
-                        allowed_ids.update({f"group-{tgt}", f"label-group-{tgt}", f"text-group-{tgt}"})
-                        edit_log.append({
-                            "line_no": ed.line_no, "action": act, "target": tgt,
-                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
-                        })
-                        break
         elif act == "remove":
             v2.nodes = [n for n in v2.nodes if n.id != tgt]
             v2.edges = [e for e in v2.edges if e.id != tgt and e.src != tgt and e.dst != tgt]
@@ -1992,20 +1955,7 @@ def layout_figure(
                     if sn_clean and sn_h < best_h * 0.88:
                         cand_sn.ledger = ledger
                         best = cand_sn
-            result = best
-
-    # Auto-compensate group border stroke width on wide scaled figures so printed LY7 >= 0.50 pt without thrash
-    # (strictly no-op when eff_scale_w >= 0.99 so normal-width figures stay byte-identical at 0.68 pt)
-    if _compact_level == 0 and _h_compact_level == 0 and result.groups:
-        eff_sw = base_width_mm / max(1.0, result.width_mm)
-        if eff_sw < 0.99:
-            comp_pt = round(max(0.68, min(1.05, 0.52 / max(0.50, eff_sw))), 2)
-            if comp_pt > 0.68:
-                result.group_stroke_pt = comp_pt
-                has_mem_f = any(getattr(g, "motif", "") == "membrane" for g in result.groups)
-                strokes_f = [0.80, (0.62 if has_mem_f else comp_pt)]
-                strokes_f.extend(pe.stroke_width for pe in result.edges)
-                result.metrics.min_stroke_pt = min(strokes_f, default=result.metrics.min_stroke_pt)
+            return best
 
     return result
 
@@ -3524,8 +3474,6 @@ def _compute_metrics(
         for j in range(i + 1, len(nodes)):
             if nodes[i].rect.intersects(nodes[j].rect):
                 m.node_overlaps += 1
-                if len(m.node_overlap_ids) < 6:
-                    m.node_overlap_ids.append(f"{nodes[i].spec.id}~{nodes[j].spec.id}")
 
     gmap = {g.spec.id: g.spec for g in groups}
     for i in range(len(groups)):
@@ -3535,8 +3483,6 @@ def _compute_metrics(
                 continue
             if gi.rect.intersects(gj.rect):
                 m.group_overlaps += 1
-                if len(m.group_overlap_ids) < 6:
-                    m.group_overlap_ids.append(f"{gi.spec.id}~{gj.spec.id}")
 
     lbl_rects = [pe.label_rect for pe in edges if pe.label_rect is not None]
     for i in range(len(lbl_rects)):
@@ -3609,8 +3555,6 @@ def _compute_metrics(
         total_h = len(n.lines) * n.line_height
         if max_w > (n.rect.w - n.icon_pad_l - 2.0) or total_h > n.rect.h - 2.0:
             m.text_overflows += 1
-            if len(m.overflow_ids) < 6:
-                m.overflow_ids.append(n.spec.id)
 
     # LY3: edges passing through any node interior (shape-aware for diamond/ellipse/hexagon/pill, P23)
     for pe in edges:
@@ -3620,19 +3564,14 @@ def _compute_metrics(
             n_sh = _resolve_shape_kind(n.spec)
             if any(_seg_intersects_shape_interior(a, b, n.rect, n_sh, margin) for a, b in segs):
                 m.edges_through_nodes += 1
-                if len(m.edge_thru_node_ids) < 6:
-                    m.edge_thru_node_ids.append(f"{pe.spec.id}->{n.spec.id}")
                 break
 
     # LY9: edges cutting across any group's final aligned header text rect (P5)
-    header_rects = [(g.spec.id, _group_header_text_rect(g)) for g in groups]
+    header_rects = [_group_header_text_rect(g) for g in groups]
     for pe in edges:
         segs = list(zip(pe.points[:-1], pe.points[1:]))
-        hit_gid = next((gid for gid, hrect in header_rects if any(_seg_intersects_rect(a, b, hrect) for a, b in segs)), "")
-        if hit_gid:
+        if any(_seg_intersects_rect(a, b, hrect) for a, b in segs for hrect in header_rects):
             m.edges_through_group_headers += 1
-            if len(m.edge_thru_header_ids) < 6:
-                m.edge_thru_header_ids.append(f"{pe.spec.id}/{hit_gid}")
 
     # LY8: orphan nodes (0 incident edges) in connected mechanism/workflow diagrams
     if kind in ("mechanism", "workflow") and len(edges) >= 2:
@@ -3661,18 +3600,12 @@ def _compute_metrics(
     for n in nodes:
         if not canvas.contains(n.rect):
             m.bounds_violations += 1
-            if len(m.bounds_violation_ids) < 6:
-                m.bounds_violation_ids.append(f"node:{n.spec.id}")
     for g in groups:
         if not canvas.contains(g.rect):
             m.bounds_violations += 1
-            if len(m.bounds_violation_ids) < 6:
-                m.bounds_violation_ids.append(f"group:{g.spec.id}")
     for pe in edges:
         if pe.label_rect and not canvas.contains(pe.label_rect):
             m.bounds_violations += 1
-            if len(m.bounds_violation_ids) < 6:
-                m.bounds_violation_ids.append(f"lbl:{pe.spec.id}")
 
     # LY6 / LY7: smallest font and thinnest stroke
     fonts = [title_font, caption_font, legend_font]

@@ -180,9 +180,6 @@ class PanelSpec:
     ylabel: str = ""
     scale: str = "linear"
     fit: str = ""
-    replicates: str = ""
-    hline: str = ""
-    vline: str = ""
     at: Optional[GridHint] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -947,7 +944,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "replicates", "hline", "vline", "at"}
+            known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "at"}
             pspec = PanelSpec(
                 id=pid,
                 chart=chart_v,
@@ -961,9 +958,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 ylabel=kv.get("ylabel", ""),
                 scale=kv.get("scale", "linear").lower(),
                 fit=kv.get("fit", "").lower(),
-                replicates=kv.get("replicates", "").lower(),
-                hline=kv.get("hline", ""),
-                vline=kv.get("vline", ""),
                 at=at_hint,
                 sources=sources,
                 line_no=line_no,

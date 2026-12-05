@@ -1,12 +1,8 @@
 # Changelog
 
-## 0.3.2 (2026-12-06)
+## 0.3.3 (2026-12-06)
 
-- **Multi-Block Table Splitting, Color Legends, Replicate/Stacked Charts & Bilingual Matching (`data.py`, `layout.py`, `svgout.py`, `evidence.py`, `ingest.py`, `export.py`, `ledger.py`, `patch.py`, `fig.py`, `presets/grammar.json`)**: Restored full English Skill documentation and English `REPORT.md` section titles on the `0.2.11` `contract.py` schema (retaining full `sources`, `target_source`, per-row `export_check`, and 6-key `compliance_checks`). Added guarded vertical multi-block `.xlsx` splitting (3 anti-false-split guards, automatic `brief.md` block selection), idempotent `map=fill` schematic color-bar/categorical legends, replicate `bar` jittered dots, `stacked_bar` (absolute and 100%-normalized with non-overlapping total labels), horizontal/vertical reference lines (`hline`/`vline`), dynamic-programming Chinese compound term and single-letter isoform matching (`PR2`) with auto-localized Chinese visual-grammar legends, and optional `environment/resources.yaml` provenance recording.
-
-## 0.3.1 (2026-12-06)
-
-- **Documentation Localization Trial (Reverted in `0.3.2`)**: Tested localized primary Skill docs and bilingual `REPORT.md` headings on the unchanged `0.2.11` Python engine; reverted to full English documentation in `0.3.2`.
+- **Surgical SVG Group/Path Editing, Caption Retention & CSS Entity Safety (`patch.py`, `ingest.py`, `svgin.py`, `measure.py`, `fig.py`)**: Built directly on the stable `0.2.11` core engine, `contract.py` schema (preserving full `sources`, `target_source`, per-row `export_check`, and 6-key `compliance_checks`), and English documentation. Added linear comment/CDATA/quote-aware XML scanning for byte-preserving `set` unwrap on single-text `<g>` wrappers (e.g. grouped plot `text_N` and tooltip-bearing `<g><title>...<text>...</text></g>`) aligned with DOM-first `svgin.py` `text_descendants` counting and non-rendered container skipping (`defs`, `clipPath`, `mask`, `pattern`, `marker`, `symbol`, `foreignObject`, `title`, `desc`, `style`, `script`); added rectangular `<path>` and single-bar `<g>` (`patch_N`) proportional `rebar` resizing with `allow_degenerate=True` zero-height `CP5` read-back, child `data-value` verification, and ancestor XML/CSS `transform` refusal; added explicit `allow_zero_ids` `ED2` guard scoped strictly to patching pre-existing zero-ID valid originals (generated and audit SVGs still hard-fail `ED2` on zero IDs); re-attached standalone English/Chinese/decimal/subpanel caption headers (`Figure N.`, `Fig. 1. a.`, `Supp. Fig. 1.`, `图 1。`) in `split_sentences` with zero sentence-ID drift or body-prose range false positives; and added XML-entity/quote-safe CSS declaration splitting (`&quot;`, `&apos;`, numeric entities, trailing semicolons, `font-family` shorthand) and quoted `patch.txt` style stubs.
 
 ## 0.2.11 (2026-12-05)
 

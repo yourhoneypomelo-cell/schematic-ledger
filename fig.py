@@ -55,7 +55,7 @@ from figkit.export import (  # noqa: E402
     export_verified_before_after,
     make_before_after_png,
 )
-from figkit.ingest import format_scan_stdout, run_scan, summarize_resources_yaml  # noqa: E402
+from figkit.ingest import format_scan_stdout, run_scan  # noqa: E402
 from figkit.layout import FigureLayout, apply_ledger_edits, layout_figure, render_text_map  # noqa: E402
 from figkit.ledger import Ledger, parse_ledger_files  # noqa: E402
 from figkit.measure import build_compliance_checks, measure_before_after_png, measure_pdf, measure_png, measure_svg  # noqa: E402
@@ -118,16 +118,6 @@ def _time_guidance(elapsed_s: float) -> str:
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def _load_json_if_exists(path: Path) -> Optional[dict[str, Any]]:
-    try:
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-            return data if isinstance(data, dict) else None
-    except Exception:
-        pass
-    return None
 
 
 def _load_journal_preset(preset_name: str) -> dict[str, Any]:
@@ -1159,7 +1149,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             },
             "artifact_hashes": art_hashes,
             "workorder_audit": wo_audit,
-            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
         "sources": cited_sources,
         "uncertainty": uncertainty,
@@ -1372,6 +1361,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         target_source=("workorder" if wo_exp else "default"),
         format_paths=format_paths,
         orig_duplicate_ids=orig_dup_ids,
+        allow_zero_ids=(bool(orig_svg_info.get("valid")) and int(orig_svg_info.get("total_ids") or orig_svg_info.get("id_count") or 0) == 0),
     )
     edit_rec_pre = edit_rec_disk
     svg_edit_audit = verify_workorder_edits_on_svg(
@@ -1646,7 +1636,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             },
             "artifact_hashes": art_hashes_p,
             "workorder_audit": wo_audit_p,
-            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
     }
     for ck, cpath in mirrored_patch.items():
@@ -2102,7 +2091,6 @@ def _prepare_custom_svg_audit(
             },
             "artifact_hashes": art_hashes_a,
             "workorder_audit": wo_audit,
-            "resources_yaml": summarize_resources_yaml(_load_json_if_exists(work_dir / "tools.json")),
         },
     }
     for ck, cpath in mirrored_a.items():
@@ -2259,8 +2247,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     svg_live = measure_svg(svg_p, require_standard_layers=req_std_layers)
     orig_svg_copy_chk = out_dir / "versions" / "original.svg"
     orig_dup_ids_c: Optional[set[str]] = None
+    allow_zero_ids_c = False
     if run_rec.get("stage") == "patch" and orig_svg_copy_chk.is_file():
-        orig_dup_ids_c = set(measure_svg(orig_svg_copy_chk, require_standard_layers=False).get("duplicate_ids") or ())
+        _orig_info_c = measure_svg(orig_svg_copy_chk, require_standard_layers=False)
+        orig_dup_ids_c = set(_orig_info_c.get("duplicate_ids") or ())
+        allow_zero_ids_c = bool(_orig_info_c.get("valid")) and int(_orig_info_c.get("total_ids") or _orig_info_c.get("id_count") or 0) == 0
     png_dirty = ("png" in req_formats) and _changed_or_uncached(png_p)
     pdf_dirty = ("pdf" in req_formats) and (_changed_or_uncached(pdf_p) or target_width_mm is not None or target_max_height_mm is not None)
     png_live = measure_png(png_p, expected_width_mm=target_width_mm, target_dpi=target_dpi) if png_dirty else None
@@ -2292,6 +2283,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         target_source=("workorder" if wo_exp else (f"preset:{j_preset_name_c}" if j_preset_c else "default")),
         format_paths=live_paths,
         orig_duplicate_ids=orig_dup_ids_c,
+        allow_zero_ids=allow_zero_ids_c,
     )
     for mc in meas_live:
         cid = mc["id"]

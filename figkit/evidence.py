@@ -95,112 +95,6 @@ _BENIGN_LABEL_WORDS = {
     "source", "sink", "hub", "bridge", "relay", "cycle", "loop", "branch",
 }
 
-# Domain-agnostic >=2-char Chinese structural framing words allowed inside compound labels
-# (strictly NO domain-entity nouns like 蛋白/基因/酶/受体/药物/细胞/临床/患者/治疗/材料 and NO polarity/location words!)
-_BENIGN_CJK_WORDS: frozenset[str] = frozenset({
-    "机制", "通路", "途径", "过程", "阶段", "步骤", "模块", "系统", "网络", "作用", "效应", "功能",
-    "活性", "水平", "表达", "变化", "调控", "调节", "信号", "靶点", "复合物",
-    "结构", "区域", "表面", "界面", "位点", "样品", "样本", "数据", "结果", "方法",
-    "模型", "流程", "分析", "检测", "验证", "评估", "预测", "输出", "输入", "条件", "状态",
-    "表型", "响应", "反应", "激活", "抑制", "促进", "诱导", "降低", "升高", "增强", "减弱",
-    "结合", "互作", "转化", "转移", "转运", "降解", "合成", "形成", "产生", "积累", "释放",
-    "清除", "损伤", "保护", "介导", "参与", "相关", "依赖", "主要", "核心", "关键", "潜在",
-    "可能", "显著", "直接", "间接", "示意图", "总览", "概览", "图示",
-    "分组", "对照", "处理", "通过", "驱动", "导致", "引起", "触发",
-})
-# 1-char grammatical connectors allowed ONLY strictly between two non-connector spans (never leading/trailing/adjacent)
-_BENIGN_CJK_CONNECTORS: frozenset[str] = frozenset({"与", "及", "和", "或", "的", "由", "被", "对", "至"})
-_ALL_CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
-_CJK_ISO_RE = re.compile(r"^[a-z]?[\u4e00-\u9fff]{2,}[a-z0-9]?$")
-_GREEK_ISOFORM_CHARS = frozenset("αβγδεκλωΔ")
-
-
-def _is_cjk_char(ch: str) -> bool:
-    return "\u4e00" <= ch <= "\u9fff"
-
-
-def _is_standalone_2char_cjk(sub: str, hay_norm: str) -> bool:
-    """True if 2-char CJK span `sub` occurs in `hay_norm` bounded on both sides by non-CJK (not mid-word noise)."""
-    start = 0
-    while True:
-        idx = hay_norm.find(sub, start)
-        if idx < 0:
-            return False
-        left_ok = idx == 0 or not _is_cjk_char(hay_norm[idx - 1])
-        right_idx = idx + len(sub)
-        right_ok = right_idx >= len(hay_norm) or not _is_cjk_char(hay_norm[right_idx])
-        if left_ok and right_ok:
-            return True
-        start = idx + 1
-
-
-def _is_all_benign_cjk(term: str) -> bool:
-    """Return True iff `term` is purely CJK and partitions into _BENIGN_CJK_WORDS (with optional interior connectors)."""
-    if not term or not _ALL_CJK_RE.fullmatch(term):
-        return False
-    if term in _BENIGN_CJK_WORDS:
-        return True
-    n = len(term)
-    # dp_w[i]: ends on a >=2-char benign word; dp_c[i]: ends on an interior 1-char connector
-    dp_w = [False] * (n + 1)
-    dp_c = [False] * (n + 1)
-    dp_w[0] = True
-    for i in range(n):
-        if dp_w[i] and i > 0 and i + 1 < n and term[i] in _BENIGN_CJK_CONNECTORS:
-            dp_c[i + 1] = True
-        if dp_w[i] or dp_c[i]:
-            for j in range(i + 2, min(n, i + 4) + 1):
-                if term[i:j] in _BENIGN_CJK_WORDS:
-                    dp_w[j] = True
-    return dp_w[n]
-
-
-def _cjk_compound_in_text(term_norm: str, hay_norm: str) -> bool:
-    """Exact 100% DP span cover for unspaced Chinese compound phrases with anti-boundary-noise guards."""
-    if len(term_norm) < 3 or not _CJK_ISO_RE.fullmatch(term_norm):
-        return False
-    n = len(term_norm)
-    # State maps (pos, last_was_conn) -> set of (grounded_chars, non_conn_chars, has_strong_grounded)
-    # Keep only compact Pareto-optimal pairs via (non_conn_chars, has_strong_grounded) -> max grounded_chars
-    states_w: list[dict[tuple[int, bool], int]] = [{} for _ in range(n + 1)]
-    states_c: list[dict[tuple[int, bool], int]] = [{} for _ in range(n + 1)]
-    states_w[0][(0, False)] = 0
-
-    def _push(bucket: dict[tuple[int, bool], int], nc: int, strong: bool, gc: int) -> None:
-        key = (nc, strong)
-        prev = bucket.get(key)
-        if prev is None or gc > prev:
-            bucket[key] = gc
-
-    for i in range(n):
-        if states_w[i] and i > 0 and i + 1 < n and term_norm[i] in _BENIGN_CJK_CONNECTORS:
-            for (nc, strong), gc in states_w[i].items():
-                _push(states_c[i + 1], nc, strong, gc)
-        merged_i: dict[tuple[int, bool], int] = dict(states_w[i])
-        for k_s, gc in states_c[i].items():
-            _push(merged_i, k_s[0], k_s[1], gc)
-        if not merged_i:
-            continue
-        for j in range(i + 2, n + 1):
-            sub = term_norm[i:j]
-            slen = j - i
-            is_g = sub in hay_norm
-            is_bn = slen <= 4 and sub in _BENIGN_CJK_WORDS
-            if not (is_g or is_bn):
-                continue
-            strong_sub = is_g and (slen >= 3 or _is_standalone_2char_cjk(sub, hay_norm))
-            for (nc, strong), gc in merged_i.items():
-                if is_g:
-                    new_gc = gc + slen
-                    _push(states_w[j], nc + slen, strong or strong_sub or (new_gc >= 3), new_gc)
-                if is_bn:
-                    _push(states_w[j], nc + slen, strong, gc)
-
-    for (nc, strong), gc in states_w[n].items():
-        if gc >= 2 and strong and nc > 0 and (gc * 5 >= nc * 2):
-            return True
-    return False
-
 _UNIT_RE = re.compile(
     r"(?<!\w)(?:\d+(?:\.\d+)?\s*)?(nm|μm|um|mm|cm-2|cm-3|m-2|min-1|s-1|ng/ml|μg/ml|ug/ml|mg/ml|mg/kg|"
     r"mM|μM|uM|nM|pM|eV|keV|MeV|mA|kDa|fxn|sccm|wt‰|wt%|°C|mg|μg|ug|ng|ml|mL|μL|uL|K|h|hr|min|sec|%)(?!\w)",
@@ -346,30 +240,24 @@ def _extract_label_entities_typed(label: str, aka: str = "") -> list[tuple[str, 
     # Strip explicit markup _{} ^{} and fold multipliers like 2.84x / 2.84-fold (audited by PR3)
     combined = re.sub(r"[_^]\{([^}]+)\}", r"\1", combined)
     combined = re.sub(r"(?<![A-Za-z])\d+(?:\.\d+)?(?:x|×|-fold)\b", " ", combined, flags=re.IGNORECASE)
-    tokens = re.findall(
-        r"(?:(?<![A-Za-z0-9])[A-Za-z])?[\u4e00-\u9fff]+(?:[A-Za-z](?![A-Za-z0-9])|\d(?![A-Za-z0-9.,%]))?"
-        r"|[A-Za-z0-9αβγδεμχκλωΔ][A-Za-z0-9αβγδεμχκλωΔ\-/+*]*",
-        combined,
-    )
+    tokens = re.findall(r"[A-Za-z0-9αβγδεμχκλωΔ\u4e00-\u9fff][A-Za-z0-9αβγδεμχκλωΔ\u4e00-\u9fff\-/+*]*", combined)
     ents: list[tuple[str, bool]] = []
     seen: dict[str, int] = {}
     for tok in tokens:
         t_clean = tok.strip("-/+*.,;:()")
-        if not t_clean:
+        if len(t_clean) < 2:
             continue
         if re.match(r"^[\d.,/%]+$", t_clean):
             continue
         norm = normalize_text(t_clean)
-        if len(norm) < 2:
-            continue
-        if norm in _BENIGN_LABEL_WORDS or _is_all_benign_cjk(norm):
+        if norm in _BENIGN_LABEL_WORDS:
             continue
         if _UNIT_RE.fullmatch(t_clean) or norm in (
             "nm", "mm", "cm", "cm-2", "ev", "ma", "mg", "ng", "ml", "ng/ml", "mg/kg", "ug/ml",
             "hr", "hrs", "fxn", "wt", "wtper mille", "wt per mille", "k", "c", "h", "min",
         ):
             continue
-        is_tech = _is_technical_id_token(t_clean) or (len(t_clean) == 1 and t_clean in _GREEK_ISOFORM_CHARS)
+        is_tech = _is_technical_id_token(t_clean)
         if norm not in seen:
             seen[norm] = len(ents)
             ents.append((norm, is_tech))
@@ -409,10 +297,6 @@ def _term_in_text(
     if allow_stem and term_norm.isascii() and term_norm.isalpha() and len(term_norm) >= 6:
         root = _stem_root(term_norm)
         if len(root) >= 5 and re.search(rf"(?<![a-z]){re.escape(root)}[a-z]{{0,6}}(?![a-z])", hay_norm):
-            return True
-    # Exact 100% DP span cover for unspaced Chinese compound phrases (e.g. "铁死亡诱导机制", "T细胞激活机制")
-    if len(term_norm) >= 3 and _CJK_ISO_RE.fullmatch(term_norm):
-        if _cjk_compound_in_text(term_norm, hay_norm):
             return True
     return False
 

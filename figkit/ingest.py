@@ -43,15 +43,12 @@ _REL_CUES = (
     "enrich", "label", "may ", "might ", "suggest", "block", "negative regulator",
     "stimulat", "loss of", "leads to", "produced on", "induc", "trigger", "modulat",
     "激活", "抑制", "结合", "磷酸化", "促进", "降低", "敲除", "敲低", "缺失", "可能", "提示",
-    "诱导", "调控", "阻断", "增强", "升高", "减少", "降解", "转化", "介导", "驱动", "清除",
-    "催化", "上调", "下调", "沉默", "推测", "表明", "显示",
 )
 
 _PERTURB_CUES = (
     "knockout", "knockdown", "deletion", "deficienc", "loss of", "inhibitor", "agonist",
     "overexpress", "mutant", "aggravat", "abolish", "rescue", "deplet", "shrna", "sirna",
     "敲除", "敲低", "缺失", "过表达", "突变",
-    "抑制剂", "阻断剂", "拮抗剂", "激动剂", "耗竭", "基因沉默", "失活", "回补", "逆转", "拯救",
 )
 
 
@@ -128,6 +125,12 @@ def split_sentences(text: str) -> list[str]:
     masked = cleaned
     for ab in _ABBREVS:
         masked = masked.replace(ab, ab.replace(".", "<D>"))
+    masked = re.sub(
+        r"\bSupp\.(?=\s*(?:Figs?\.?|Figure|Tables?|Scheme|Data|Info|Text|Note|File|Mat|S?\d))",
+        "Supp<D>",
+        masked,
+        flags=re.IGNORECASE,
+    )
     # Protect decimal points (e.g. "0.5 M", "31.93 W m-2", "1.2e-5") so citation-digit regex never eats decimals
     masked = re.sub(r"(?<=\d)\.(?=\d)", "<D>", masked)
     # Handle Nature/Springer superscript citation digits AND Chinese full-width sentence punctuation (no space after 。！？)
@@ -135,9 +138,34 @@ def split_sentences(text: str) -> list[str]:
         r"(?:(?<=[.!?])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])|(?<=[。！？])\s*)",
         masked,
     )
+    # Re-attach standalone caption headers (e.g. "Figure 1.", "Fig. 1. a.", "Figure 1.1.", "Supp. Fig. 1.", "图 1。")
+    _cap_hdr_only_re = re.compile(
+        r"^(?:"
+        r"(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:figs?\.?|figure|scheme)\s*s?\d+(?:\.\d+)?(?:\s*[–\-]\s*s?\d+(?:\.\d+)?)?(?:[a-z](?:\s*[,–\-]\s*(?:s?\d+)?[a-z])*)?(?:\.\s*[a-z](?:\s*[,–\-]\s*[a-z])*)?\."
+        r"|(?:补充|附)?图\s*s?\d+(?:\.\d+)?(?:\s*[–\-]\s*s?\d+(?:\.\d+)?)?(?:[a-z](?:\s*[,–\-]\s*(?:s?\d+)?[a-z])*)?[.。]"
+        r")$",
+        re.IGNORECASE,
+    )
+    _subpanel_tok_re = re.compile(r"^[A-Za-z](?:\s*[,–\-]\s*[A-Za-z])*\.$")
+    merged_parts: list[str] = []
+    i_p = 0
+    while i_p < len(parts):
+        cur_p = parts[i_p].replace("<D>", ".").strip()
+        if _cap_hdr_only_re.match(cur_p) and (i_p + 1) < len(parts):
+            i_p += 1
+            acc = cur_p
+            while i_p < len(parts):
+                nxt_p = parts[i_p].replace("<D>", ".").strip()
+                acc = f"{acc}{nxt_p}".strip() if acc.endswith("。") else f"{acc} {nxt_p}".strip()
+                i_p += 1
+                if not _subpanel_tok_re.match(nxt_p):
+                    break
+            merged_parts.append(acc)
+            continue
+        merged_parts.append(cur_p)
+        i_p += 1
     out: list[str] = []
-    for p in parts:
-        ps = p.replace("<D>", ".").strip()
+    for ps in merged_parts:
         min_len = 5 if re.search(r"[\u4e00-\u9fff]", ps) else 12
         if len(ps) >= min_len:
             out.append(ps)
@@ -167,154 +195,7 @@ def _run_cmd_version(cmd: list[str], timeout: float = 5.0) -> Optional[str]:
         return None
 
 
-def _probe_resources_yaml(search_paths: Optional[list[Path]] = None) -> dict[str, Any]:
-    """Optionally read sandbox `environment/resources.yaml` (read-only) for tool/resource provenance."""
-    cands: list[Path] = []
-    if search_paths is not None:
-        cands.extend(Path(p) for p in search_paths)
-    else:
-        env_p = os.environ.get("FIG_RESOURCES_YAML", "").strip()
-        if env_p:
-            cands.append(Path(env_p))
-        cands.extend([
-            Path("/app/environment/resources.yaml"),
-            Path.cwd() / "environment" / "resources.yaml",
-            Path(__file__).resolve().parent.parent.parent / "environment" / "resources.yaml",
-        ])
-    hit: Optional[Path] = None
-    for cp in cands:
-        try:
-            if cp.is_file():
-                hit = cp
-                break
-        except OSError:
-            continue
-    if hit is None:
-        return {"found": False, "path": None, "count": 0, "resources": []}
-
-    def _strip_yaml_comment(line: str) -> str:
-        in_sq = False
-        in_dq = False
-        esc = False
-        for i_c, ch in enumerate(line):
-            if esc:
-                esc = False
-                continue
-            if ch == "\\" and in_dq:
-                esc = True
-                continue
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-            elif ch == '"' and not in_sq:
-                in_dq = not in_dq
-            elif ch == "#" and not in_sq and not in_dq and (i_c == 0 or line[i_c - 1].isspace()):
-                return line[:i_c].rstrip()
-        return line.rstrip()
-
-    def _unquote_yaml_scalar(val: str) -> str:
-        s = val.strip()
-        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
-            return s[1:-1]
-        return s
-
-    raw_items: list[dict[str, Any]] = []
-    try:
-        txt = hit.read_text(encoding="utf-8", errors="replace")
-        yaml_mod: Any = None
-        try:
-            import yaml as _yaml  # type: ignore
-
-            yaml_mod = _yaml
-        except ImportError:
-            yaml_mod = None
-        if yaml_mod is not None:
-            try:
-                parsed = yaml_mod.safe_load(txt)
-            except Exception:
-                return {"found": True, "path": str(hit)[:180], "count": 0, "resources": []}
-            if isinstance(parsed, dict):
-                if isinstance(parsed.get("resources"), list):
-                    raw_items = [x for x in parsed["resources"] if isinstance(x, dict)]
-                else:
-                    raw_items = []
-            elif isinstance(parsed, list):
-                raw_items = [x for x in parsed if isinstance(x, dict)]
-        else:
-            # Pure-stdlib line parser scoped strictly to `resources:` or top-level YAML list
-            cur: Optional[dict[str, str]] = None
-            section: Optional[str] = None
-            for raw_ln in txt.splitlines():
-                ln = _strip_yaml_comment(raw_ln)
-                if not ln.strip():
-                    continue
-                if not ln[0].isspace() and not ln.startswith("-"):
-                    if cur:
-                        raw_items.append(cur)
-                    cur = None
-                    m_sec = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
-                    section = m_sec.group(1).strip() if m_sec else "__other__"
-                    continue
-                if section not in (None, "resources"):
-                    continue
-                if re.match(r"^\s*-\s*$", ln):
-                    if cur:
-                        raw_items.append(cur)
-                    cur = {}
-                    continue
-                m_item = re.match(r"^\s*-\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
-                if m_item:
-                    if cur:
-                        raw_items.append(cur)
-                    cur = {m_item.group(1).strip(): _unquote_yaml_scalar(m_item.group(2))}
-                    continue
-                m_kv = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
-                if m_kv and cur is not None:
-                    cur[m_kv.group(1).strip()] = _unquote_yaml_scalar(m_kv.group(2))
-            if cur:
-                raw_items.append(cur)
-    except Exception:
-        return {"found": True, "path": str(hit)[:180], "count": 0, "resources": []}
-
-    norm_res: list[dict[str, Any]] = []
-    for it in raw_items[:40]:
-        name = str(it.get("name") or it.get("id") or "").strip()[:80]
-        rpath = str(it.get("path") or "").strip()
-        rurl = str(it.get("url") or "").strip()[:200]
-        desc = str(it.get("description") or "").strip()[:160]
-        if not (name or rpath or rurl):
-            continue
-        ent: dict[str, Any] = {"name": (name or Path(rpath).name or rurl)[:80]}
-        if rpath:
-            ent["path"] = rpath[:180]
-            if not re.match(r"^https?://", rpath, re.I):
-                try:
-                    ent["path_exists"] = Path(rpath).exists()
-                except OSError:
-                    ent["path_exists"] = False
-        if rurl:
-            ent["url"] = rurl
-        if desc:
-            ent["description"] = desc
-        norm_res.append(ent)
-    return {"found": True, "path": str(hit)[:180], "count": len(norm_res), "resources": norm_res}
-
-
-def summarize_resources_yaml(tools_dict: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """Return a compact, 32 KB-safe summary of `environment/resources.yaml` for `run_record`."""
-    ry = (tools_dict or {}).get("resources_yaml") if isinstance(tools_dict, dict) else None
-    if not isinstance(ry, dict) or not ry.get("found"):
-        return {"found": False, "path": None, "count": 0, "names": []}
-    names = [str(r.get("name") or "").strip()[:80] for r in (ry.get("resources") or []) if isinstance(r, dict) and r.get("name")]
-    raw_p = ry.get("path")
-    return {
-        "found": True,
-        "path": str(raw_p)[:180] if raw_p is not None else None,
-        "count": int(ry.get("count", len(names))),
-        "names": names[:16],
-    }
-
-
-def probe_environment(resources_paths: Optional[list[Path]] = None) -> dict[str, Any]:
+def probe_environment() -> dict[str, Any]:
     """Probe Python modules, CLI tools, and installed fonts with short timeouts."""
     py_mods: dict[str, Any] = {}
     for mod in ("fitz", "pypdf", "matplotlib", "PIL", "playwright", "pytesseract", "cairosvg"):
@@ -394,7 +275,6 @@ def probe_environment(resources_paths: Optional[list[Path]] = None) -> dict[str,
         "has_cjk_font": any(any(m in f for m in cjk_markers) for f in fonts_lower),
         "fonts_all_lower": fonts_lower,
         "fonts_sample": fonts[:25],
-        "resources_yaml": _probe_resources_yaml(resources_paths),
     }
 
 
@@ -538,19 +418,19 @@ def _ocr_pdf_page(
 
 
 _FIG_REF_RE = re.compile(
-    r"(?:\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\b"
-    r"|(?:补充|附)?图\s*S?\d+[a-z]?)",
+    r"(?:\b(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\b"
+    r"|(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?)",
     re.IGNORECASE,
 )
 
 _CAPTION_RE = re.compile(
-    r"(?:^\s*(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[A-Z](?![a-z]*\s+(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?)\b))"
-    r"|^\s*(?:补充|附)?图\s*S?\d+[a-z]?\s*(?:[\|:：.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[\u4e00-\u9fffA-Z])"
-    r"|\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig\.?\s*S?\d+\s*[\|\u2014\u2013\u2022\xb7]|Figure\s*S?\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Scheme\s*\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Fig\.\s*S?\d+\s+[A-Z]))"
+    r"(?:^\s*(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|[A-Z](?![a-z]*\s+(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?)\b))"
+    r"|^\s*(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\s*(?:[\|:：。\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|[\u4e00-\u9fffA-Z])"
+    r"|\b(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Fig\.?\s*S?\d+(?:\.\d+)?\s*(?:[\|\u2014\u2022\xb7]|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Figure\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Scheme\s*\d+(?:\.\d+)?(?:\s*[–\-]\s*\d+(?:\.\d+)?)?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Fig\.\s*S?\d+(?:\.\d+)?\s+[A-Z]))"
 )
 
 _RAW_CAP_LINE_RE = re.compile(
-    r"(?m)^\s*((?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?|(?:补充|附)?图\s*S?\d+[a-z]?)\s*(?:[\|:：.\u2013\u2014\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|$)",
+    r"(?m)^\s*((?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?|(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?)\s*(?:[\|:：。\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|$)",
     re.IGNORECASE,
 )
 
@@ -1026,6 +906,84 @@ def extract_json_units(obj: dict[str, Any], prefix: str, rel_name: str) -> list[
     return units
 
 
+def _collect_named_svg_texts(svg_inv: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return deduplicated named SVG text items aligned to `find_element_span` first-DOM-ID semantics."""
+    texts = svg_inv.get("texts") or []
+    groups = svg_inv.get("groups") or []
+    has_dom_meta = any("_is_first_dom_id" in g for g in groups) or any("_is_first_dom_id" in t for t in texts)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if has_dom_meta:
+        # 1. Explicit <text id> when it is the first DOM element with that ID
+        for t in texts:
+            tid = str(t.get("id") or "").strip()
+            if not tid or tid in seen or not t.get("_is_first_dom_id", True):
+                continue
+            seen.add(tid)
+            out.append({**t, "id": tid, "_from_group": False})
+        # 2. Single-text <g id> wrappers when that exact <g> is the first DOM element with that ID and has text_descendants == 1
+        for g in groups:
+            gid = str(g.get("id") or "").strip()
+            if not gid or gid in seen or not g.get("_is_first_dom_id", False):
+                continue
+            if int(g.get("text_descendants") or 0) != 1:
+                continue
+            sole = g.get("_sole_anon_text")
+            if not isinstance(sole, dict):
+                continue
+            seen.add(gid)
+            out.append({
+                "id": gid,
+                "text": str(sole.get("text") or ""),
+                "x": sole.get("x", 0.0),
+                "y": sole.get("y", 0.0),
+                "fill": sole.get("fill", ""),
+                "group": gid,
+                "_from_group": True,
+                "_group_label": g.get("label", gid),
+                "_group_children": g.get("children", 0),
+            })
+        return out
+    # Legacy fallback for synthetic inventory dicts without `_is_first_dom_id`
+    grp_info: dict[str, dict[str, Any]] = {}
+    for g in groups:
+        gid = str(g.get("id") or "").strip()
+        if gid and gid not in grp_info:
+            grp_info[gid] = g
+    nearest_cnt: dict[str, int] = {}
+    explicit_ids: set[str] = set()
+    for t in texts:
+        tid = str(t.get("id") or "").strip()
+        if tid:
+            explicit_ids.add(tid)
+        tg = str(t.get("group") or "").strip()
+        if tg:
+            nearest_cnt[tg] = nearest_cnt.get(tg, 0) + 1
+    for t in texts:
+        tid = str(t.get("id") or "").strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        out.append({**t, "id": tid, "_from_group": False})
+    for t in texts:
+        if str(t.get("id") or "").strip():
+            continue
+        tg = str(t.get("group") or "").strip()
+        if not tg or tg in explicit_ids or tg in seen:
+            continue
+        g_rec = grp_info.get(tg)
+        total_desc = int(g_rec["text_descendants"]) if (g_rec is not None and "text_descendants" in g_rec) else nearest_cnt.get(tg, 0)
+        if total_desc != 1:
+            continue
+        seen.add(tg)
+        out.append({
+            **t, "id": tg, "_from_group": True,
+            "_group_label": (g_rec.get("label", tg) if g_rec else tg),
+            "_group_children": (g_rec.get("children", 0) if g_rec else 0),
+        })
+    return out
+
+
 def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[EvidenceUnit]:
     """Extract searchable SVG evidence units for <text>, <marker>, named <g>, connectors, and shapes."""
     from .svgin import inspect_svg
@@ -1037,20 +995,23 @@ def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[Eviden
         return units
 
     seen_ids: set[str] = set()
-
-    for t in inv.get("texts") or []:
+    for t in _collect_named_svg_texts(inv):
         eid = str(t.get("id") or "").strip()
         txt = str(t.get("text") or "").strip()
         if not eid or not txt or eid in seen_ids:
             continue
         seen_ids.add(eid)
+        if t.get("_from_group"):
+            u_text = f'<g id="{eid}" label="{t.get("_group_label", eid)}" children={t.get("_group_children", 0)}> <text>{txt}</text>'
+        else:
+            u_text = f'<text id="{eid}"> {txt}'
         units.append(
             EvidenceUnit(
                 id=f"{prefix}:#{eid}",
                 source_file=rel_name,
                 kind="svg",
                 locator=f"#{eid}",
-                text=f'<text id="{eid}"> {txt}',
+                text=u_text,
                 page=0,
             )
         )
@@ -1660,7 +1621,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
             # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text
-            inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in (svg_inv.get("texts") or [])}
+            named_texts_p = _collect_named_svg_texts(svg_inv)
+            inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in named_texts_p}
             req_eds = wo.get("required_edits")
             if isinstance(req_eds, list) and req_eds:
                 p_lines.append("# Workorder required_edits stubs (verify values & uncomment or edit):")
@@ -1691,10 +1653,21 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f"#   move  {eid} dx={dx_v} dy={dy_v}{ra} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("remove", "delete", "drop"):
                         p_lines.append(f"#   remove {eid} @W:/required_edits/{r_i}")
-                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color")):
+                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "font-family", "font_family", "opacity", "color")):
                         pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
-                        nv = new_v if new_v is not None else (item[pk] if item.get(pk) is not None else "")
-                        p_lines.append(f"#   style {eid} {pk}={_esc_stub(nv)} @W:/required_edits/{r_i}")
+                        nv = (
+                            new_v
+                            if new_v is not None
+                            else (
+                                item[pk]
+                                if item.get(pk) is not None
+                                else (item[prop_s] if (prop_s and item.get(prop_s) is not None) else "")
+                            )
+                        )
+                        nv_s = _esc_stub(nv)
+                        if not nv_s or re.search(r"[\s(),;'\"@]", str(nv)):
+                            nv_s = f'"{nv_s}"'
+                        p_lines.append(f"#   style {eid} {pk}={nv_s} @W:/required_edits/{r_i}")
                     elif eid and (op_s in ("attr", "set_attr") or (prop_s and prop_s not in ("text", "label"))):
                         ak = prop_s or str(item.get("name") or "data-value")
                         nv_esc = _esc_stub(new_v if new_v is not None else "")
@@ -1703,10 +1676,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f'#   set   {eid} old="{_esc_stub(old_v)}" new="{_esc_stub(new_v)}" @W:/required_edits/{r_i}')
             p_lines.append("# Detected live <text> IDs (workorder-mentioned first; full list in svg_inventory.json):")
             wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
-            named_texts_p = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
             texts_sorted = sorted(
                 named_texts_p,
-                key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
+                key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, 1 if t.get("_from_group") else 0, t["id"]),
             )
             for t in texts_sorted[:18]:
                 p_lines.append(f"#   #{t['id']}: \"{t['text'][:70]}\"")
@@ -2017,10 +1989,6 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         f"- Sources: pdfs={inventory['pdfs']} tables={inventory['tables']} svgs={inventory['svgs']} rasters={inventory['rasters']}",
         f"- Units: {len(units)} total | {len(ranked)} ranked",
     ]
-    ry_sum = summarize_resources_yaml(tools)
-    if ry_sum.get("found") and ry_sum.get("count", 0) > 0:
-        ry_line = f"- Sandbox resources (`resources.yaml`, {ry_sum['count']}): {', '.join(ry_sum['names'][:10])}"
-        hdr_common.append(ry_line if len(ry_line) <= 220 else (ry_line[:217] + "..."))
     full_lines = list(hdr_common)
     compact_lines = list(hdr_common)
     if source_page_entries:
@@ -2220,10 +2188,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         full_lines.extend(["", inv_hdr])
         wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
 
-        named_texts_b = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
+        named_texts_b = _collect_named_svg_texts(svg_inv)
         texts_pri = sorted(
             named_texts_b,
-            key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
+            key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, 1 if t.get("_from_group") else 0, t["id"]),
         )
         markers_all = svg_inv.get("markers") or []
         groups_pri = sorted(
@@ -2337,7 +2305,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     b_gen: list[EvidenceUnit] = []
     for u in ranked:
         low_u = u.text.lower()
-        if getattr(u, "is_caption", False) or re.match(r"^(?:(?:extended\s+data\s+|supplementary\s+)?(?:fig(?:ure)?\.?|scheme)\s*s?\d|(?:补充|附)?图\s*s?\d)", u.text.strip(), re.I):
+        if getattr(u, "is_caption", False) or re.match(r"^(?:(?:extended\s+data\s+|supplementary\s+|supp\.?\s+)?(?:figs?\.?|figure|scheme)\s*s?\d|(?:补充|附)?图\s*s?\d)", u.text.strip(), re.I):
             b_cap.append(u)
         elif any(pc in low_u for pc in _PERTURB_CUES):
             b_pert.append(u)
@@ -2473,7 +2441,6 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             "case_mode": case_mode,
             "tools_probed": str(tools_path),
             "brief_path": str(brief_path),
-            "resources_yaml": summarize_resources_yaml(tools),
         },
     }
     result_path = write_result_json(out_dir / "result.json", partial_payload, contract)

@@ -1,4 +1,4 @@
-# Schematic Ledger Skill (`schematic-ledger`) — v0.3.2
+# Schematic Ledger Skill (`schematic-ledger`) — v0.3.3
 
 A deterministic, pure-Python-core DeepSeek Harness Skill for generating, source-preservingly editing, and auditing publication-grade scientific schematics and data-bound figures.
 

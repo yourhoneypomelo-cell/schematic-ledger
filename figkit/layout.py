@@ -147,14 +147,13 @@ class PlacedPanel:
 
 @dataclass
 class LegendItem:
-    kind: str  # "edge", "note", "swatch_title", or "swatch"
+    kind: str  # "edge" or "note"
     op: str
     label: str
     stroke: str
     dash: str
     rect: Rect
     lines: list[str] = field(default_factory=list)
-    fill: str = ""
 
 
 @dataclass
@@ -232,7 +231,6 @@ class FigureLayout:
     scale_distortion: float = 1.0
     legend_font_size: float = 7.4
     panel_label_upper: bool = False
-    fill_legend_attached: bool = False
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -1724,7 +1722,7 @@ def layout_figure(
     raw_caption = ledger.caption_text()
     has_scale_phrase = any(k in raw_caption.lower() for k in ("not to scale", "未按比例", "非按比例"))
     if fig.scale == "none" and not has_scale_phrase:
-        scale_note = "示意图，未按比例绘制。" if _is_predominantly_cjk(ledger) else "Schematic, not to scale."
+        scale_note = "Schematic, not to scale."
         raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
     elif fig.scale == "proportional":
         if scale_distortion > 1.5:
@@ -3367,33 +3365,6 @@ _HEDGED_LEGEND_LABELS = {
     "..>": "Proposed / hedged",
 }
 
-_EDGE_LEGEND_LABELS_ZH = {
-    "->": "激活 / 促进",
-    "-|": "抑制 / 阻断",
-    "--": "结合 / 互作",
-    "=>": "转化 / 下一步",
-    "..>": "推测 / 待验证",
-    "<->": "相互作用",
-}
-
-_HEDGED_LEGEND_LABELS_ZH = {
-    "->": "推测 / 潜在激活",
-    "-|": "推测 / 潜在抑制",
-    "--": "推测 / 潜在结合",
-    "=>": "推测 / 潜在转化",
-    "<->": "推测 / 潜在互作",
-    "..>": "推测 / 待验证",
-}
-
-
-def _is_predominantly_cjk(ledger: Ledger) -> bool:
-    """Return True iff the schematic's visible titles/labels are predominantly Chinese (keeps EN & bilingual unchanged)."""
-    parts = [ledger.figure.title] + [n.label for n in ledger.nodes] + [g.label for g in ledger.groups]
-    blob = " ".join(p for p in parts if p)
-    cjk_n = len(re.findall(r"[\u4e00-\u9fff]", blob))
-    latin_n = len(re.findall(r"[A-Za-z]", blob))
-    return cjk_n >= 6 and (cjk_n / max(1, cjk_n + latin_n)) >= 0.60
-
 
 def _layout_legend(
     ledger: Ledger,
@@ -3412,20 +3383,14 @@ def _layout_legend(
     if not used_keys:
         return None, []
 
-    use_zh = _is_predominantly_cjk(ledger)
     entries: list[tuple[str, str, str, str, str]] = []
     for op, is_hedged_dashed in used_keys:
         st = EDGE_STYLES.get(op, EDGE_STYLES["->"])
         if is_hedged_dashed:
-            lbl = (
-                _HEDGED_LEGEND_LABELS_ZH.get(op, f"推测 ({_EDGE_LEGEND_LABELS_ZH.get(op, st['legend'])})")
-                if use_zh
-                else _HEDGED_LEGEND_LABELS.get(op, f"Proposed / hedged ({st['legend']})")
-            )
+            lbl = _HEDGED_LEGEND_LABELS.get(op, f"Proposed / hedged ({st['legend']})")
             entries.append(("edge", op, lbl, str(st["stroke"]), "4,3"))
         else:
-            lbl = _EDGE_LEGEND_LABELS_ZH.get(op, str(st["legend"])) if use_zh else str(st["legend"])
-            entries.append(("edge", op, lbl, str(st["stroke"]), str(st["dash"])))
+            entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
 
     pad_x = 8.0
     pad_y = 6.0
@@ -3473,159 +3438,6 @@ def _layout_legend(
 
     total_h = (cur_y - y0) + cur_row_h + pad_y
     return Rect(x0, y0, usable_w, total_h), items
-
-
-def attach_fill_legend(
-    layout: FigureLayout,
-    fill_groups: list[tuple[str, list[tuple[str, str, str]]]],
-) -> None:
-    """Idempotently append `data ... map=fill` color swatches to the schematic legend strip and shift downstream rects."""
-    if not fill_groups or layout.fill_legend_attached:
-        return
-    font_size = float(getattr(layout, "legend_font_size", 0.0) or (6.6 if layout.width_mm <= 105.0 else 7.2))
-    pad_x = 8.0
-    pad_y = 6.0
-    base_row_h = font_size * 1.45 + 4.0
-    line_step = font_size * 1.2
-    item_gap = 12.0
-
-    is_narrow = layout.width_mm <= 105.0
-    margin_x = layout.schematic_rect.x
-    usable_w = layout.schematic_rect.w
-
-    if layout.legend_rect is not None:
-        lr = layout.legend_rect
-        lx, lw = lr.x, lr.w
-        start_y = lr.y2 - 4.0
-        creating_new = False
-    else:
-        creating_new = True
-        if layout.panels:
-            lx = margin_x + 10.0
-            lw = max(80.0, usable_w - 20.0)
-            ly = layout.schematic_rect.y2 + 2.0
-        else:
-            lx = margin_x
-            lw = usable_w
-            ly = layout.schematic_rect.y2 + (10.0 if is_narrow else 14.0)
-        start_y = ly + pad_y
-
-    inner_w = max(60.0, lw - 2.0 * pad_x)
-    cur_x = lx + pad_x
-    cur_y = start_y
-    cur_row_h = base_row_h
-    new_items: list[LegendItem] = []
-
-    for g_idx, (title_s, swatches) in enumerate(fill_groups):
-        if not swatches:
-            continue
-        if g_idx > 0 and cur_x > lx + pad_x:
-            cur_x = lx + pad_x
-            cur_y += cur_row_h
-            cur_row_h = base_row_h
-        if title_s.strip():
-            tlbl = f"{title_s.strip()}:"
-            max_tw = max(40.0, inner_w - 4.0)
-            raw_tw = measure_text_pt(tlbl, font_size, bold=True)
-            if raw_tw <= max_tw:
-                t_lines = [tlbl]
-                tw = raw_tw + 4.0
-            else:
-                t_lines = wrap_plain_text(tlbl, font_size, max_tw, bold=True) or [tlbl]
-                tw = max(measure_text_pt(ln, font_size, bold=True) for ln in t_lines) + 4.0
-            ih = max(base_row_h, len(t_lines) * line_step + 4.0)
-            if cur_x > lx + pad_x and cur_x + tw > lx + lw - pad_x:
-                cur_x = lx + pad_x
-                cur_y += cur_row_h
-                cur_row_h = ih
-            else:
-                cur_row_h = max(cur_row_h, ih)
-            new_items.append(
-                LegendItem(
-                    kind="swatch_title",
-                    op="",
-                    label=tlbl,
-                    stroke="#334155",
-                    dash="",
-                    rect=Rect(cur_x, cur_y, tw, ih),
-                    lines=t_lines,
-                    fill="",
-                )
-            )
-            cur_x += tw + 6.0
-        for cat_lbl, stroke_hex, fill_hex in swatches:
-            sw = 12.0
-            max_lbl_w = max(40.0, inner_w - sw - 6.0)
-            raw_tw = measure_text_pt(cat_lbl, font_size)
-            if raw_tw <= max_lbl_w:
-                item_lines = [cat_lbl]
-                text_w = raw_tw
-            else:
-                item_lines = wrap_plain_text(cat_lbl, font_size, max_lbl_w, bold=False) or [cat_lbl]
-                text_w = max(measure_text_pt(ln, font_size) for ln in item_lines)
-            iw = sw + text_w + 6.0
-            ih = max(base_row_h, len(item_lines) * line_step + 4.0)
-            if cur_x > lx + pad_x and cur_x + iw > lx + lw - pad_x:
-                cur_x = lx + pad_x
-                cur_y += cur_row_h
-                cur_row_h = ih
-            else:
-                cur_row_h = max(cur_row_h, ih)
-            new_items.append(
-                LegendItem(
-                    kind="swatch",
-                    op="fill",
-                    label=cat_lbl,
-                    stroke=stroke_hex,
-                    dash="",
-                    rect=Rect(cur_x, cur_y, iw, ih),
-                    lines=item_lines,
-                    fill=fill_hex,
-                )
-            )
-            cur_x += iw + item_gap
-
-    if not new_items:
-        return
-
-    new_y2 = cur_y + cur_row_h + pad_y
-    if creating_new:
-        new_lr_h = new_y2 - (start_y - pad_y)
-        layout.legend_rect = Rect(lx, start_y - pad_y, lw, new_lr_h)
-        if layout.panels:
-            delta_h = (layout.legend_rect.y2 + 8.0) - layout.schematic_rect.y2
-        else:
-            delta_h = (layout.legend_rect.y2 + 10.0) - (layout.schematic_rect.y2 + (10.0 if is_narrow else 14.0))
-    else:
-        assert layout.legend_rect is not None
-        old_y2 = layout.legend_rect.y2
-        delta_h = max(0.0, new_y2 - old_y2)
-        layout.legend_rect = Rect(layout.legend_rect.x, layout.legend_rect.y, layout.legend_rect.w, layout.legend_rect.h + delta_h)
-
-    layout.legend_items.extend(new_items)
-    if delta_h > 0.0:
-        if layout.panels:
-            layout.schematic_rect = Rect(
-                layout.schematic_rect.x,
-                layout.schematic_rect.y,
-                layout.schematic_rect.w,
-                layout.schematic_rect.h + delta_h,
-            )
-            for pp in layout.panels:
-                pp.rect = Rect(pp.rect.x, pp.rect.y + delta_h, pp.rect.w, pp.rect.h)
-        if layout.caption_rect is not None:
-            layout.caption_rect = Rect(
-                layout.caption_rect.x,
-                layout.caption_rect.y + delta_h,
-                layout.caption_rect.w,
-                layout.caption_rect.h,
-            )
-        layout.height_pt += delta_h
-        layout.height_mm = layout.height_pt / MM_TO_PT
-    if layout.metrics is not None and font_size > 0.0:
-        if layout.metrics.min_font_pt <= 0.0 or font_size < layout.metrics.min_font_pt:
-            layout.metrics.min_font_pt = font_size
-    layout.fill_legend_attached = True
 
 
 def _group_header_text_rect(g: PlacedGroup) -> Rect:

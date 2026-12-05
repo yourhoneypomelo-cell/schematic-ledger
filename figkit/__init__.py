@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 
 def _load_preset_json(filename: str) -> dict[str, Any]:
@@ -24,7 +24,7 @@ def _load_preset_json(filename: str) -> dict[str, Any]:
 _PRESET_PALETTES = _load_preset_json("palettes.json")
 _PRESET_GRAMMAR = _load_preset_json("grammar.json")
 
-_DEFAULT_VALID_CHARTS = ("bar", "stacked_bar", "line", "hbar", "scatter", "heatmap", "box")
+_DEFAULT_VALID_CHARTS = ("bar", "line", "hbar", "scatter", "heatmap", "box")
 _raw_charts = _PRESET_GRAMMAR.get("chart_types")
 _filt_charts = (
     tuple(str(c).strip().lower() for c in _raw_charts if isinstance(c, str) and c.strip())

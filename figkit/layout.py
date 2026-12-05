@@ -1943,6 +1943,7 @@ def layout_figure(
                         and cand_sn.metrics.bounds_violations == 0
                         and cand_sn.metrics.text_overflows == 0
                         and cand_sn.metrics.edges_through_group_headers == 0
+                        and cand_sn.metrics.squished_arrowheads == 0
                         and cand_sn.metrics.min_font_pt * sn_scale >= min_f_floor
                     )
                     if sn_clean and sn_h < best_h * 0.88:
@@ -2887,7 +2888,7 @@ def _align_group_headers(placed_groups: list[PlacedGroup], placed_edges: list[Pl
     all_segs = [seg for pe in placed_edges for seg in zip(pe.points[:-1], pe.points[1:])]
     for g in placed_groups:
         hr = g.header_rect
-        extra_b = 18.0 if g.motif == "workflow_stage" else 0.0
+        extra_b = 18.0 if (g.motif == "workflow_stage" and not has_explicit_stage_prefix(g.spec.label)) else 0.0
         tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0) + extra_b
         w_buf = min(hr.w - 4.0, tw + 18.0)
         cands = [
@@ -3609,10 +3610,7 @@ def _compute_metrics(
 
     strokes = [0.80]  # CNS editorial node border stroke
     if groups:
-        has_mem = any(
-            getattr(g, "motif", "") == "membrane" or getattr(g.spec, "style", "") in ("membrane", "bilayer")
-            for g in groups
-        )
+        has_mem = any(getattr(g, "motif", "") == "membrane" for g in groups)
         strokes.append(0.62 if has_mem else 0.68)
     strokes.extend(pe.stroke_width for pe in edges)
     m.min_stroke_pt = min(strokes, default=0.0)

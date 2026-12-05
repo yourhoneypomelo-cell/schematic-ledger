@@ -318,7 +318,7 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
                     kind = "compliance_report"
                 elif "edit" in name_l or "edit" in key_l:
                     kind = "edit_record"
-                elif name_l == "result.json" or "result" in name_l or key_l == "result":
+                elif name_l == "result.json" or name_l.endswith("_result.json") or key_l in ("result", "result_json"):
                     kind = "result"
         if not kind:
             continue
@@ -542,7 +542,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     if _ind1_len(trimmed) <= max_bytes:
         return trimmed
 
-    # Step 2a: Deduplicate repeated workorder path+SHA-256 across run_record.workorder_audit.stages (~0.9 KB saved)
+    # Step 2a: Compact repeated workorder path+SHA-256 inside run_record.workorder_audit.stages while KEEPING dict schema (~0.7 KB saved)
     rr_now = trimmed.get("run_record")
     if isinstance(rr_now, dict) and isinstance(rr_now.get("workorder_audit"), dict):
         wa = dict(rr_now["workorder_audit"])
@@ -552,7 +552,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             for sk, sv in stgs.items():
                 if isinstance(sv, dict):
                     ssha = str(sv.get("sha256") or sv.get("workorder_sha256") or "")
-                    slim_stgs[sk] = ssha[:16] if ssha else sv.get("ok", True)
+                    slim_stgs[sk] = {"sha256": ssha[:16], "ok": bool(sv.get("ok", True))} if ssha else dict(sv)
                 else:
                     slim_stgs[sk] = sv
             wa["stages"] = slim_stgs
@@ -600,30 +600,8 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2c (Judge-facing traceability priority): Compact verbose boilerplate keys on PASSING compliance_checks
-    # BEFORE stripping verbatim `source_excerpts`, `locator`, or `content_map` rows! Every check ID, verdict, and
-    # quantitative `observed` string remains intact; every fail/warn/not_run check keeps its full 7-key schema;
-    # full passing schemas always live in output/compliance_report.json.
-    chks_now = trimmed.get("compliance_checks")
-    if isinstance(chks_now, list) and chks_now:
-        compacted_chks = [
-            (
-                {
-                    "id": c.get("id"),
-                    "verdict": c.get("verdict"),
-                    "observed": str(c.get("observed", ""))[:140],
-                }
-                if isinstance(c, dict) and c.get("verdict") == "pass"
-                else c
-            )
-            for c in chks_now
-        ]
-        trimmed["compliance_checks"] = compacted_chks
-        trimmed.setdefault("_full_sidecars", {})["compliance_checks"] = "compliance_report.json"
-        if _ind1_len(trimmed) <= max_bytes:
-            return trimmed
-
-    # Step 2d: Only if STILL > max_bytes, drop inline "locator" / default "version": "v1" on content_map.
+    # Step 2c: Drop inline "locator" / default "version": "v1" on content_map FIRST so ALL compliance_checks
+    # retain their complete 6-key schema ({id, target, method, expected, observed, verdict} + DT5 provenance).
     # IMPORTANT: always keep `export_check` as a dict (never mutate dict -> str).
     cm_loc = trimmed.get("content_map")
     if isinstance(cm_loc, list):
@@ -700,9 +678,24 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 4: Compact-JSON fallback ONLY as a last resort if still over max_bytes (still preserves 100% of compliance_checks)
+    # Step 4: Compact-JSON fallback BEFORE touching full-schema compliance_checks (preserves 100% of 6-key checks)
     if _compact_len(trimmed) <= max_bytes:
         return trimmed
+
+    # Step 4b: Only if compact JSON still exceeds max_bytes, trim verbose static keys on PASSING non-DT5 checks
+    chks_now = trimmed.get("compliance_checks")
+    if isinstance(chks_now, list) and chks_now:
+        trimmed["compliance_checks"] = [
+            (
+                {k: c[k] for k in ("id", "verdict", "observed") if k in c}
+                if isinstance(c, dict) and c.get("verdict") == "pass" and c.get("id") != "DT5"
+                else c
+            )
+            for c in chks_now
+        ]
+        trimmed.setdefault("_full_sidecars", {})["compliance_checks"] = "compliance_report.json"
+        if _compact_len(trimmed) <= max_bytes:
+            return trimmed
 
     # Step 5: Extreme fallback — slice compliance_checks only if even compact JSON exceeds max_bytes
     if isinstance(trimmed.get("compliance_checks"), list) and len(trimmed["compliance_checks"]) > 24:

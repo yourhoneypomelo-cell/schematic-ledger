@@ -273,7 +273,8 @@ def evaluate_completeness_checks(
                 missing_t = [t for t in cjk_toks if not _cjk_hit(t)][:4]
             uncovered.append(f"{req[:48]} [missing: {', '.join(missing_t)}]")
 
-    _req_edits_n = len(wo.get("required_edits") or []) if isinstance(wo, dict) else 0
+    _re_raw = wo.get("required_edits") if isinstance(wo, dict) else None
+    _req_edits_n = len(_re_raw) if isinstance(_re_raw, list) else 0
     checks.append({
         "id": "CP1",
         "target": "work order requirements covered in drawn elements or declared as gap",
@@ -947,9 +948,9 @@ def write_report_md(
             lines.append(f"- *(+{len(req_elems_all) - 16} more required_elements verified in CP1)*")
     if wo.get("edit_request"):
         lines.append(f"- Edit request: {_md_cell(wo['edit_request'], 220)}")
-    if wo.get("required_edits"):
-        _re_list = list(wo["required_edits"])
-        _re_ids = [str(it.get("id") or it.get("target") or "?") for it in _re_list[:8] if isinstance(it, dict)]
+    if isinstance(wo.get("required_edits"), list) and wo["required_edits"]:
+        _re_list = wo["required_edits"]
+        _re_ids = [str(it.get("id") or it.get("target") or "?") if isinstance(it, dict) else str(it)[:32] for it in _re_list[:8]]
         _tail = f" (+{len(_re_list) - 8} more)" if len(_re_list) > 8 else ""
         lines.append(f"- Required SVG edits ({len(_re_list)}, allow_extra_edits={wo.get('allow_extra_edits', True)}): {', '.join(_re_ids)}{_tail}")
 

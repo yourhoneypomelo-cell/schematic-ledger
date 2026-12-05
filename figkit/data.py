@@ -876,8 +876,8 @@ def _parse_float(val: str) -> Optional[float]:
     s = str(val).strip().replace(",", "").replace("−", "-").replace("–", "-")
     if not s:
         return None
-    # Strip trailing percentage sign ("91.6%" -> "91.6") and extract leading mean from "91.6 ± 1.2" / "91.6 +/- 1.2"
-    m_pm = re.match(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:±|\+/-)\s*\d", s)
+    # Strip trailing percentage sign ("91.6%" -> "91.6") and extract leading mean from "91.6 ± 1.2" / "-135 +/- -9.5"
+    m_pm = re.match(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:±|\+/-)\s*[+-]?\d", s)
     if m_pm:
         s = m_pm.group(1)
     elif s.endswith("%"):
@@ -904,7 +904,12 @@ def _nice_axis_bounds(
         span = abs(hi_val) if abs(hi_val) > 1e-30 else 1.0
         hi_val = lo_val + span
     # Add headroom & footroom so marks/whiskers never jam flush against the top or X-axis line
-    hi_padded = hi_val + span * 0.16 if hi_val >= 0 else hi_val
+    if not include_zero:
+        hi_padded = hi_val + span * 0.16
+        if hi_val <= 0.0:
+            hi_padded = min(0.0, hi_padded)
+    else:
+        hi_padded = hi_val + span * 0.16 if hi_val > 0 else hi_val
     if cap_100_pct and 50.0 <= hi_val <= 100.0:
         hi_padded = min(hi_padded, 100.0)
     if not include_zero:
@@ -912,7 +917,7 @@ def _nice_axis_bounds(
         if lo_val >= 0.0:
             lo_padded = max(0.0, lo_padded)
     else:
-        lo_padded = lo_val - span * 0.10 if lo_val < 0 else lo_val
+        lo_padded = lo_val - span * 0.16 if lo_val < 0 else lo_val
     raw_step = (hi_padded - lo_padded) / 5.0
     mag = 10.0 ** math.floor(math.log10(raw_step))
     norm = raw_step / mag
@@ -1324,8 +1329,8 @@ def _render_hbar_panel_svg(
             ev = 0.0
             if s_idx < len(err_cols):
                 ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                if ev_raw is not None and ev_raw > 0:
-                    ev = ev_raw
+                if ev_raw is not None and ev_raw != 0:
+                    ev = abs(ev_raw)
                     expected_err_bars += 1
             all_vals.append(fv)
             all_hi.append(fv + abs(ev))
@@ -1399,7 +1404,7 @@ def _render_hbar_panel_svg(
         def x_to_pt(v: float) -> float:
             return plot_x1 + ((v - x_min) / x_span) * plot_w
 
-    zero_val = x_min if is_log else (max(x_min, 0.0) if x_min <= 0.0 <= x_max else (0.0 if x_max <= 0.0 else x_min))
+    zero_val = x_min if is_log else min(x_max, max(x_min, 0.0))
     zero_x_pt = x_to_pt(zero_val)
     scale_attr = ' data-x-scale="log"' if is_log else ""
 
@@ -1543,7 +1548,8 @@ def _render_hbar_panel_svg(
                 bx = min(val_x, zero_x_pt)
                 bw = max(0.5, abs(val_x - zero_x_pt))
                 mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                err_attr = f' data-err="{_f_num(ev)}"' if ev is not None else ""
+                ev_mag = abs(ev) if ev is not None else None
+                err_attr = f' data-err="{_f_num(ev_mag)}"' if ev_mag is not None else ""
                 out.append(
                     f'      <rect id="{_esc(mark_id)}" class="data-mark hbar-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
@@ -1555,14 +1561,14 @@ def _render_hbar_panel_svg(
                 right_tip = bx + bw
                 left_tip = bx
                 eb_cy = by + bar_h * 0.5
-                if ev is not None and ev > 0:
-                    eb_x1 = x_to_pt(max(x_min, fv - ev))
-                    eb_x2 = x_to_pt(min(x_max, fv + ev))
+                if ev_mag is not None and ev_mag > 0:
+                    eb_x1 = x_to_pt(max(x_min, fv - ev_mag))
+                    eb_x2 = x_to_pt(min(x_max, fv + ev_mag))
                     cap = min(2.8, bar_h * 0.24)
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev_mag)}" '
                         f'x1="{_f(eb_x1)}" y1="{_f(eb_cy)}" x2="{_f(eb_x2)}" y2="{_f(eb_cy)}" '
                         f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
@@ -1576,12 +1582,22 @@ def _render_hbar_panel_svg(
                     )
                     right_tip = max(right_tip, eb_x2)
                     left_tip = min(left_tip, eb_x1)
-                lbl_x = (left_tip - 3.5) if fv < 0 else min(r.x2 - 4.0, right_tip + 3.5)
-                lbl_anchor = "end" if fv < 0 else "start"
+                val_str_hb = _minus_typographic(_format_num(fv))
+                if fv < 0:
+                    est_w_hb = measure_text_pt(val_str_hb, 6.4, bold=True)
+                    if left_tip - 3.5 - est_w_hb < plot_x1 + 2.0:
+                        lbl_x = plot_x1 + 2.0
+                        lbl_anchor = "start"
+                    else:
+                        lbl_x = left_tip - 3.5
+                        lbl_anchor = "end"
+                else:
+                    lbl_x = min(r.x2 - 4.0, right_tip + 3.5)
+                    lbl_anchor = "start"
                 out.append(
                     "      "
                     + _render_multiline_text(
-                        f"val-{mark_id}", [_minus_typographic(_format_num(fv))], lbl_x, eb_cy + 2.2,
+                        f"val-{mark_id}", [val_str_hb], lbl_x, eb_cy + 2.2,
                         7.8, font_stack, 6.4, "#111827", anchor=lbl_anchor, all_bold=True,
                         css_class="bar-value-label",
                     )
@@ -1966,8 +1982,8 @@ def render_data_panel_svg(
             ev = 0.0
             if s_idx < len(err_cols):
                 ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                if ev_raw is not None and ev_raw > 0:
-                    ev = ev_raw
+                if ev_raw is not None and ev_raw != 0:
+                    ev = abs(ev_raw)
                     expected_err_bars += 1
             all_vals.append(fv)
             all_hi.append(fv + abs(ev))
@@ -1988,7 +2004,7 @@ def render_data_panel_svg(
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
     if is_log and any(v > 0 for v in all_vals):
-        pos_lo_cands = [v for v in all_lo if v > 0] or [v for v in all_vals if v > 0]
+        pos_lo_cands = [v for v in all_lo if v > 0] + [v for v in all_vals if v > 0]
         pos_lo = min(pos_lo_cands)
         pos_hi = max(all_hi)
         y_min, y_max, ticks = _nice_log_axis_bounds(pos_lo, pos_hi)
@@ -2098,7 +2114,7 @@ def render_data_panel_svg(
         def y_to_pt(v: float) -> float:
             return plot_y2 - ((v - y_min) / y_span) * plot_h
 
-    zero_val = y_min if is_log else (max(y_min, 0.0) if y_min <= 0.0 <= y_max else (0.0 if y_max <= 0.0 else y_min))
+    zero_val = y_min if is_log else min(y_max, max(y_min, 0.0))
     zero_y_pt = y_to_pt(zero_val)
     extra_panel_attrs = ""
     if is_log:
@@ -2323,7 +2339,7 @@ def render_data_panel_svg(
         slot_w = plot_w / n_rows
         group_w = slot_w * (0.72 if n_series >= 2 else 0.60)
         bar_w = min(40.0, group_w / n_series)
-        zero_y = y_to_pt(max(y_min, 0.0))
+        zero_y = y_to_pt(y_min if is_log else min(y_max, max(y_min, 0.0)))
         placed_val_boxes: list[tuple[float, float, float, float]] = []
 
         for r_i, row in enumerate(table.rows):
@@ -2385,7 +2401,8 @@ def render_data_panel_svg(
                 by = min(val_y, zero_y)
                 bh = max(0.5, abs(zero_y - val_y))
                 mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                err_attr = f' data-err="{_f_num(ev)}"' if ev is not None else ""
+                ev_mag = abs(ev) if ev is not None else None
+                err_attr = f' data-err="{_f_num(ev_mag)}"' if ev_mag is not None else ""
                 out.append(
                     f'      <rect id="{_esc(mark_id)}" class="data-mark bar-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
@@ -2397,15 +2414,15 @@ def render_data_panel_svg(
 
                 top_label_y = by
                 bot_label_y = by + bh
-                if ev is not None and ev > 0:
+                if ev_mag is not None and ev_mag > 0:
                     eb_cx = bx + bar_w * 0.5
-                    eb_y1 = y_to_pt(min(y_max, fv + ev))
-                    eb_y2 = y_to_pt(max(y_min, fv - ev))
+                    eb_y1 = y_to_pt(min(y_max, fv + ev_mag))
+                    eb_y2 = y_to_pt(max(y_min, fv - ev_mag))
                     cap = min(3.2, bar_w * 0.22)
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev_mag)}" '
                         f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
                         f'stroke="#1E293B" stroke-width="0.65"/>'
                     )
@@ -2541,9 +2558,9 @@ def render_data_panel_svg(
                 ev = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
                 pts.append((x_to_pt(r_i), y_to_pt(fv), row.get("_row_idx", str(r_i + 1)), row.get(x_col, ""), fv, ev))
             # Subtle translucent ±SD confidence band behind error bars (Nature / Science multi-series style)
-            if len(pts) >= 2 and any(ev is not None and ev > 0 for *_, ev in pts):
-                upper_pts = [f"{_f(px)},{_f(y_to_pt(min(y_max, fv + (ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in pts]
-                lower_pts = [f"{_f(px)},{_f(y_to_pt(max(y_min, fv - (ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in reversed(pts)]
+            if len(pts) >= 2 and any(ev is not None and ev != 0 for *_, ev in pts):
+                upper_pts = [f"{_f(px)},{_f(y_to_pt(min(y_max, fv + abs(ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in pts]
+                lower_pts = [f"{_f(px)},{_f(y_to_pt(max(y_min, fv - abs(ev or 0.0))))}" for px, _py, _ri, _kv, fv, ev in reversed(pts)]
                 out.append(
                     f'      <polygon id="ribbon-{_esc(letter)}-{s_i}" class="confidence-ribbon" '
                     f'points="{" ".join(upper_pts + lower_pts)}" fill="{_esc(stroke_hex)}" '
@@ -2569,14 +2586,15 @@ def render_data_panel_svg(
                 )
             for px, py, row_idx, key_val, fv, ev in pts:
                 mark_id = f"mark-{letter}-s{s_i}-r{row_idx}"
-                if ev is not None and ev > 0:
-                    eb_y1 = y_to_pt(min(y_max, fv + ev))
-                    eb_y2 = y_to_pt(max(y_min, fv - ev))
+                ev_mag = abs(ev) if ev is not None else None
+                if ev_mag is not None and ev_mag > 0:
+                    eb_y1 = y_to_pt(min(y_max, fv + ev_mag))
+                    eb_y2 = y_to_pt(max(y_min, fv - ev_mag))
                     cap = 2.4
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev_mag)}" '
                         f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
                         f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                     )
@@ -2588,7 +2606,7 @@ def render_data_panel_svg(
                         f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
                         f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                     )
-                err_attr = f' data-err="{_f_num(ev)}"' if ev is not None else ""
+                err_attr = f' data-err="{_f_num(ev_mag)}"' if ev_mag is not None else ""
                 m_attrs = (
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
@@ -2663,14 +2681,15 @@ def render_data_panel_svg(
                     s_xs.append(xv)
                     s_ys.append(fv)
                     mark_id = f"mark-{letter}-s{s_i}-r{row_idx}"
-                    if ev is not None and ev > 0:
-                        eb_y1 = y_to_pt(min(y_max, fv + ev))
-                        eb_y2 = y_to_pt(max(y_min, fv - ev))
+                    ev_mag = abs(ev) if ev is not None else None
+                    if ev_mag is not None and ev_mag > 0:
+                        eb_y1 = y_to_pt(min(y_max, fv + ev_mag))
+                        eb_y2 = y_to_pt(max(y_min, fv - ev_mag))
                         cap = 2.4
                         out.append(
                             f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                             f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                            f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev)}" '
+                            f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev_mag)}" '
                             f'x1="{_f(px)}" y1="{_f(eb_y1)}" x2="{_f(px)}" y2="{_f(eb_y2)}" '
                             f'stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                         )
@@ -2682,7 +2701,7 @@ def render_data_panel_svg(
                             f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
                             f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.65"/>'
                         )
-                    err_attr = f' data-err="{_f_num(ev)}"' if ev is not None else ""
+                    err_attr = f' data-err="{_f_num(ev_mag)}"' if ev_mag is not None else ""
                     m_attrs = (
                         f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                         f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
@@ -2818,16 +2837,17 @@ def render_data_panel_svg(
                         continue
                     ev = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
                     mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                    if ev is not None and ev > 0:
-                        eb_y1 = y_to_pt(min(y_max, fv + ev))
-                        eb_y2 = y_to_pt(max(y_min, fv - ev))
-                        iqr_y1 = y_to_pt(min(y_max, fv + ev * 0.5))
-                        iqr_y2 = y_to_pt(max(y_min, fv - ev * 0.5))
+                    ev_mag = abs(ev) if ev is not None else None
+                    if ev_mag is not None and ev_mag > 0:
+                        eb_y1 = y_to_pt(min(y_max, fv + ev_mag))
+                        eb_y2 = y_to_pt(max(y_min, fv - ev_mag))
+                        iqr_y1 = y_to_pt(min(y_max, fv + ev_mag * 0.5))
+                        iqr_y2 = y_to_pt(max(y_min, fv - ev_mag * 0.5))
                         cap = min(3.4, box_w * 0.28)
                         out.append(
                             f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                             f'data-panel="{_esc(letter)}" data-key="{_esc(g_key)}" data-col="{_esc(yc)}" '
-                            f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev)}" '
+                            f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_num(ev_mag)}" '
                             f'x1="{_f(cx)}" y1="{_f(eb_y1)}" x2="{_f(cx)}" y2="{_f(eb_y2)}" '
                             f'stroke="#1E293B" stroke-width="0.65"/>'
                         )
@@ -2850,7 +2870,7 @@ def render_data_panel_svg(
                         f'      <line x1="{_f(bx)}" y1="{_f(py)}" x2="{_f(bx + box_w)}" y2="{_f(py)}" '
                         f'stroke="#0F172A" stroke-width="1.20"/>'
                     )
-                    err_attr = f' data-err="{_f_num(ev)}"' if ev is not None else ""
+                    err_attr = f' data-err="{_f_num(ev_mag)}"' if ev_mag is not None else ""
                     out.append(
                         f'      <circle id="{_esc(mark_id)}" class="data-mark box-mark" '
                         f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
@@ -2987,12 +3007,13 @@ def build_data_content_map_entries(
 
                 mark_id = f"mark-{ltr}-s{s_i}-r{row_idx}" if is_multi else f"mark-{ltr}-r{row_idx}"
                 cell_note = f" cell={val_cell}" if val_cell else ""
-                err_note = f", {ec}=±{err_str}" + (f" ({err_cell})" if err_cell else "") if (ec and err_val is not None) else ""
+                err_disp = err_str.lstrip("+-−–") if (err_val is not None and err_val < 0) else err_str
+                err_note = f", {ec}=±{err_disp}" + (f" ({err_cell})" if err_cell else "") if (ec and err_val is not None) else ""
                 m_entry = {
                     "id": mark_id,
                     "kind": "data_mark",
                     "panel": ltr,
-                    "label": f"{key_val}: {yc}={val_str}" + (f" ± {err_str}" if (ec and err_val is not None) else ""),
+                    "label": f"{key_val}: {yc}={val_str}" + (f" ± {err_disp}" if (ec and err_val is not None) else ""),
                     "source_id": f"{tbl.data_id}:r{row_idx}",
                     "source_file": fname,
                     "table_row": int(row_idx) if row_idx.isdigit() else row_idx,
@@ -3017,13 +3038,13 @@ def build_data_content_map_entries(
                 m_entry["export_check"] = _ec_for(mark_id, ltr)
                 entries.append(m_entry)
 
-                if ec and err_val is not None and err_val > 0 and chart_l != "heatmap":
+                if ec and err_val is not None and err_val != 0 and chart_l != "heatmap":
                     eb_id = f"err-{mark_id}"
                     eb_entry: dict[str, Any] = {
                         "id": eb_id,
                         "kind": "error_bar",
                         "panel": ltr,
-                        "label": f"{key_val} error bar ({ec}=±{err_str})",
+                        "label": f"{key_val} error bar ({ec}=±{err_disp})",
                         "source_id": f"{tbl.data_id}:r{row_idx}",
                         "source_file": fname,
                         "table_row": int(row_idx) if row_idx.isdigit() else row_idx,
@@ -3032,7 +3053,7 @@ def build_data_content_map_entries(
                         "value_col": yc,
                         "err_col": ec,
                         "err_value": err_str,
-                        "locator": f"{loc_prefix} row {row_idx} ({x_col}={key_val}, {ec}=±{err_str}" + (f" cell={err_cell}" if err_cell else "") + ")",
+                        "locator": f"{loc_prefix} row {row_idx} ({x_col}={key_val}, {ec}=±{err_disp}" + (f" cell={err_cell}" if err_cell else "") + ")",
                         "version": version,
                     }
                     if sheet:
@@ -3360,7 +3381,11 @@ def _extract_geometry_maps(
             plot_x1 = float(el.attrib["data-plot-x1"])
             plot_x2 = float(el.attrib["data-plot-x2"])
             is_log_x = (el.attrib.get("data-x-scale", "linear").lower() == "log")
-            zero_x = float(el.attrib.get("data-zero-x", str(plot_x1)))
+            if "data-zero-x" in el.attrib:
+                zero_x = float(el.attrib["data-zero-x"])
+            else:
+                zvx = x_min if is_log_x else min(x_max, max(x_min, 0.0))
+                zero_x = plot_x1 + ((zvx - x_min) / ((x_max - x_min) or 1.0)) * (plot_x2 - plot_x1)
             for child in el.iter():
                 if "data-mark" not in child.attrib.get("class", ""):
                     continue
@@ -3408,7 +3433,7 @@ def _extract_geometry_maps(
         if "data-zero-y" in el.attrib:
             zero_y = float(el.attrib["data-zero-y"])
         else:
-            zv = max(y_min, 0.0) if y_min <= 0.0 <= y_max else (0.0 if y_max <= 0.0 else y_min)
+            zv = min(y_max, max(y_min, 0.0))
             zero_y = plot_y2 - ((zv - y_min) / ((y_max - y_min) or 1.0)) * plot_h
 
         has_sc_x = (chart == "scatter" and "data-x-min" in el.attrib and "data-plot-x1" in el.attrib)
@@ -3985,7 +4010,7 @@ def resolve_data_edit_request(
                     break
         uniq_k = len({kv for _, _, kv in m_spans})
         max_klen = max((len(kv) for _, _, kv in m_spans), default=0)
-        score = (panel_mentioned, sheet_mentioned, old_val_matched, 1 if uniq_k > 0 else 0, col_matched, max_klen)
+        score = (panel_mentioned, 1 if uniq_k > 0 else 0, old_val_matched, sheet_mentioned, col_matched, max_klen)
         return score, bp, xc, ycs, rks, m_spans, col_hit
 
     evaluated = [_eval_panel(bp) for bp in bound_panels]
@@ -4334,7 +4359,7 @@ def verify_data_svg(
                     ev_f: Optional[float] = None
                     if s_idx < len(err_cols) and chart_kind != "heatmap":
                         ev_f = _parse_float(row.get(err_cols[s_idx], ""))
-                        if ev_f is not None and ev_f > 0:
+                        if ev_f is not None and ev_f != 0:
                             expected_err_n += 1
                     obs_v = geo_by_row.get((letter, row_id, yc))
                     if obs_v is None:
@@ -4347,13 +4372,14 @@ def verify_data_svg(
                         obs_x = scatter_x_by_row.get((letter, row_id, yc))
                         if obs_x is not None and abs(obs_x - xv_sc) > x_base_tol:
                             dt4_issues.append(f"panel {letter}: scatter ({row_id}, {yc}) x_geom={_fmt_val_msg(obs_x)} != x_cell={_fmt_val_msg(xv_sc)}")
-                    if ev_f is not None and ev_f > 0:
+                    if ev_f is not None and ev_f != 0:
+                        ev_mag = abs(ev_f)
                         ep = err_endpoints.get((letter, k, yc))
                         if ep is None:
                             dt4_issues.append(f"panel {letter}: missing error bar for ({k}, {yc})")
                         else:
-                            exp_hi = min(bp.y_max, expected_v + ev_f)
-                            exp_lo = max(bp.y_min, expected_v - ev_f)
+                            exp_hi = min(bp.y_max, expected_v + ev_mag)
+                            exp_lo = max(bp.y_min, expected_v - ev_mag)
                             tol_hi = _log_or_lin_tol(exp_hi, is_log_panel, base_tol)
                             tol_lo = _log_or_lin_tol(exp_lo, is_log_panel, base_tol)
                             if abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
@@ -4505,7 +4531,7 @@ def audit_svg_panels_on_disk(
         exp_err = int(pel.attrib.get("data-expected-err-bars", "0") or 0)
         exp_leg = int(pel.attrib.get("data-expected-legend", "0") or 0)
         if exp_err == 0:
-            exp_err = sum(1 for m in marks if (_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
+            exp_err = sum(1 for m in marks if (_parse_float(m.attrib.get("data-err", "")) or 0.0) != 0.0)
         if not marks:
             dt2_err.append(f"{pid}: 0 plotted marks in saved SVG")
             dt4_err.append(f"{pid}: 0 plotted marks in saved SVG")
@@ -4539,18 +4565,19 @@ def audit_svg_panels_on_disk(
             tol_v = _log_or_lin_tol(dv, pel_is_log, base_tol) if dv is not None else base_tol
             if dv is not None and gv is not None and abs(gv - dv) > tol_v:
                 dt4_err.append(f"{pid}: mark ({k}, {c}) geom={_fmt_val_msg(gv)} != data-value={_fmt_val_msg(dv)}")
-            if de is not None and de > 0 and dv is not None and y_min is not None and y_max is not None:
+            if de is not None and de != 0 and dv is not None and y_min is not None and y_max is not None:
+                de_mag = abs(de)
                 ep = err_eps.get((letter, k, c))
                 if ep is None:
                     dt4_err.append(f"{pid}: missing error-bar line for ({k}, {c})")
                 else:
-                    exp_hi = min(y_max, dv + de)
-                    exp_lo = max(y_min, dv - de)
+                    exp_hi = min(y_max, dv + de_mag)
+                    exp_lo = max(y_min, dv - de_mag)
                     tol_hi = _log_or_lin_tol(exp_hi, pel_is_log, base_tol)
                     tol_lo = _log_or_lin_tol(exp_lo, pel_is_log, base_tol)
                     if abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
                         dt4_err.append(
-                            f"{pid}: error-bar ({k}, {c}) endpoints=({ep[1]:.3f},{ep[0]:.3f}) != expected=({exp_lo:.3f},{exp_hi:.3f})"
+                            f"{pid}: error-bar ({k}, {c}) endpoints=({_fmt_val_msg(ep[1])},{_fmt_val_msg(ep[0])}) != expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})"
                         )
 
         # Cross-check paired error column & raw table cells directly when table is available on disk
@@ -4605,15 +4632,17 @@ def audit_svg_panels_on_disk(
                             dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={_fmt_val_msg(gv)} != table cell {_fmt_val_msg(tv)}")
                         if si < len(err_cols) and err_cols[si] and pel_chart != "heatmap" and y_min is not None and y_max is not None:
                             te = _parse_float(rw.get(err_cols[si], ""))
-                            if te is not None and te > 0:
+                            if te is not None and te != 0:
+                                te_mag = abs(te)
                                 ep = err_eps.get((letter, k, yc))
-                                exp_hi = min(y_max, tv + te)
-                                exp_lo = max(y_min, tv - te)
+                                exp_hi = min(y_max, tv + te_mag)
+                                exp_lo = max(y_min, tv - te_mag)
                                 tol_hi = _log_or_lin_tol(exp_hi, pel_is_log, base_tol)
                                 tol_lo = _log_or_lin_tol(exp_lo, pel_is_log, base_tol)
                                 if ep is None or abs(ep[0] - exp_hi) > tol_hi or abs(ep[1] - exp_lo) > tol_lo:
+                                    ep_str = f"({_fmt_val_msg(ep[1])},{_fmt_val_msg(ep[0])})" if ep is not None else "None"
                                     dt4_err.append(
-                                        f"{pid}: saved error-bar ({k}, {yc}) endpoints={ep} != table ({exp_lo:.3f},{exp_hi:.3f})"
+                                        f"{pid}: saved error-bar ({k}, {yc}) endpoints={ep_str} != table ({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})"
                                     )
 
     out_checks: list[dict[str, Any]] = []
@@ -4849,13 +4878,14 @@ def run_propagation_proof(
     if v_before is not None and v_after is not None and abs(v_after - v_before) <= move_eps and abs(expected_after_val - v_before) > tol:
         problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
 
-    # Check target error-bar endpoints shifted cleanly to (new_value +/- ev) when error column exists
+    # Check target error-bar endpoints shifted cleanly to (new_value +/- abs(ev)) when error column exists
     if use_err_col and not is_box_rep and chart_t != "heatmap":
         ev_target = _parse_float(mut_table.rows[target_row_idx].get(use_err_col, ""))
-        if ev_target is not None and ev_target > 0:
+        if ev_target is not None and ev_target != 0:
+            ev_t_mag = abs(ev_target)
             ep_after = err_after.get(target_k)
-            exp_hi = min(mut_bp.y_max, use_new + ev_target)
-            exp_lo = max(mut_bp.y_min, use_new - ev_target)
+            exp_hi = min(mut_bp.y_max, use_new + ev_t_mag)
+            exp_lo = max(mut_bp.y_min, use_new - ev_t_mag)
             tol_hi = max(1e-15, 0.045 * abs(exp_hi)) if is_log_t else tol
             tol_lo = max(1e-15, 0.045 * abs(exp_lo)) if is_log_t else tol
             if ep_after is None or abs(ep_after[0] - exp_hi) > tol_hi or abs(ep_after[1] - exp_lo) > tol_lo:

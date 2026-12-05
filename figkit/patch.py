@@ -16,6 +16,7 @@ import json
 import math
 import re
 import shlex
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -210,24 +211,31 @@ def find_element_span(svg_text: str, elem_id: str) -> Optional[tuple[int, int, i
     return None
 
 
+def _is_large_dy(raw_dy: str) -> bool:
+    s = (raw_dy or "").strip().lower()
+    m_num = re.match(r"^[+-]?(\d+\.?\d*|\.\d+)\s*(em|ex|%|px|pt)?", s)
+    if not m_num:
+        return False
+    val = float(m_num.group(1))
+    unit = m_num.group(2) or "px"
+    if unit in ("em", "ex"):
+        return val >= 0.80
+    if unit == "%":
+        return val >= 80.0
+    return val >= 4.0
+
+
 def _is_linebreak_tspan_open(open_tag: str) -> bool:
-    """Return True only when a `<tspan ...>` open tag signals a genuine line break (not an inline sub/superscript!)."""
-    if re.search(r'(?<=\s)(?:x|y)\s*=\s*["\']', open_tag, flags=re.I):
+    """Return True only when a `<tspan ...>` open tag signals a genuine line break (not inline sub/sup or kerning x=!)."""
+    if re.search(r'(?<=\s)sodipodi:role\s*=\s*["\']line["\']', open_tag, flags=re.I):
+        return True
+    if re.search(r'(?<=\s)y\s*=\s*["\']', open_tag, flags=re.I):
         return True
     if re.search(r'baseline-shift\s*[:=]', open_tag, flags=re.I):
         return False
     m_dy = re.search(r'(?<=\s)dy\s*=\s*["\']([^"\']+)["\']', open_tag, flags=re.I)
     if m_dy:
-        raw_dy = m_dy.group(1).strip().lower()
-        m_num = re.match(r"^[+-]?([0-9.]+)\s*(em|ex|%|px|pt)?", raw_dy)
-        if m_num:
-            val = float(m_num.group(1))
-            unit = m_num.group(2) or "px"
-            if unit in ("em", "ex"):
-                return val >= 0.80
-            if unit == "%":
-                return val >= 80.0
-            return val >= 4.0
+        return _is_large_dy(m_dy.group(1))
     return False
 
 
@@ -758,6 +766,7 @@ def classify_applied_edits(
             if hit_idx is not None:
                 matched_req_indices.add(hit_idx)
             else:
+                has_req_move = any(rop == "move" for _, _, rop, _ in req_slots)
                 extra_edits.append({
                     "target_id": eid,
                     "op": op_k,
@@ -765,7 +774,7 @@ def classify_applied_edits(
                     "before": before,
                     "after": after,
                     "reason": reason or "unspecified",
-                    "allowed_by_workorder": bool(allow_all_extra or eid in allowed_extra_ids),
+                    "allowed_by_workorder": bool(allow_all_extra or eid in allowed_extra_ids or (op_k == "reattach" and has_req_move)),
                 })
 
     req_n = len(req_list)
@@ -776,6 +785,181 @@ def classify_applied_edits(
         "workorder_completed": f"{mat_n}/{req_n}",
         "extra_edits": extra_edits,
     }
+
+
+def _index_shape_bboxes_and_polylines(
+    svg_text: str,
+) -> tuple[dict[str, tuple[float, float, float, float]], list[dict[str, Any]]]:
+    """Return ({id: (x1, y1, x2, y2)} for rect/circle/ellipse/polygon/g, polyline connector list)."""
+    bboxes: dict[str, tuple[float, float, float, float]] = {}
+    polylines: list[dict[str, Any]] = []
+    try:
+        root = ET.fromstring(svg_text)
+    except Exception:
+        return bboxes, polylines
+
+    def _fnum(s: Optional[str]) -> Optional[float]:
+        if not s:
+            return None
+        m = re.match(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)", str(s))
+        return float(m.group(1)) if m else None
+
+    def _pts_of(s: str) -> list[tuple[float, float]]:
+        nums = [float(x) for x in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", s or "")]
+        return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+
+    def _elem_box(el: ET.Element) -> Optional[tuple[float, float, float, float]]:
+        tag = el.tag.split("}", 1)[-1].lower() if isinstance(el.tag, str) else ""
+        if tag == "rect":
+            x, y, w, h = _fnum(el.attrib.get("x")) or 0.0, _fnum(el.attrib.get("y")) or 0.0, _fnum(el.attrib.get("width")), _fnum(el.attrib.get("height"))
+            if w is not None and h is not None and w >= 0 and h >= 0:
+                return (x, y, x + w, y + h)
+        elif tag == "circle":
+            cx, cy, r = _fnum(el.attrib.get("cx")), _fnum(el.attrib.get("cy")), _fnum(el.attrib.get("r"))
+            if cx is not None and cy is not None and r is not None:
+                return (cx - r, cy - r, cx + r, cy + r)
+        elif tag == "ellipse":
+            cx, cy, rx, ry = _fnum(el.attrib.get("cx")), _fnum(el.attrib.get("cy")), _fnum(el.attrib.get("rx")), _fnum(el.attrib.get("ry"))
+            if cx is not None and cy is not None and rx is not None and ry is not None:
+                return (cx - rx, cy - ry, cx + rx, cy + ry)
+        elif tag == "polygon":
+            pts = _pts_of(el.attrib.get("points", ""))
+            if pts:
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                return (min(xs), min(ys), max(xs), max(ys))
+        elif tag == "text":
+            tx, ty = _fnum(el.attrib.get("x")), _fnum(el.attrib.get("y"))
+            if tx is not None and ty is not None:
+                return (tx, ty, tx, ty)
+        elif tag == "g":
+            cboxes = [cb for ch in list(el) for cb in [_elem_box(ch)] if cb is not None]
+            if cboxes:
+                return (
+                    min(b[0] for b in cboxes), min(b[1] for b in cboxes),
+                    max(b[2] for b in cboxes), max(b[3] for b in cboxes),
+                )
+        return None
+
+    for el in root.iter():
+        tag = el.tag.split("}", 1)[-1].lower() if isinstance(el.tag, str) else ""
+        eid = el.attrib.get("id", "").strip()
+        if tag == "polyline" and eid:
+            pts = _pts_of(el.attrib.get("points", ""))
+            if len(pts) >= 2:
+                polylines.append({
+                    "id": eid, "tag": "polyline",
+                    "start": [round(pts[0][0], 2), round(pts[0][1], 2)],
+                    "end": [round(pts[-1][0], 2), round(pts[-1][1], 2)],
+                    "marker_end": el.attrib.get("marker-end", ""),
+                    "stroke": el.attrib.get("stroke", ""),
+                })
+        elif eid and tag in ("rect", "circle", "ellipse", "polygon", "g"):
+            b = _elem_box(el)
+            if b is not None:
+                bboxes[eid] = b
+    return bboxes, polylines
+
+
+def _nearest_bbox_perimeter_pt(px: float, py: float, bbox: tuple[float, float, float, float]) -> tuple[float, float]:
+    """Return the nearest point on the perimeter of `bbox` (works for points, exterior pts, and interior pts)."""
+    x1, y1, x2, y2 = bbox
+    if x1 <= px <= x2 and y1 <= py <= y2:
+        if x1 == x2 and y1 == y2:
+            return (x1, y1)
+        cands = [
+            (abs(px - x1), (x1, py)),
+            (abs(x2 - px), (x2, py)),
+            (abs(py - y1), (px, y1)),
+            (abs(y2 - py), (px, y2)),
+        ]
+        return min(cands, key=lambda t: t[0])[1]
+    return (min(max(px, x1), x2), min(max(py, y1), y2))
+
+
+def _fmt_coord(v: float) -> str:
+    if abs(v) < 0.005:
+        return "0"
+    s = f"{v:.2f}"
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _shift_connector_endpoint_in_fragment(frag: str, ep_name: str, dx: float, dy: float) -> Optional[str]:
+    """Byte-preservingly shift start or end endpoint of a <line>, <polyline>, or absolute <path> fragment."""
+    m_open = re.match(r"<\s*([A-Za-z_][\w:.-]*)\b[^>]*>", frag, flags=re.S)
+    if not m_open:
+        return None
+    tag_l = m_open.group(1).lower()
+    if tag_l == "line":
+        xk, yk = ("x1", "y1") if ep_name == "start" else ("x2", "y2")
+        mx = re.search(rf'(?<=\s){xk}=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', frag)
+        my = re.search(rf'(?<=\s){yk}=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', frag)
+        if not mx or not my:
+            return None
+        reps = sorted(
+            [
+                (mx.start(2), mx.end(2), _fmt_coord(float(mx.group(2)) + dx)),
+                (my.start(2), my.end(2), _fmt_coord(float(my.group(2)) + dy)),
+            ],
+            key=lambda t: t[0],
+            reverse=True,
+        )
+        out = frag
+        for st, en, nv in reps:
+            out = out[:st] + nv + out[en:]
+        return out
+    if tag_l == "polyline":
+        mp = re.search(r'(?<=\s)points=(["\'])([^"\']*)\1', frag, flags=re.S)
+        if not mp:
+            return None
+        p_body = mp.group(2)
+        num_ms = list(re.finditer(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", p_body))
+        if len(num_ms) < 4 or len(num_ms) % 2 != 0:
+            return None
+        ix, iy = (0, 1) if ep_name == "start" else (len(num_ms) - 2, len(num_ms) - 1)
+        nx = _fmt_coord(float(num_ms[ix].group(0)) + dx)
+        ny = _fmt_coord(float(num_ms[iy].group(0)) + dy)
+        nb = p_body[: num_ms[iy].start()] + ny + p_body[num_ms[iy].end() :]
+        nb = nb[: num_ms[ix].start()] + nx + nb[num_ms[ix].end() :]
+        return frag[: mp.start(2)] + nb + frag[mp.end(2) :]
+    if tag_l == "path":
+        md = re.search(r'(?<=\s)d=(["\'])([^"\']*)\1', frag, flags=re.S)
+        if not md:
+            return None
+        d_body = md.group(2)
+        if ep_name == "start":
+            # Only shift absolute leading M x,y (never relative m which drags the entire path!)
+            ms = re.match(
+                r"^(\s*M\s*)([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)([\s,]+)([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)",
+                d_body,
+            )
+            if not ms:
+                return None
+            # Ensure next path command (if present) is not relative l/c/q/h/v (exclude 'e'/'E' in scientific notation!)
+            tail_cmds = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]", d_body[ms.end() :])
+            if tail_cmds and tail_cmds[0].islower():
+                return None
+            nx = _fmt_coord(float(ms.group(2)) + dx)
+            ny = _fmt_coord(float(ms.group(4)) + dy)
+            nd = ms.group(1) + nx + ms.group(3) + ny + d_body[ms.end() :]
+            return frag[: md.start(2)] + nd + frag[md.end(2) :]
+        else:
+            if d_body.strip().endswith(("Z", "z")):
+                return None
+            cmds = list(re.finditer(r"[MmLlHhVvCcSsQqTtAaZz]", d_body))
+            if not cmds or cmds[-1].group(0) not in ("M", "L", "C", "S", "Q", "T"):
+                return None
+            seg = d_body[cmds[-1].end() :]
+            num_ms = list(re.finditer(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", seg))
+            if len(num_ms) < 2 or len(num_ms) % 2 != 0:
+                return None
+            ix, iy = num_ms[-2], num_ms[-1]
+            nx = _fmt_coord(float(ix.group(0)) + dx)
+            ny = _fmt_coord(float(iy.group(0)) + dy)
+            nseg = seg[: iy.start()] + ny + seg[iy.end() :]
+            nseg = nseg[: ix.start()] + nx + nseg[ix.end() :]
+            nd = d_body[: cmds[-1].end()] + nseg
+            return frag[: md.start(2)] + nd + frag[md.end(2) :]
+    return None
 
 
 def apply_svg_patch(
@@ -795,7 +979,13 @@ def apply_svg_patch(
 
     inv_before = inspect_svg(svg_path)
     text_pos_before = {t["id"]: (t["x"], t["y"]) for t in inv_before["texts"] if t["id"]}
-    connectors_before = inv_before["connectors"]
+    shape_bboxes_before, poly_conns = _index_shape_bboxes_and_polylines(orig_text)
+    seen_cids = {c["id"] for c in inv_before["connectors"] if c.get("id")}
+    connectors_before = [dict(c, start=list(c["start"]), end=list(c["end"])) for c in inv_before["connectors"]]
+    for pc in poly_conns:
+        if pc["id"] not in seen_cids:
+            connectors_before.append(pc)
+            seen_cids.add(pc["id"])
 
     applied: list[dict[str, Any]] = []
     refused: list[dict[str, Any]] = []
@@ -975,6 +1165,57 @@ def apply_svg_patch(
                             return _update_style_in_open_tag(ts_tag, _pk, _pv)
                         return ts_tag
                     new_rest = re.sub(r"<tspan\b[^>]*>", _upd_tspan_open, new_rest, flags=re.S | re.I)
+                # Propagate paint/stroke styles inside <g> to child shapes that carry explicit/class overrides (preserving fill:none & protected subtrees)
+                elif _tname.lower() == "g" and pk_n in ("fill", "stroke", "stroke-width", "opacity", "stroke-dasharray"):
+                    prot_sub_spans: list[tuple[int, int]] = []
+                    for _pid in protected:
+                        _psp = find_element_span(new_rest, _pid)
+                        if _psp is not None:
+                            prot_sub_spans.append((_psp[0], _psp[2]))
+                    _css_rules_g: dict[str, dict[str, str]] = {}
+                    if pk_n == "fill" and "<style" in current.lower():
+                        try:
+                            _css_rules_g = _parse_svg_css_classes(ET.fromstring(current))
+                        except Exception:
+                            _css_rules_g = {}
+
+                    def _upd_child_shape(
+                        sm: re.Match[str],
+                        _pk: str = pk_n,
+                        _pv: str = p_v,
+                        _pspans: list[tuple[int, int]] = prot_sub_spans,
+                        _crules: dict[str, dict[str, str]] = _css_rules_g,
+                    ) -> str:
+                        if any(ps0 <= sm.start() and sm.end() <= ps1 for ps0, ps1 in _pspans):
+                            return sm.group(0)
+                        st_tag = sm.group(0)
+                        ch_tname = sm.group(1).lower()
+                        m_cid = re.search(r'(?<=\s)id=["\']([^"\']+)["\']', st_tag)
+                        if m_cid and m_cid.group(1) in protected:
+                            return st_tag
+                        if _pk == "fill":
+                            if ch_tname in ("line", "polyline"):
+                                return st_tag
+                            if re.search(r'(?:[;"\'\s]fill\s*:\s*none\b|(?<=\s)fill=["\']none["\'])', st_tag, flags=re.I):
+                                return st_tag
+                            if _crules:
+                                m_cls = re.search(r'(?<=\s)class=["\']([^"\']+)["\']', st_tag, flags=re.I)
+                                if m_cls and not re.search(r'(?:[;"\'\s]fill\s*:|(?<=\s)fill=)', st_tag, flags=re.I):
+                                    if any((_crules.get(cn, {}).get("fill", "").strip().lower() == "none") for cn in m_cls.group(1).split()):
+                                        return st_tag
+                        if re.search(
+                            rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=|(?<=\s)class=["\']',
+                            st_tag,
+                            flags=re.I,
+                        ):
+                            return _update_style_in_open_tag(st_tag, _pk, _pv)
+                        return st_tag
+                    new_rest = re.sub(
+                        r"<(path|rect|circle|ellipse|polygon|polyline|line)\b[^>]*>",
+                        _upd_child_shape,
+                        new_rest,
+                        flags=re.S | re.I,
+                    )
             new_frag = new_open + new_rest
             nxt = prefix + new_frag + suffix
             if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
@@ -991,17 +1232,27 @@ def apply_svg_patch(
         elif op.op == "attr":
             name = op.params.get("name") or op.params.get("attr") or ""
             val = op.params.get("value") or op.params.get("new") or ""
-            if not name:
-                refused.append({"line_no": op.line_no, "op": "attr", "id": op.target_id, "reason": "attr requires name= and value="})
+            attr_pairs: list[tuple[str, str]] = []
+            if name:
+                attr_pairs.append((name, val))
+            else:
+                for ak, av in op.params.items():
+                    if ak not in ("name", "attr", "value", "new", "reason", "why", "old"):
+                        attr_pairs.append((ak, av))
+            if not attr_pairs:
+                refused.append({"line_no": op.line_no, "op": "attr", "id": op.target_id, "reason": "attr requires name= and value= (or k=v)"})
                 continue
             open_tag = current[start:open_end]
             rest_frag = current[open_end:end]
-            new_open = _update_attr_in_open_tag(open_tag, name, val)
+            new_open = open_tag
+            for ak_p, av_p in attr_pairs:
+                new_open = _update_attr_in_open_tag(new_open, ak_p, av_p)
             new_frag = new_open + rest_frag
             current = prefix + new_frag + suffix
             applied.append({
                 "line_no": op.line_no, "op": "attr", "id": op.target_id,
-                "before": f"{name} (original)", "after": f"{name}={val}",
+                "before": "; ".join(f"{ak_p} (original)" for ak_p, _ in attr_pairs),
+                "after": "; ".join(f"{ak_p}={av_p}" for ak_p, av_p in attr_pairs),
                 "reason": op.params.get("reason", ""), "sources": op.sources,
             })
 
@@ -1024,23 +1275,78 @@ def apply_svg_patch(
                 "reason": op.params.get("reason") or (f"grounded via {op.sources[0]}" if op.sources else "move element"),
                 "sources": op.sources,
             })
-            # Check for connectors originally terminating near this moved element
-            if op.target_id in text_pos_before and (abs(dx) > 1.0 or abs(dy) > 1.0):
+            # Check for connectors originally terminating near this moved text/shape/group (and optionally reattach=true)
+            reattach_flag = str(op.params.get("reattach", "")).strip().lower() in ("1", "true", "yes", "on")
+            old_bbox: Optional[tuple[float, float, float, float]] = None
+            dist_thresh = 45.0
+            if op.target_id in text_pos_before:
                 ox, oy = text_pos_before[op.target_id]
-                nx, ny = ox + dx, oy + dy
+                old_bbox = (ox, oy, ox, oy)
+                text_pos_before[op.target_id] = (ox + dx, oy + dy)
+                dist_thresh = 45.0
+            elif op.target_id in shape_bboxes_before:
+                old_bbox = shape_bboxes_before[op.target_id]
+                shape_bboxes_before[op.target_id] = (
+                    old_bbox[0] + dx, old_bbox[1] + dy, old_bbox[2] + dx, old_bbox[3] + dy
+                )
+                dist_thresh = 16.0
+            if old_bbox is not None and (abs(dx) > 1.0 or abs(dy) > 1.0):
+                moved_end = start + len(new_frag)
                 for conn in connectors_before:
+                    cid = str(conn.get("id") or "")
+                    if cid == op.target_id:
+                        continue
+                    # Skip connectors nested INSIDE a moved <g> (they already translate with their parent group!)
+                    if _tname.lower() == "g" and cid:
+                        _csp_chk = find_element_span(current, cid)
+                        if _csp_chk is not None and start <= _csp_chk[0] and _csp_chk[2] <= moved_end:
+                            conn["start"] = [round(conn["start"][0] + dx, 2), round(conn["start"][1] + dy, 2)]
+                            conn["end"] = [round(conn["end"][0] + dx, 2), round(conn["end"][1] + dy, 2)]
+                            continue
                     for ep_name in ("start", "end"):
                         ex, ey = conn[ep_name]
-                        d_old = math.hypot(ex - ox, ey - oy)
-                        d_new = math.hypot(ex - nx, ey - ny)
-                        if d_old <= 45.0 and d_new > d_old + 8.0:
-                            dangling.append({
-                                "moved_id": op.target_id,
-                                "connector_id": conn["id"],
-                                "endpoint": ep_name,
-                                "dist_before": round(d_old, 1),
-                                "dist_after": round(d_new, 1),
-                            })
+                        ax, ay = _nearest_bbox_perimeter_pt(ex, ey, old_bbox)
+                        d_old = math.hypot(ex - ax, ey - ay)
+                        d_new = math.hypot(ex - (ax + dx), ey - (ay + dy))
+                        if d_old <= dist_thresh and d_new > d_old + 8.0:
+                            reattached = False
+                            if reattach_flag and cid and cid not in protected:
+                                cspan = find_element_span(current, cid)
+                                if cspan is not None:
+                                    c_st, _, c_en, _ = cspan
+                                    inside_prot = any(
+                                        (ps is not None and ps[0] <= c_st and c_en <= ps[2])
+                                        for pid in protected
+                                        for ps in [find_element_span(current, pid)]
+                                    )
+                                    if not inside_prot:
+                                        c_frag = current[c_st:c_en]
+                                        new_c_frag = _shift_connector_endpoint_in_fragment(c_frag, ep_name, dx, dy)
+                                        if new_c_frag is not None and new_c_frag != c_frag:
+                                            cpref, csuf = current[:c_st], current[c_en:]
+                                            nxt_c = cpref + new_c_frag + csuf
+                                            if nxt_c[:c_st] != cpref or nxt_c[c_st + len(new_c_frag) :] != csuf:
+                                                byte_preserved = False
+                                            current = nxt_c
+                                            conn[ep_name] = [round(ex + dx, 2), round(ey + dy, 2)]
+                                            applied.append({
+                                                "line_no": op.line_no,
+                                                "op": "reattach",
+                                                "id": cid,
+                                                "before": f"{ep_name}=({ex:.2f},{ey:.2f})",
+                                                "after": f"{ep_name}=({ex + dx:.2f},{ey + dy:.2f})",
+                                                "reason": f"auto-reattach endpoint after moving '{op.target_id}'",
+                                                "sources": op.sources,
+                                            })
+                                            reattached = True
+                            if not reattached:
+                                dangling.append({
+                                    "moved_id": op.target_id,
+                                    "connector_id": cid,
+                                    "endpoint": ep_name,
+                                    "dist_before": round(d_old, 1),
+                                    "dist_after": round(d_new, 1),
+                                })
 
         elif op.op == "remove":
             if "old" in op.params:
@@ -1248,7 +1554,7 @@ def _parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
     for el in root.iter():
         if el.tag.split("}", 1)[-1].lower() != "style":
             continue
-        css_txt = "".join(el.itertext())
+        css_txt = re.sub(r"/\*.*?\*/", "", "".join(el.itertext()), flags=re.S)
         for m in re.finditer(r"([^{}]+)\{([^}]*)\}", css_txt):
             sel_block = m.group(1)
             body = m.group(2)
@@ -1260,7 +1566,11 @@ def _parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
             if not decls:
                 continue
             for sel in sel_block.split(","):
-                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", sel):
+                parts_sel = [p for p in re.split(r"[\s>+~]+", sel.strip()) if p]
+                if not parts_sel:
+                    continue
+                # Apply rules only to classes in the target (rightmost) compound selector, never ancestors (.dark-box .label)
+                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", parts_sel[-1]):
                     cls = cm.group(1).strip()
                     d = rules.setdefault(cls, {})
                     for k, v in decls:
@@ -1318,16 +1628,15 @@ def _el_visible_text(el: Any) -> str:
             sub = _collect(ch)
             if sub:
                 tag_c = ch.tag.split("}", 1)[-1] if isinstance(ch.tag, str) else ""
+                role_c = ch.attrib.get("{http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd}role") or ch.attrib.get("sodipodi:role") or ""
+                has_bshift = ("baseline-shift" in ch.attrib) or ("baseline-shift" in str(ch.attrib.get("style", "")).lower())
                 is_new_line = (
                     idx_c > 0
                     and tag_c == "tspan"
                     and (
-                        "x" in ch.attrib
+                        role_c.strip().lower() == "line"
                         or "y" in ch.attrib
-                        or (
-                            "dy" in ch.attrib
-                            and bool(re.match(r"^\s*[4-9]\d*(?:\.\d+)?|^\s*\d{2,}", str(ch.attrib.get("dy", ""))))
-                        )
+                        or (not has_bshift and "dy" in ch.attrib and _is_large_dy(str(ch.attrib.get("dy", ""))))
                     )
                 )
                 if is_new_line and parts and not parts[-1].endswith((" ", "\n", "\t")) and not sub.startswith((" ", "\n", "\t")):

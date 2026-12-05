@@ -2034,6 +2034,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 "compliance_report": comp_rep_path if comp_rep_path.is_file() else None,
                 "edit_record": out_dir / "edit_record.json" if (out_dir / "edit_record.json").is_file() else None,
                 "before_after": out_dir / "before_after.png" if (out_dir / "before_after.png").is_file() else None,
+                "result": out_dir / "result.json" if (out_dir / "result.json").is_file() else None,
             },
         )
     except Exception:

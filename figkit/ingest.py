@@ -735,11 +735,15 @@ def _workorder_items(wo: dict[str, Any], task_text: str) -> list[str]:
     items: list[str] = []
     if wo.get("title"):
         items.append(str(wo["title"]))
-    for e in wo.get("required_elements") or []:
-        items.append(str(e))
-    for ed in wo.get("required_edits") or []:
-        if isinstance(ed, dict):
-            items.append(" ".join(str(ed.get(k, "")) for k in ("old", "new", "reason")))
+    _req_elems = wo.get("required_elements")
+    if isinstance(_req_elems, list):
+        for e in _req_elems:
+            items.append(str(e))
+    _req_edits = wo.get("required_edits")
+    if isinstance(_req_edits, list):
+        for ed in _req_edits:
+            if isinstance(ed, dict):
+                items.append(" ".join(str(ed.get(k, "")) for k in ("old", "new", "reason")))
     if isinstance(wo.get("edit_request"), dict):
         er = wo["edit_request"]
         items.append(" ".join(str(er.get(k, "")) for k in ("target", "new_label", "reason")))
@@ -1277,15 +1281,26 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             if ev is not None:
                 wo_exp_brief[ek] = ev
 
-    def _is_err_col_name(cname: str) -> bool:
-        s = re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", str(cname or "")).strip()
+    _SI_SINGLE_LETTERS = frozenset({"C", "V", "K", "A", "W", "M", "S", "L", "J", "N", "F", "H", "P", "T", "G"})
+
+    def _strip_excel_disambig(cname: str, col_letter: str = "", dup_stems: Optional[set[str]] = None) -> str:
+        s = str(cname or "").strip()
+        if col_letter:
+            stripped = re.sub(rf"\s+\({re.escape(col_letter)}\)\s*$", "", s).strip()
+            if stripped != s:
+                if col_letter not in _SI_SINGLE_LETTERS or (dup_stems is not None and stripped.lower() in dup_stems):
+                    return stripped
+        return s
+
+    def _is_err_col_name(cname: str, col_letter: str = "", dup_stems: Optional[set[str]] = None) -> bool:
+        s = _strip_excel_disambig(cname, col_letter, dup_stems)
         if re.search(r"(?:^|\b)(?:err|error|sem|std\.?\s*err|std\.?\s*dev|stdev|s\.d\.|s\.e\.)(?:\b|\.)", s, re.IGNORECASE):
             return True
         # Require uppercase SD / SE so chemical element "Se" (Selenium) is never misclassified as error
         return bool(re.search(r"(?:^|[\s_(\[/\-])(?:SD|SE)(?:$|[\s_)\]/.,\-])", s))
 
-    def _extract_unit_tag(cname: str) -> str:
-        s = re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", str(cname or "")).strip()
+    def _extract_unit_tag(cname: str, col_letter: str = "", dup_stems: Optional[set[str]] = None) -> str:
+        s = _strip_excel_disambig(cname, col_letter, dup_stems)
         ms = re.findall(r"\(([^()]{1,24})\)", s)
         return re.sub(r"\s+", "", ms[-1]).lower() if ms else ""
 
@@ -1304,26 +1319,38 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     ) -> tuple[str, str]:
         bcols = list(blk_obj.get("columns_raw") or [])
         cletters = blk_obj.get("col_letters") if isinstance(blk_obj.get("col_letters"), dict) else {}
-        base_names = [re.sub(r"\s*\([A-Z]{1,3}\)\s*$", "", c).strip().lower() for c in bcols[1:]]
+        raw_stems = [
+            re.sub(rf"\s+\({re.escape(str(cletters.get(c, '')))}\)\s*$", "", str(c or "").strip()).strip().lower()
+            if cletters.get(c)
+            else str(c or "").strip().lower()
+            for c in bcols[1:]
+        ]
+        dup_stems = {st for st in raw_stems if raw_stems.count(st) >= 2}
+        base_names = [_strip_excel_disambig(c, str(cletters.get(c, "")), dup_stems).lower() for c in bcols[1:]]
         has_dup_hdr = len(base_names) != len(set(base_names))
         use_letters = has_dup_hdr and all(cletters.get(c) for c in bcols[:6])
         x_tok = cletters.get(bcols[0], bcols[0]) if use_letters else bcols[0]
         # Pair each value column ONLY with its immediately adjacent error column; never mix distinct units on one Y axis
         paired: list[tuple[str, Optional[str]]] = []
         ci = 1
-        base_unit: Optional[str] = None
+        base_unit = ""
         while ci < len(bcols):
             cn = bcols[ci]
-            if _is_err_col_name(cn):
+            cl = str(cletters.get(cn, ""))
+            if _is_err_col_name(cn, cl, dup_stems):
                 ci += 1
                 continue
-            ut = _extract_unit_tag(cn)
-            if base_unit is None:
+            ut = _extract_unit_tag(cn, cl, dup_stems)
+            if not base_unit and ut:
                 base_unit = ut
             elif ut and base_unit and ut != base_unit:
                 ci += 1
                 continue
-            adj_err = bcols[ci + 1] if (ci + 1 < len(bcols) and _is_err_col_name(bcols[ci + 1])) else None
+            adj_err = (
+                bcols[ci + 1]
+                if (ci + 1 < len(bcols) and _is_err_col_name(bcols[ci + 1], str(cletters.get(bcols[ci + 1], "")), dup_stems))
+                else None
+            )
             paired.append((cn, adj_err))
             ci += 2 if adj_err is not None else 1
             if len(paired) >= 4:
@@ -1380,7 +1407,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
 
     full_lines.extend(["", "## Work Order Requirements"])
     compact_lines.extend(["", "## Work Order Requirements"])
-    reqs_all = wo.get("required_elements") or []
+    _reqs_raw = wo.get("required_elements")
+    reqs_all = _reqs_raw if isinstance(_reqs_raw, list) else []
     for idx_r, req in enumerate(reqs_all, 1):
         full_lines.append(f"{idx_r}. {req}")
         rs = str(req)
@@ -1409,7 +1437,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             note_ed = "  - **Auto handling**: numeric table updates run **AUTOMATICALLY** in `fig.py build` (`versions/v2_data_update.svg` + `before_after.png`). Do NOT add an `edit` line or edit `/input`."
             full_lines.append(note_ed)
             compact_lines.append(note_ed)
-    if wo.get("required_edits"):
+    if isinstance(wo.get("required_edits"), list) and wo["required_edits"]:
         re_json = json.dumps(wo["required_edits"], ensure_ascii=False)
         full_lines.append(f"- Provided SVG edits (`W:/required_edits`): {re_json}")
         full_lines.append(f"- Protected SVG IDs: {wo.get('protected_ids', [])}")
@@ -1486,9 +1514,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     full_lines.append(f"  - {pv}")
                     if pv_i < 2:
                         compact_lines.append(f"  - {pv[:130]}")
-        # Emit full 4 snippets in brief_full.md and compact max 2 snippets in brief.md so >= 3,200 B stays for evidence!
+        # Keep up to 4 copy-paste snippets inline in brief.md so multi-panel hints stay visible without reading brief_full.md
         n_snips_full = min(4, len(all_cand_blocks))
-        n_snips_cmp = min(2, n_snips_full)
+        n_snips_cmp = n_snips_full
         if n_snips_full >= 1:
             full_lines.append("```text")
             compact_lines.append("```text")
@@ -1554,11 +1582,14 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     footer_b = len(footer_note.encode("utf-8"))
     compact_lines.extend(["", "## Ranked Evidence Units (stratified subset; cite by ID after @)"])
     base_text = "\n".join(compact_lines)
-    # If table/snippet dump leaves < 2,600 B for evidence on non-patch cases, tighten verbose preview bullets first
-    if case_mode != "provided_svg_patch" and ranked and (_BRIEF_MAX_BYTES - footer_b - len(base_text.encode("utf-8"))) < 2600:
+    # If table/snippet dump leaves < 2,400 B for evidence on non-patch cases, drop verbose preview bullets evenly first
+    base_bytes_len = len(base_text.encode("utf-8"))
+    if case_mode != "provided_svg_patch" and ranked and (_BRIEF_MAX_BYTES - footer_b - base_bytes_len) < 2400:
         slim_cl: list[str] = []
+        cur_total_b = base_bytes_len
         for ln in compact_lines:
-            if ln.startswith("    * ") and (_BRIEF_MAX_BYTES - footer_b - len("\n".join(slim_cl).encode("utf-8"))) < 3000:
+            if ln.startswith("    * ") and (_BRIEF_MAX_BYTES - footer_b - cur_total_b) < 2600:
+                cur_total_b -= len(ln.encode("utf-8")) + 1
                 continue
             slim_cl.append(ln)
         base_text = "\n".join(slim_cl)
@@ -1578,13 +1609,14 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             b_gen.append(u)
     interleaved: list[EvidenceUnit] = []
     seen_iv: set[str] = set()
-    buckets = (b_cap, b_pert, b_abs, b_gen, b_pert, b_gen)
+    # Preserve page-1 abstract core mechanism sentences & target captions alongside perturbation cues
+    buckets = (b_cap, b_abs, b_pert, b_abs, b_gen, b_pert)
     b_pos = [0, 0, 0, 0, 0, 0]
     while len(interleaved) < min(45, len(ranked)):
         progressed = False
         for bi, bk in enumerate(buckets):
-            # share pointers for repeated bucket refs (b_pert=1/4, b_gen=3/5)
-            p_idx = 1 if bi == 4 else (3 if bi == 5 else bi)
+            # share pointers for repeated bucket refs (b_abs=1/3, b_pert=2/5)
+            p_idx = 1 if bi == 3 else (2 if bi == 5 else bi)
             while b_pos[p_idx] < len(bk):
                 cand_u = bk[b_pos[p_idx]]
                 b_pos[p_idx] += 1

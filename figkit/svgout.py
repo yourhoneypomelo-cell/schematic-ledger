@@ -72,7 +72,7 @@ _KNOWN_CHEM_FORMULAS = {
 
 # Biological / channel / viral / protein identifiers that resemble inorganic formulas (must stay baseline!)
 _BIO_FORMULA_GUARD_RE = re.compile(
-    r"^(?:CoV\d+|NaV\d+(?:\.\d+)?|CaV\d+(?:\.\d+)?|KV\d+(?:\.\d+)?|ClC\d+|BCl\d+|ZnF\d+|CD\d+[A-Za-z]?|PD\d+|H\d+K\d+(?:me\d*|ac)?)$"
+    r"^(?:CoV\d+|NaV\d+(?:\.\d+)?|CaV\d+(?:\.\d+)?|KV\d+(?:\.\d+)?|ClC\d+|BCl\d+|ZnF\d+|(?:CuZn|Fe|Mn)?SOD\d+|CaBP\d+|CoIP\d+|CD\d+[A-Za-z]?|PD\d+|H\d+K\d+(?:me\d*|ac)?)$"
 )
 _RANGE_PREV_WORDS = frozenset({
     "day", "days", "week", "weeks", "month", "months", "year", "years",
@@ -915,19 +915,21 @@ def _render_group(
         if stage_num > 0:
             title_w_b = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
             if g.header_align == "end":
-                bcx_end = max(hr.x + 8.0, (hr.x2 - pad_txt_x) - title_w_b - 9.0)
-                out.extend(
-                    render_workflow_stage_badge(
-                        gid, bcx_end, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                bcx_end = (hr.x2 - pad_txt_x) - title_w_b - 9.0
+                if bcx_end >= hr.x + 8.0:
+                    out.extend(
+                        render_workflow_stage_badge(
+                            gid, bcx_end, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                        )
                     )
-                )
             elif g.header_align == "middle":
-                bcx_mid = max(hr.x + 8.0, hr.cx - title_w_b * 0.5 - 9.0)
-                out.extend(
-                    render_workflow_stage_badge(
-                        gid, bcx_mid, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                bcx_mid = hr.cx - title_w_b * 0.5 - 9.0
+                if bcx_mid >= hr.x + 8.0:
+                    out.extend(
+                        render_workflow_stage_badge(
+                            gid, bcx_mid, hr.cy, stage_num, g.stroke, g.header_bg, g.header_text, font_stack
+                        )
                     )
-                )
             else:
                 out.extend(
                     render_workflow_stage_badge(

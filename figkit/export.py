@@ -1226,7 +1226,7 @@ def _export_matplotlib(
                             l0, l1 = math.log10(xmin_v), math.log10(xmax_v)
                             return x0 + ((math.log10(max(val, xmin_v)) - l0) / ((l1 - l0) or 1.0)) * (x1 - x0)
                         return x0 + ((val - xmin_v) / ((xmax_v - xmin_v) or 1.0)) * (x1 - x0)
-                    zero_x = _xpt(xmin_v if is_log_x else max(xmin_v, 0.0))
+                    zero_x = _xpt(xmin_v if is_log_x else min(xmax_v, max(xmin_v, 0.0)))
                     n_s = max(1, len(y_cols))
                     slot_h = (y1 - y0) / max(1, len(rows))
                     bh = min(22.0, (slot_h * 0.64) / n_s)
@@ -1246,7 +1246,7 @@ def _export_matplotlib(
                                                         facecolor=col, edgecolor="#1E293B", linewidth=0.55 * fs, zorder=5))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else ""
                             if use_ec:
-                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
+                                ev = abs(_parse_float(str(rw.get(use_ec, ""))) or 0.0)
                                 if ev > 0:
                                     ex1, ex2 = _xpt(max(xmin_v, fv - ev)), _xpt(min(xmax_v, fv + ev))
                                     eyc = by + bh * 0.5
@@ -1286,7 +1286,7 @@ def _export_matplotlib(
                             lxs.append(cx)
                             lys.append(cy)
                             if use_ec:
-                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
+                                ev = abs(_parse_float(str(rw.get(use_ec, ""))) or 0.0)
                                 if ev > 0:
                                     ey1, ey2 = _ypt(min(ymax_v, yv + ev)), _ypt(max(ymin_v, yv - ev))
                                     hi_pts.append((cx, ey1))
@@ -1372,7 +1372,7 @@ def _export_matplotlib(
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(32.0, (slot * 0.60) / n_s)
-                    zero_y = _ypt(ymin_v if is_log_y else max(ymin_v, 0.0))
+                    zero_y = _ypt(ymin_v if is_log_y else min(ymax_v, max(ymin_v, 0.0)))
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
@@ -1394,10 +1394,10 @@ def _export_matplotlib(
                             ))
                             use_ec = err_cols_mp[s_i] if s_i < len(err_cols_mp) else (err_cols_mp[0] if len(err_cols_mp) == 1 and n_s == 1 else "")
                             if use_ec:
-                                ev = _parse_float(str(rw.get(use_ec, ""))) or 0.0
+                                ev = abs(_parse_float(str(rw.get(use_ec, ""))) or 0.0)
                                 if ev > 0:
                                     ex = bx + bw * 0.5
-                                    ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
+                                    ey_hi, ey_lo = _ypt(min(ymax_v, yv + ev)), _ypt(max(ymin_v, yv - ev))
                                     ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.65 * fs, zorder=6)
                                     ax.plot([ex - 2.8, ex + 2.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.65 * fs, zorder=6)
                                     ax.plot([ex - 2.8, ex + 2.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.65 * fs, zorder=6)

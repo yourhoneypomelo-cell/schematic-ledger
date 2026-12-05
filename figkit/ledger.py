@@ -722,19 +722,35 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
             known = {"id", "verb", "basis", "cond", "why", "show", "ok", "label"}
             # Cross-file edge override when explicit id= or exact (src, op, dst) already exists from an earlier file
             replaced_edge = False
-            if explicit_eid:
-                for ei, prev_e in enumerate(ledger.edges):
-                    if prev_e.id == explicit_eid and prev_e.source_file != source_name:
-                        ledger.edges[ei] = EdgeSpec(
-                            id=explicit_eid, src=src, op=op, dst=dst,
-                            verb=kv.get("verb", ""), basis=basis, cond=kv.get("cond", ""),
-                            why=kv.get("why", ""), show=kv.get("show", "verb").lower(),
-                            ok=kv.get("ok", "").lower(), label=kv.get("label", ""),
-                            sources=sources, line_no=line_no, source_file=source_name, raw_line=raw,
-                            extra={k: v for k, v in kv.items() if k not in known},
-                        )
-                        replaced_edge = True
-                        break
+            for ei, prev_e in enumerate(ledger.edges):
+                if prev_e.source_file == source_name:
+                    continue
+                cur_cond_l = kv.get("cond", "").strip().lower()
+                prev_cond_l = (prev_e.cond or "").strip().lower()
+                cur_verb_l = kv.get("verb", "").strip().lower()
+                prev_verb_l = (prev_e.verb or "").strip().lower()
+                matched_prev = (
+                    (explicit_eid and prev_e.id == explicit_eid)
+                    or (
+                        not explicit_eid
+                        and prev_e.src == src
+                        and prev_e.op == op
+                        and prev_e.dst == dst
+                        and prev_cond_l == cur_cond_l
+                        and (not prev_verb_l or not cur_verb_l or prev_verb_l == cur_verb_l or not cur_cond_l)
+                    )
+                )
+                if matched_prev:
+                    ledger.edges[ei] = EdgeSpec(
+                        id=explicit_eid or prev_e.id, src=src, op=op, dst=dst,
+                        verb=kv.get("verb", ""), basis=basis, cond=kv.get("cond", ""),
+                        why=kv.get("why", ""), show=kv.get("show", "verb").lower(),
+                        ok=kv.get("ok", "").lower(), label=kv.get("label", ""),
+                        sources=sources, line_no=line_no, source_file=source_name, raw_line=raw,
+                        extra={k: v for k, v in kv.items() if k not in known},
+                    )
+                    replaced_edge = True
+                    break
             if not replaced_edge:
                 edge_counter += 1
                 eid = explicit_eid or f"e{edge_counter}"
@@ -914,10 +930,23 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                         raw_line=raw,
                     )
                 )
+            valid_charts = ("bar", "line", "hbar", "scatter", "heatmap", "box")
+            chart_v = kv.get("chart", "bar").lower()
+            if chart_v not in valid_charts:
+                ledger.errors.append(
+                    LedgerError(
+                        line_no=line_no,
+                        code="INVALID_CHART",
+                        message=f"panel {pid!r} unknown chart={chart_v!r}; expected one of {valid_charts}",
+                        source_file=source_name,
+                        raw_line=raw,
+                    )
+                )
+                continue
             known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "at"}
             pspec = PanelSpec(
                 id=pid,
-                chart=kv.get("chart", "bar").lower(),
+                chart=chart_v,
                 data_id=kv.get("data", ""),
                 x=kv.get("x", ""),
                 y=kv.get("y", ""),

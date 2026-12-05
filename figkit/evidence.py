@@ -1020,7 +1020,7 @@ def _check_claim_cooccurrence(
 _BIO_ONLY_NODE_TYPES = {"protein", "kinase", "enzyme", "phosphatase", "receptor", "gene", "tf", "cell", "organelle"}
 _INORGANIC_SITE_RE = re.compile(
     r"(?:\b(?:surface\s+site|metal\s+site|catalytic\s+surface|catalyst|electrode|anode|cathode|electrolyte|semiconductor|perovskite|crystal\s+facet|tio2|sno2|zno|al2o3|sio2|fe2o3|mxene|graphene|zeolite|mof)\b"
-    r"|\b(?:ag|cu|pt|au|pd|ni|fe|co(?!-?factor\b)|zn|ti|ir|ru|rh|sn|bi|al|si)\b(?!\s+presentation\b)[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
+    r"|\b(?:ag(?!\s+(?:presentation|recognition|binding|specific)\b|-(?:specific|presenting|binding|loaded|pulsed|receptor|induced|driven|activated)\b)|cu|pt|au|pd|ni|fe|co(?!-?(?:factor|stimul|localiz|regulat|express|receptor|transport|cultur|immun|ip)\w*\b)|zn|ti|ir|ru|rh|sn|bi|al|si)\b[^.;,]{0,20}\b(?:site|surface|catalyst|cluster|layer|electrode|facet|slab)\b)",
     flags=re.I,
 )
 _NON_BIO_CELL_RE = re.compile(
@@ -1028,7 +1028,7 @@ _NON_BIO_CELL_RE = re.compile(
     flags=re.I,
 )
 _BIO_DOMAIN_GUARD_RE = re.compile(
-    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|antigen|metalloprotein|metalloenzyme|heme|cytochrome|fe-s|iron-sulfur|zinc\s+(?:finger|binding|active)|zn\s+active\s+site|co-?factor|binding\s+site|catalytic\s+pocket|ferredoxin|aconitase|sod1|flavin|nadph|atp|mitochondri\w*|chloroplast|ribosom\w*|dehydrogenase|oxidase|reductase|synthase|polymerase|catalase|peroxidase|laccase|fdh|gox|caco-?2|epithelial|endothelial|lipid\s+nanoparticle|liposome)\b",
+    r"\b(?:protein|kinase|enzyme|receptor|gene|transcript|dna|rna|mrna|cell|nucleus|membrane|phosphoryl|methylat|ubiquitin|peptide|antibody|antigen|metalloprotein|metalloenzyme|heme|cytochrome|fe-s|iron-sulfur|fe\d+s\d+\s+cluster|moco|molybdenum\s+cofactor|zinc\s+(?:finger|binding|active)|zn\s+active\s+site|cu[ab]\s+(?:site|center)|co-?factor|binding\s+site|catalytic\s+pocket|ferredoxin|aconitase|(?:cuzn|fe|mn)?sod\d+|flavin|nadph|atp|mitochondri\w*|chloroplast|ribosom\w*|dehydrogenase|oxidase|reductase|synthase|polymerase|catalase|peroxidase|laccase|fdh|gox|caco-?2|epithelial|endothelial|lipid\s+nanoparticle|liposome)\b",
     flags=re.I,
 )
 _PERT_STOP_WORDS = {

@@ -20,7 +20,7 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **FAQ**: labels auto-wrap (no literal `\n`); panels below `a` use a 1-indexed sub-grid `at=1,1-1` / `at=1,2-2` (or `at=2,1-2`); use Excel column letters `key="A" value="B,D" err="C,E"` on duplicate headers; `scale=log` is Y-log (multi-decade `line` X auto-logs); no twin `y2`.
 
 ## 5-Step Workflow
-1. **Scan**: `fig.py scan`, then read `/app/work/brief.md` (table previews & copy-paste `data`/`panel` hints; full evidence/blocks in `brief_full.md`, target PDF page PNGs in `source_pages/`).
+1. **Scan**: `fig.py scan`, read `/app/work/brief.md` (table previews & `data`/`panel` hints; PDF PNGs in `source_pages/`). Prefer `fig.py find` over `brief_full.md`.
 2. **Lookup**: `fig.py find TERMS` (space-delimited keywords) for missing entities, perturbations, or conditions.
 3. **Author**: write `/app/work/ledger.txt` (or `ledger_a.txt` + `ledger_b.txt`; add `edit` line ONLY for schematic `v1->v2` node edits) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@<unit_id>`. Raster originals use `ledger.txt` (`raster_rebuild`).
 4. **Build/patch**: run `fig.py build` (or `patch`). While `Elapsed < 660 s`, fix every `FAIL`/`UNMET`/`LEDGER_ERRORS` (`RL6`,`NT1`,`JD6`,`CP5`,`DT4`/`DT5`,`LY1`/`LY6`,`EX3`) until `fail=0`.
@@ -40,7 +40,7 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 
 ## Provided SVG Patch (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...` *(only requested items unless extras allowed)*
-- `set <id> old="<exact>" new="<new>" @<src>,W:/required_edits` | `style <id> fill=#HEX [stroke=#HEX] @<src>,W:/required_edits` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>`
+- `set <id> old="<x>" new="<y>" @<src>,W:/required_edits` | `style <id> fill=#HEX [stroke=#HEX] @<src>` | `attr <id> k=v @W:/...` | `move <id> dx=10 dy=0 [reattach=true] @W:/...` | `add <id> tag=text text="..." x=10 y=20` | `remove <id>`
 
 ## Relation Reading & Negation
 - `direct`/`figure`/`workorder`: solid edge directly confirmed by text, caption, or work order.

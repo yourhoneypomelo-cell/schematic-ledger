@@ -224,6 +224,8 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
 
     svg_raw = svg_path.read_text(encoding="utf-8-sig", errors="replace")
     svg_body = re.sub(r"<\?xml[^>]*\?>", "", svg_raw, count=1).strip()
+    # Strip Illustrator/Inkscape <!DOCTYPE svg ... [ <!ENTITY ...> ]> so HTML5 never leaks raw "]>" text
+    svg_body = re.sub(r"<!DOCTYPE\b[^>\[]*(?:\[[\s\S]*?\])?\s*>", "", svg_body, count=1, flags=re.I).strip()
     svg_body = _normalize_legacy_svg_css_for_render(svg_body)
     # For third-party SVGs with numeric width/height and no viewBox (e.g. Inkscape), add viewBox in HTML wrapper only
     m_svg_open = re.search(r"<svg\b[^>]*>", svg_body, flags=re.S)
@@ -260,11 +262,20 @@ _DOM_TEXT_BBOX_JS = r"""() => {
     };
     const out = [];
     for (const el of document.querySelectorAll('svg text')) {
+        if (el.closest('defs,symbol,marker,clipPath,mask,pattern')) continue;
         const txt = (el.textContent || '').trim();
         if (!txt) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+        let ancHidden = false;
+        for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+            const pcs = getComputedStyle(p);
+            if (pcs.display === 'none' || parseFloat(pcs.opacity) === 0) { ancHidden = true; break; }
+        }
+        if (ancHidden) continue;
         const r = el.getBoundingClientRect();
         if (r.width < 1 || r.height < 1) continue;
-        const fs = parseFloat(getComputedStyle(el).fontSize) || 12;
+        const fs = parseFloat(cs.fontSize) || 12;
         const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
         const cls = (el.getAttribute('class') || '').toLowerCase();
         let angled = false;
@@ -1065,15 +1076,25 @@ def _export_matplotlib(
         plt.rcParams["ps.fonttype"] = 42
         plt.rcParams["font.family"] = "sans-serif"
         font_list_mpl = list(mpl_font_stack(layout.font_family or "Arial"))
-        # Append CJK sans-serif fonts when figure contains CJK text so matplotlib fallback never renders tofu boxes
+        # Append CJK sans-serif fonts when figure contains CJK text (nodes/groups/edges/captions/panels) so matplotlib fallback never renders tofu boxes
+        _panel_txt_parts: list[str] = []
+        for _pp in (layout.panels or []):
+            _panel_txt_parts.extend([_pp.title or "", _pp.spec.title or "", _pp.spec.xlabel or "", _pp.spec.ylabel or ""])
+        for _bp in (bound_panels or []):
+            _panel_txt_parts.extend(list(getattr(_bp.table, "columns", None) or []))
+            for _rw in (getattr(_bp.table, "rows", None) or [])[:20]:
+                _panel_txt_parts.extend(str(v) for v in _rw.values())
         _has_cjk_layout = bool(
             re.search(
                 r"[\u4e00-\u9fff]",
                 " ".join(
                     list(layout.title_lines or [])
+                    + list(layout.caption_lines or [])
                     + [n.spec.label for n in layout.nodes]
                     + [g.spec.label for g in layout.groups]
                     + [e.label_text for e in layout.edges]
+                    + [it.label for it in (layout.legend_items or [])]
+                    + _panel_txt_parts
                 ),
             )
         )

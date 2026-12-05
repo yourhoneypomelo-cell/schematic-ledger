@@ -142,7 +142,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             cmd = "rebar"
 
         if cmd == "protect":
-            pids = [t for t in tokens[1:] if "=" not in t]
+            pids = [t.lstrip("#") for t in tokens[1:] if "=" not in t and t.lstrip("#")]
             ops.append(PatchOp(idx, "protect", "", {}, pids, sources, raw_line))
             continue
 
@@ -150,7 +150,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             if len(tokens) < 2:
                 errors.append(f"L{idx}: missing target element id for hide")
                 continue
-            ops.append(PatchOp(idx, "style", tokens[1], {"display": "none"}, [], sources, raw_line))
+            ops.append(PatchOp(idx, "style", tokens[1].lstrip("#"), {"display": "none"}, [], sources, raw_line))
             continue
 
         if cmd not in ("set", "style", "attr", "move", "add", "remove", "swap-marker", "rebar"):
@@ -160,7 +160,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             errors.append(f"L{idx}: missing target element id for {cmd}")
             continue
 
-        target_id = tokens[1]
+        target_id = tokens[1].lstrip("#")
         params: dict[str, str] = {}
         for tok in tokens[2:]:
             if "=" in tok:
@@ -400,8 +400,8 @@ def _escape_style_attr_val(value: str, quote_ch: str) -> str:
     return out
 
 
-def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
-    """Update CSS property inside `style="..."` (beating `<style>` class rules!) or XML presentation attr."""
+def _update_style_in_open_tag(open_tag: str, prop: str, value: str, *, force_inline: bool = False) -> str:
+    """Update CSS property inside `style="..."` (beating `<style>` rules!) or XML presentation attr."""
     prop_l = prop.strip().lower().replace("_", "-")
     m_st = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
     if m_st:
@@ -416,9 +416,9 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
             new_body = f"{style_body}{sep}{prop_l}:{esc_v}"
         return open_tag[: m_st.start(2)] + new_body + open_tag[m_st.end(2) :]
 
-    # If element has a CSS class="..." (Illustrator/BioRender/CorelDRAW), inline style="..." beats .st0 rules!
+    # If element has CSS class="..." OR SVG contains <style> (#id/tag rules), inline style="..." beats stylesheet rules!
     has_class = bool(re.search(r'(?<=\s)class=(["\'])[^"\']+\1', open_tag))
-    if has_class and prop_l in _CSS_VISUAL_PROPS:
+    if (has_class or force_inline) and prop_l in _CSS_VISUAL_PROPS:
         return _update_attr_in_open_tag(open_tag, "style", f"{prop_l}:{value}")
 
     # Otherwise update or insert XML presentation attribute
@@ -438,23 +438,31 @@ def _update_attr_in_open_tag(open_tag: str, attr_name: str, value: str) -> str:
 
 
 def _shift_xy_in_fragment(frag: str, dx: float, dy: float) -> str:
-    """Shift element by `(dx, dy)` in parent coordinates; prepend translate() for `<g>` or existing `transform=`."""
+    """Shift element by `(dx, dy)` in parent coordinates; prepend translate() for `<g>`, transform, implicit x/y, or multi-coord arrays."""
     m_open = re.match(r"(<([A-Za-z_][\w:.-]*)\b[^>]*>)", frag, flags=re.S)
     tag_l = m_open.group(2).lower() if m_open else ""
     ot = m_open.group(1) if m_open else ""
     has_transform = bool(re.search(r'(?<=\s)transform=(["\'])', ot))
-    has_xy = bool(re.search(r'(?<=\s)[xy]=["\'][-+]?[0-9.]+["\']', frag))
     has_non_xy_geom = bool(re.search(r"<(?:path|polygon|polyline|circle|ellipse|line)\b", frag, flags=re.I))
+    # Reject direct x/y attr shifting when an axis is omitted (implicit 0) or uses glyph arrays (x="50 58 66") or units (x="10px")
+    _single_num_x = re.search(r'(?<=\s)x=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', ot)
+    _single_num_y = re.search(r'(?<=\s)y=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', ot)
+    _any_x_non_single = any(
+        not re.fullmatch(r"\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*", m.group(2))
+        for m in re.finditer(r'(?<=\s)[xy]=(["\'])([^"\']*)\1', frag)
+    )
+    can_shift_x = (abs(dx) < 1e-9) or bool(_single_num_x)
+    can_shift_y = (abs(dy) < 1e-9) or bool(_single_num_y)
 
-    if has_xy and tag_l != "g" and not has_transform and not has_non_xy_geom:
+    if (_single_num_x or _single_num_y) and can_shift_x and can_shift_y and not _any_x_non_single and tag_l != "g" and not has_transform and not has_non_xy_geom:
         def _repl_x(m: re.Match[str]) -> str:
             return f'x="{float(m.group(2)) + dx:.2f}"'
 
         def _repl_y(m: re.Match[str]) -> str:
             return f'y="{float(m.group(2)) + dy:.2f}"'
 
-        out = re.sub(r'(?<=\s)x=(["\'])([-+]?[0-9.]+)\1', _repl_x, frag)
-        out = re.sub(r'(?<=\s)y=(["\'])([-+]?[0-9.]+)\1', _repl_y, out)
+        out = re.sub(r'(?<=\s)x=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', _repl_x, frag) if abs(dx) >= 1e-9 else frag
+        out = re.sub(r'(?<=\s)y=(["\'])([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\1', _repl_y, out) if abs(dy) >= 1e-9 else out
         return out
 
     if not m_open:
@@ -1059,13 +1067,21 @@ def _swap_markers_in_open_tag(
 
     ms_cls_val = ""
     me_cls_val = ""
-    if css_classes and cls_names:
-        for cn in cls_names:
-            rules = css_classes.get(cn) or {}
+    has_css_rule = False
+    if css_classes:
+        m_tag_sm = re.match(r"<\s*([A-Za-z_][\w:.-]*)", open_tag)
+        tag_sm = m_tag_sm.group(1).split(":")[-1].lower() if m_tag_sm else ""
+        m_id_sm = re.search(r'(?<=\s)id\s*=\s*(["\'])([^"\']+)\1', open_tag)
+        id_sm = m_id_sm.group(2).strip() if m_id_sm else ""
+        # Precedence: tag < .class < #id
+        for rkey in ([f"tag:{tag_sm}"] if tag_sm else []) + list(cls_names) + ([f"#{id_sm}"] if id_sm else []):
+            rules = css_classes.get(rkey) or {}
             if "marker-start" in rules:
                 ms_cls_val = rules["marker-start"].strip()
+                has_css_rule = True
             if "marker-end" in rules:
                 me_cls_val = rules["marker-end"].strip()
+                has_css_rule = True
 
     ms_val = (ms_css_m.group(1).strip() if ms_css_m else (ms_cls_val if ms_cls_val else (ms_xml_m.group(2).strip() if ms_xml_m else "")))
     me_val = (me_css_m.group(1).strip() if me_css_m else (me_cls_val if me_cls_val else (me_xml_m.group(2).strip() if me_xml_m else "")))
@@ -1077,11 +1093,11 @@ def _swap_markers_in_open_tag(
     before_desc = f"marker-start={ms_val or 'none'};marker-end={me_val or 'none'}"
     after_desc = f"marker-start={me_val or 'none'};marker-end={ms_val or 'none'}"
 
-    # Class-only markers (no inline or XML marker attrs): write explicit inline style override for both sides
+    # Stylesheet-only markers (no inline or XML marker attrs): write explicit inline style override for both sides
     has_direct_marker = bool(ms_xml_m or me_xml_m or ms_css_m or me_css_m)
     if not has_direct_marker:
-        new_open = _update_style_in_open_tag(open_tag, "marker-start", me_val or "none")
-        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none")
+        new_open = _update_style_in_open_tag(open_tag, "marker-start", me_val or "none", force_inline=True)
+        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none", force_inline=True)
         return new_open, before_desc, after_desc
 
     def _flip_prop(m: re.Match[str]) -> str:
@@ -1100,10 +1116,10 @@ def _swap_markers_in_open_tag(
     else:
         new_open = _swap_non_style(open_tag)
 
-    # If element has CSS class="...", inline style MUST hold BOTH swapped sides so stylesheet rules (e.g. `.arrow { marker-end: ... }`) never shadow XML attrs!
-    if has_class:
-        new_open = _update_style_in_open_tag(new_open, "marker-start", me_val or "none")
-        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none")
+    # If element matches a stylesheet rule (.class, #id, or tag), inline style MUST hold BOTH swapped sides!
+    if has_class or has_css_rule:
+        new_open = _update_style_in_open_tag(new_open, "marker-start", me_val or "none", force_inline=True)
+        new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none", force_inline=True)
 
     return new_open, before_desc, after_desc
 
@@ -1238,8 +1254,8 @@ def apply_svg_patch(
         suffix = current[end:]
 
         if op.op == "set":
-            old_req = op.params.get("old")
-            new_val = op.params.get("new")
+            old_req = op.params.get("old") if "old" in op.params else op.params.get("from")
+            new_val = op.params.get("new") if "new" in op.params else op.params.get("to")
             if old_req is None or new_val is None:
                 refused.append({"line_no": op.line_no, "op": "set", "id": op.target_id, "reason": "set requires old= and new="})
                 continue
@@ -1296,19 +1312,42 @@ def apply_svg_patch(
                     before_vals.append(f"{pk_n}:(inherited)")
             new_open = open_tag
             new_rest = rest_frag
+            has_style_blk = "<style" in current.lower()
             for p_k, p_v in pairs:
                 pk_n = _norm_css_prop_name(p_k)
-                new_open = _update_style_in_open_tag(new_open, pk_n, p_v)
+                new_open = _update_style_in_open_tag(new_open, pk_n, p_v, force_inline=has_style_blk)
                 # Also update conflicting same-property overrides on child <tspan> tags inside <text> so color/font actually changes!
                 if _tname.lower() == "text" and "<tspan" in new_rest:
-                    def _upd_tspan_open(tm: re.Match[str], _pk: str = pk_n, _pv: str = p_v) -> str:
+                    _css_rules_t: dict[str, dict[str, str]] = {}
+                    if has_style_blk:
+                        try:
+                            _css_rules_t = _parse_svg_css_classes(ET.fromstring(current))
+                        except Exception:
+                            _css_rules_t = {}
+
+                    def _upd_tspan_open(
+                        tm: re.Match[str],
+                        _pk: str = pk_n,
+                        _pv: str = p_v,
+                        _fi: bool = has_style_blk,
+                        _crules: dict[str, dict[str, str]] = _css_rules_t,
+                    ) -> str:
                         ts_tag = tm.group(0)
-                        if re.search(
+                        m_tsid = re.search(r'(?<=\s)id=["\']([^"\']+)["\']', ts_tag)
+                        ts_id = m_tsid.group(1) if m_tsid else ""
+                        has_ts_css = bool(
+                            _crules
+                            and (
+                                (ts_id and _pk in (_crules.get(f"#{ts_id}") or {}))
+                                or (_pk in (_crules.get("tag:tspan") or {}))
+                            )
+                        )
+                        if has_ts_css or re.search(
                             rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=|(?<=\s)class=["\']',
                             ts_tag,
                             flags=re.I,
                         ):
-                            return _update_style_in_open_tag(ts_tag, _pk, _pv)
+                            return _update_style_in_open_tag(ts_tag, _pk, _pv, force_inline=_fi)
                         return ts_tag
                     new_rest = re.sub(r"<tspan\b[^>]*>", _upd_tspan_open, new_rest, flags=re.S | re.I)
                 # Propagate paint/stroke styles inside <g> to child shapes that carry explicit/class overrides (preserving fill:none & protected subtrees)
@@ -1319,7 +1358,7 @@ def apply_svg_patch(
                         if _psp is not None:
                             prot_sub_spans.append((_psp[0], _psp[2]))
                     _css_rules_g: dict[str, dict[str, str]] = {}
-                    if pk_n == "fill" and "<style" in current.lower():
+                    if has_style_blk:
                         try:
                             _css_rules_g = _parse_svg_css_classes(ET.fromstring(current))
                         except Exception:
@@ -1331,30 +1370,44 @@ def apply_svg_patch(
                         _pv: str = p_v,
                         _pspans: list[tuple[int, int]] = prot_sub_spans,
                         _crules: dict[str, dict[str, str]] = _css_rules_g,
+                        _fi: bool = has_style_blk,
                     ) -> str:
                         if any(ps0 <= sm.start() and sm.end() <= ps1 for ps0, ps1 in _pspans):
                             return sm.group(0)
                         st_tag = sm.group(0)
                         ch_tname = sm.group(1).lower()
                         m_cid = re.search(r'(?<=\s)id=["\']([^"\']+)["\']', st_tag)
-                        if m_cid and m_cid.group(1) in protected:
+                        cid_s = m_cid.group(1) if m_cid else ""
+                        if cid_s and cid_s in protected:
                             return st_tag
                         if _pk == "fill":
                             if ch_tname in ("line", "polyline"):
                                 return st_tag
                             if re.search(r'(?:[;"\'\s]fill\s*:\s*none\b|(?<=\s)fill=["\']none["\'])', st_tag, flags=re.I):
                                 return st_tag
-                            if _crules:
+                            if _crules and not re.search(r'(?:[;"\'\s]fill\s*:|(?<=\s)fill=)', st_tag, flags=re.I):
                                 m_cls = re.search(r'(?<=\s)class=["\']([^"\']+)["\']', st_tag, flags=re.I)
-                                if m_cls and not re.search(r'(?:[;"\'\s]fill\s*:|(?<=\s)fill=)', st_tag, flags=re.I):
-                                    if any((_crules.get(cn, {}).get("fill", "").strip().lower() == "none") for cn in m_cls.group(1).split()):
-                                        return st_tag
-                        if re.search(
+                                c_keys = ([f"tag:{ch_tname}"] + (m_cls.group(1).split() if m_cls else []) + ([f"#{cid_s}"] if cid_s else []))
+                                eff_f = ""
+                                for ck in c_keys:
+                                    fv = (_crules.get(ck) or {}).get("fill", "").strip().lower()
+                                    if fv:
+                                        eff_f = fv
+                                if eff_f == "none":
+                                    return st_tag
+                        has_css_hit = bool(
+                            _crules
+                            and (
+                                (cid_s and _pk in (_crules.get(f"#{cid_s}") or {}))
+                                or (_pk in (_crules.get(f"tag:{ch_tname}") or {}))
+                            )
+                        )
+                        if has_css_hit or re.search(
                             rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=|(?<=\s)class=["\']',
                             st_tag,
                             flags=re.I,
                         ):
-                            return _update_style_in_open_tag(st_tag, _pk, _pv)
+                            return _update_style_in_open_tag(st_tag, _pk, _pv, force_inline=_fi)
                         return st_tag
                     new_rest = re.sub(
                         r"<(path|rect|circle|ellipse|polygon|polyline|line)\b[^>]*>",
@@ -1912,11 +1965,20 @@ def _read_effective_svg_prop(el: Any, prop: str, css_classes: Optional[dict[str,
     def _class_style(node: Any) -> str:
         if not css_classes:
             return ""
+        # CSS specificity order: #id (0,1,0,0) > .class (0,0,1,0) > tag (0,0,0,1)
+        nid = (node.attrib.get("id") or "").strip()
+        if nid and f"#{nid}" in css_classes and p_low in css_classes[f"#{nid}"]:
+            return css_classes[f"#{nid}"][p_low]
         found_c = ""
         for cls in (node.attrib.get("class") or "").split():
             if cls in css_classes and p_low in css_classes[cls]:
                 found_c = css_classes[cls][p_low]
-        return found_c
+        if found_c:
+            return found_c
+        tkey = f"tag:{node.tag.split('}', 1)[-1].lower()}" if isinstance(node.tag, str) else ""
+        if tkey in css_classes and p_low in css_classes[tkey]:
+            return css_classes[tkey][p_low]
+        return ""
 
     def _xml_attr(node: Any) -> str:
         for ak, av in node.attrib.items():

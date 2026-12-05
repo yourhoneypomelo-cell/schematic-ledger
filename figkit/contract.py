@@ -383,12 +383,13 @@ def prepare_contract_result(
 ) -> dict[str, Any]:
     """Ensure required fields, enforce <= max_bytes on canonical lists, then apply JSON-Schema coercion with dict-size guard."""
     full_obj = _ensure_contract_fields(payload, contract, out_dir, coerce_schema=False)
-    bounded = _trim_to_size_cap(full_obj, max_bytes=max_bytes)
+    prot_keys = set(contract.required_fields or ())
+    bounded = _trim_to_size_cap(full_obj, max_bytes=max_bytes, protected_keys=prot_keys)
     if contract.shape == "schema":
         bounded = apply_schema_coercion(bounded, contract, out_dir)
         # Final dict-aware cap guard if list->dict coercion slightly expanded byte size over max_bytes
         def _clen(obj: dict[str, Any]) -> int:
-            return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            return len((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
 
         if _clen(bounded) > max_bytes:
             for d_key, cap_n, sidecar in (("content_map", 28, "content_map.json"), ("compliance_checks", 24, "compliance_report.json")):
@@ -584,8 +585,24 @@ def _stratify_content_map(items: list[Any], limit: int) -> list[Any]:
     return out
 
 
-def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -> dict[str, Any]:
+def _trim_to_size_cap(
+    data: dict[str, Any],
+    max_bytes: int = MAX_RESULT_BYTES,
+    *,
+    protected_keys: Optional[set[str]] = None,
+) -> dict[str, Any]:
     """Keep result.json strictly <= 32 KB in pretty multi-line indent=2 JSON while preserving ALL checks, groups, nodes, and edges."""
+    prot_k = set(protected_keys or ())
+    orig_dm_eb_total = 0
+
+    def _sync_ec_summary(obj: dict[str, Any]) -> None:
+        ecs = obj.get("export_check_summary")
+        cm_now = obj.get("content_map")
+        if isinstance(ecs, dict) and isinstance(cm_now, list):
+            n_tot = len(cm_now)
+            n_explicit = sum(1 for it in cm_now if isinstance(it, dict) and "export_check" in it)
+            ecs["total"] = n_tot
+            ecs["matched"] = max(0, n_tot - n_explicit)
     def _pretty_len(obj: dict[str, Any]) -> int:
         return len((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
@@ -609,28 +626,22 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             "warn_ids": [c.get("id") for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "warn"],
         }
 
-    # Step 1a: Offload bulky per-cell data_mark/error_bar entries first (full list is ALWAYS saved in output/content_map.json!)
-    # so schematic groups, nodes, edges, and pretty indent=2 formatting are NEVER evicted by large data tables.
-    raw_cm = trimmed.get("content_map")
-    if isinstance(raw_cm, list):
-        schem_cm = [it for it in raw_cm if not (isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar"))]
-        data_cm = [it for it in raw_cm if isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar")]
-        if data_cm:
-            trimmed["content_map"] = schem_cm
-            trimmed.setdefault("_truncated", {})["content_map.data_marks"] = {
-                "shown": 0,
-                "total": len(data_cm),
-                "full_file": "content_map.json",
-            }
-            if _pretty_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 1b: Compact bulky diagnostic sub-objects whose full records already live in output/
+    # Step 1a: Compact selfcheck.results (full record always lives in output/selfcheck_record.json) & dedup human_confirmation
+    hc_init = trimmed.get("human_confirmation")
+    if isinstance(hc_init, list) and len(hc_init) > 1:
+        seen_hc0: set[str] = set()
+        dedup_hc0: list[Any] = []
+        for h_item in hc_init:
+            if isinstance(h_item, dict):
+                dk0 = f"{str(h_item.get('element_id') or '')}|{str(h_item.get('reason') or '')[:40]}"
+                if dk0 in seen_hc0:
+                    continue
+                seen_hc0.add(dk0)
+            dedup_hc0.append(h_item)
+        trimmed["human_confirmation"] = dedup_hc0
     sc = trimmed.get("selfcheck")
     if isinstance(sc, dict) and isinstance(sc.get("results"), list) and len(sc["results"]) > 0:
-        trimmed["selfcheck"] = {
-            k: v for k, v in sc.items() if k != "results"
-        }
+        trimmed["selfcheck"] = {k: v for k, v in sc.items() if k != "results"}
         trimmed["selfcheck"]["record_path"] = "selfcheck_record.json"
         if _pretty_len(trimmed) <= max_bytes:
             return trimmed
@@ -647,15 +658,66 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if _pretty_len(trimmed) <= max_bytes:
             return trimmed
 
-    # Step 1c: Deduplicate verbose inline content_map fields (hoist unique sentences into `source_excerpts`,
-    # drop redundant single-item `sources == [source_id]`, compact `export_check` keys) so 100% of schematic
-    # content_map AND 100% full-schema compliance_checks fit in <= 32 KB pretty indent=2 JSON!
-    cm_now = trimmed.get("content_map")
-    if isinstance(cm_now, list) and cm_now:
+    # Step 1b: Lossless content_map deduplication FIRST (BEFORE evicting data_marks or locator!):
+    # - merge paired error_bar rows into their matching data_mark row (when <= 20 data marks)
+    # - hoist unique cited sentences (<= 260c) into source_excerpts (skip untouched-SVG boilerplate)
+    # - drop empty cond/why, default version=="v1", redundant sources==[source_id]
+    # - shorten export_check to {pdf, png} and hoist modal export_check into export_check_summary
+    raw_cm = trimmed.get("content_map")
+    if isinstance(raw_cm, list) and raw_cm:
+        schem_cm = [it for it in raw_cm if not (isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar"))]
+        dm_rows = [it for it in raw_cm if isinstance(it, dict) and it.get("kind") == "data_mark"]
+        eb_rows = [it for it in raw_cm if isinstance(it, dict) and it.get("kind") == "error_bar"]
+        orig_dm_eb_total = len(dm_rows) + len(eb_rows)
+        if dm_rows or eb_rows:
+            if len(dm_rows) > 20:
+                working_cm: list[Any] = list(schem_cm)
+                trimmed.setdefault("_truncated", {})["content_map.data_marks"] = {
+                    "shown": 0, "total": len(dm_rows) + len(eb_rows), "full_file": "content_map.json",
+                }
+            else:
+                # Pair error_bar onto matching data_mark so plotted values + error cols/cells stay inline in content_map!
+                eb_by_id: dict[str, dict[str, Any]] = {}
+                eb_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+                for eb in eb_rows:
+                    eb_id = str(eb.get("id") or "")
+                    if eb_id.startswith("err-"):
+                        eb_by_id[eb_id[4:]] = eb
+                    ek = (str(eb.get("panel") or ""), str(eb.get("source_id") or ""), str(eb.get("value_col") or eb.get("label") or ""))
+                    eb_by_key[ek] = eb
+                merged_dm: list[dict[str, Any]] = []
+                for dm in dm_rows:
+                    m_it = {
+                        k: dm[k]
+                        for k in (
+                            "id", "kind", "panel", "label", "source_id", "locator",
+                            "value", "value_col", "value_cell", "err_value", "err_col", "err_cell",
+                            "raw_value", "plotted_value", "table_col", "export_check",
+                        )
+                        if k in dm and dm[k] not in (None, "")
+                    }
+                    dm_id = str(dm.get("id") or "")
+                    ek = (str(dm.get("panel") or ""), str(dm.get("source_id") or ""), str(dm.get("value_col") or dm.get("label") or ""))
+                    eb_hit = eb_by_id.get(dm_id) or eb_by_key.get(ek)
+                    if eb_hit is not None:
+                        if "err_value" not in m_it:
+                            ev = eb_hit.get("err_value") if eb_hit.get("err_value") is not None else eb_hit.get("raw_value")
+                            if ev not in (None, ""):
+                                m_it["err_value"] = ev
+                        if "err_col" not in m_it:
+                            ec = eb_hit.get("err_col") or eb_hit.get("table_col")
+                            if ec:
+                                m_it["err_col"] = ec
+                        if "err_cell" not in m_it and eb_hit.get("err_cell"):
+                            m_it["err_cell"] = eb_hit["err_cell"]
+                    merged_dm.append(m_it)
+                working_cm = list(schem_cm) + merged_dm
+        else:
+            working_cm = list(raw_cm)
+
         compacted_cm: list[Any] = []
         source_excerpts: dict[str, str] = {}
-        changed_cm = False
-        for it in cm_now:
+        for it in working_cm:
             if not isinstance(it, dict):
                 compacted_cm.append(it)
                 continue
@@ -663,22 +725,21 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             for opt_k in ("cond", "why", "locator"):
                 if opt_k in cit and not cit[opt_k]:
                     cit.pop(opt_k, None)
-                    changed_cm = True
+            if cit.get("version") == "v1":
+                cit.pop("version", None)
             sid = str(cit.get("source_id") or "").strip()
             srcs = cit.get("sources")
             if sid and isinstance(srcs, list) and srcs == [sid]:
                 cit.pop("sources", None)
-                changed_cm = True
             sent = cit.get("sentence")
             if sid and isinstance(sent, str) and sent.strip():
-                if sid not in source_excerpts:
-                    s_clean = sent.strip()
-                    source_excerpts[sid] = (s_clean[:137] + "...") if len(s_clean) > 140 else s_clean
+                s_clean = sent.strip()
+                if not s_clean.startswith("Preserved untouched from original SVG"):
+                    if sid not in source_excerpts:
+                        source_excerpts[sid] = (s_clean[:257] + "...") if len(s_clean) > 260 else s_clean
                 cit.pop("sentence", None)
-                changed_cm = True
-            elif isinstance(sent, str) and len(sent) > 84:
-                cit["sentence"] = sent[:81] + "..."
-                changed_cm = True
+            elif isinstance(sent, str) and len(sent) > 120:
+                cit["sentence"] = sent[:117] + "..."
             ec = cit.get("export_check")
             if isinstance(ec, dict) and ("pdf_text_found" in ec or "png_ink_present" in ec):
                 cit["export_check"] = {
@@ -689,43 +750,63 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                     )
                     if v is not None
                 }
-                changed_cm = True
             compacted_cm.append(cit)
-        if changed_cm:
-            trimmed["content_map"] = compacted_cm
-            if source_excerpts:
-                trimmed["source_excerpts"] = source_excerpts
+
+        # Hoist modal export_check (>=55% and >=5 rows) while keeping non-modal exceptions as full dicts!
+        if len(compacted_cm) >= 5:
+            ec_counts: dict[str, tuple[int, dict[str, Any]]] = {}
+            for it in compacted_cm:
+                if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
+                    sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
+                    prev_n, prev_d = ec_counts.get(sig, (0, it["export_check"]))
+                    ec_counts[sig] = (prev_n + 1, prev_d)
+            if ec_counts:
+                modal_sig, (modal_n, modal_d) = max(ec_counts.items(), key=lambda kv: kv[1][0])
+                if modal_n >= max(5, int(0.55 * len(compacted_cm))):
+                    cm_hoisted = []
+                    for it in compacted_cm:
+                        if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
+                            sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
+                            if sig == modal_sig:
+                                cit = dict(it)
+                                cit.pop("export_check", None)
+                                cm_hoisted.append(cit)
+                                continue
+                        cm_hoisted.append(it)
+                    compacted_cm = cm_hoisted
+                    trimmed["export_check_summary"] = {
+                        "default": modal_d,
+                        "total": len(compacted_cm),
+                        "matched": modal_n,
+                    }
+
+        trimmed["content_map"] = compacted_cm
+        if source_excerpts:
+            trimmed["source_excerpts"] = source_excerpts
+        if _pretty_len(trimmed) <= max_bytes:
+            return trimmed
+
+    # Step 2: Lossless metadata slimming BEFORE touching locator, source_excerpts, or data_marks!
+    # 2a. Drop redundant non-schema `target_source` on checks (keeping ALL 6 schema keys per D62!)
+    chks_def = trimmed.get("compliance_checks")
+    if isinstance(chks_def, list):
+        chks_clean = []
+        changed_def = False
+        for c in chks_def:
+            if isinstance(c, dict) and "target_source" in c:
+                cc = dict(c)
+                cc.pop("target_source", None)
+                chks_clean.append(cc)
+                changed_def = True
+            else:
+                chks_clean.append(c)
+        if changed_def:
+            trimmed["compliance_checks"] = chks_clean
             if _pretty_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2: Trim secondary lists (keep human_confirmation up to 20 to avoid circular REPORT.md truncation)
-    sec_trim_targets = (
-        ("build_history", "build_history.json", 6),
-        ("human_confirmation", "REPORT.md", 20),
-        ("sources", "content_map.json", 24),
-        ("change_records", "edit_record.json", 16),
-    )
-    for key, ptr, head_n in sec_trim_targets:
-        val = trimmed.get(key)
-        if isinstance(val, list) and len(val) > head_n:
-            trimmed[key] = val[:head_n]
-            trimmed.setdefault("_truncated", {})[key] = {
-                "shown": len(trimmed[key]),
-                "total": len(val),
-                "full_file": ptr,
-            }
-            if _pretty_len(trimmed) <= max_bytes:
-                return trimmed
-
-    def _ind1_len(obj: dict[str, Any]) -> int:
-        return len((json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
-
-    # Before evicting source_excerpts, content_map rows, or full-schema compliance_checks,
-    # accept indent=1 multi-line JSON (~20-25% smaller than indent=2, still fully readable!).
-    if _ind1_len(trimmed) <= max_bytes:
-        return trimmed
-
-    # Step 2a: Compact repeated workorder path+SHA-256 inside run_record.workorder_audit.stages while KEEPING dict schema (~0.7 KB saved)
+    # 2b. Slim run_record.workorder_audit.stages (keeping dict schema per D62), export_artifact.artifacts logs (NEVER touch path!),
+    # drop top-level redundant `sources` list (fully represented in content_map), and dedup human_confirmation.
     rr_now = trimmed.get("run_record")
     if isinstance(rr_now, dict) and isinstance(rr_now.get("workorder_audit"), dict):
         wa = dict(rr_now["workorder_audit"])
@@ -739,12 +820,14 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 else:
                     slim_stgs[sk] = sv
             wa["stages"] = slim_stgs
-            trimmed["run_record"] = {**rr_now, "workorder_audit": wa}
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
+        if wa.get("original_sha256") and wa.get("original_sha256") == wa.get("workorder_sha256"):
+            wa.pop("original_sha256", None)
+        if "mismatch_note" in wa and not wa["mismatch_note"]:
+            wa.pop("mismatch_note", None)
+        trimmed["run_record"] = {**rr_now, "workorder_audit": wa}
+        if _pretty_len(trimmed) <= max_bytes:
+            return trimmed
 
-    # Step 2b: Trim verbose export_artifact.artifacts attempt logs (NEVER strip directory prefix from `path`! CT2 relies on real paths)
-    # and drop redundant default "target_source": "default" on compliance_checks.
     ea_now = trimmed.get("export_artifact")
     if isinstance(ea_now, dict) and isinstance(ea_now.get("artifacts"), dict):
         slim_arts = {}
@@ -752,95 +835,146 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         for ak, av in ea_now["artifacts"].items():
             if isinstance(av, dict):
                 sav = dict(av)
-                if "attempts" in sav:
-                    sav.pop("attempts", None)
-                    changed_ea = True
+                for drop_k in ("attempts", "route_version"):
+                    if drop_k in sav:
+                        sav.pop(drop_k, None)
+                        changed_ea = True
                 if "error" in sav and not sav["error"]:
                     sav.pop("error", None)
+                    changed_ea = True
+                if sav.get("degraded") is False:
+                    sav.pop("degraded", None)
                     changed_ea = True
                 slim_arts[ak] = sav
             else:
                 slim_arts[ak] = av
         if changed_ea:
             trimmed["export_artifact"] = {**ea_now, "artifacts": slim_arts}
-            if _ind1_len(trimmed) <= max_bytes:
+            if _pretty_len(trimmed) <= max_bytes:
                 return trimmed
 
-    chks_def = trimmed.get("compliance_checks")
-    if isinstance(chks_def, list):
-        chks_clean = []
-        changed_def = False
-        for c in chks_def:
-            if isinstance(c, dict) and c.get("target_source") == "default":
-                cc = dict(c)
-                cc.pop("target_source", None)
-                chks_clean.append(cc)
-                changed_def = True
+    if isinstance(trimmed.get("sources"), list) and "sources" not in prot_k:
+        trimmed.pop("sources", None)
+        if _pretty_len(trimmed) <= max_bytes:
+            return trimmed
+
+    hc_now = trimmed.get("human_confirmation")
+    if isinstance(hc_now, list) and hc_now:
+        seen_hc: set[str] = set()
+        dedup_hc: list[Any] = []
+        for h_item in hc_now:
+            if isinstance(h_item, dict):
+                eid_h = str(h_item.get("element_id") or "")
+                rsn_h = str(h_item.get("reason") or "")
+                dk = f"{eid_h}|{rsn_h[:40]}"
+                if dk in seen_hc:
+                    continue
+                seen_hc.add(dk)
+                nh = dict(h_item)
+                if len(rsn_h) > 120:
+                    nh["reason"] = rsn_h[:117] + "..."
+                dedup_hc.append(nh)
             else:
-                chks_clean.append(c)
-        if changed_def:
-            trimmed["compliance_checks"] = chks_clean
+                dedup_hc.append(h_item)
+        trimmed["human_confirmation"] = dedup_hc[:20]
+        if len(dedup_hc) > 20:
+            trimmed.setdefault("_truncated", {})["human_confirmation"] = {
+                "shown": 20, "total": len(dedup_hc), "full_file": "REPORT.md",
+            }
+        if _pretty_len(trimmed) <= max_bytes:
+            return trimmed
+
+    # Trim secondary history/change lists
+    for key, ptr, head_n in (("build_history", "build_history.json", 6), ("change_records", "edit_record.json", 16)):
+        val = trimmed.get(key)
+        if isinstance(val, list) and len(val) > head_n:
+            trimmed[key] = val[:head_n]
+            trimmed.setdefault("_truncated", {})[key] = {
+                "shown": len(trimmed[key]), "total": len(val), "full_file": ptr,
+            }
+            if _pretty_len(trimmed) <= max_bytes:
+                return trimmed
+
+    def _ind1_len(obj: dict[str, Any]) -> int:
+        return len((json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+
+    # Accept indent=1 multi-line JSON (~20-25% smaller, still 100% readable) BEFORE any provenance trimming!
+    if _ind1_len(trimmed) <= max_bytes:
+        return trimmed
+
+    # Step 2c: Lossless filename-prefix hoisting in content_map.locator ("Supplementary Table 1.xlsx p3.s12" -> source_files + "F1:p3.s12")
+    _loc_fname_re = re.compile(r"^(.+?\.(?:pdf|xlsx?|csv|tsv|svg|json|txt|docx?|md|png|jpe?g|tiff?))\s+(.+)$", re.I)
+    cm_pf = trimmed.get("content_map")
+    if isinstance(cm_pf, list) and cm_pf:
+        file_counts: dict[str, int] = {}
+        for it in cm_pf:
+            if isinstance(it, dict) and isinstance(it.get("locator"), str):
+                mlf = _loc_fname_re.match(it["locator"].strip())
+                if mlf:
+                    fpart = mlf.group(1)
+                    file_counts[fpart] = file_counts.get(fpart, 0) + 1
+        hoist_files = [fn for fn, cnt in sorted(file_counts.items(), key=lambda kv: (-kv[1], kv[0])) if cnt >= 3 and len(fn) >= 8]
+        if hoist_files:
+            f_alias = {fn: f"F{i + 1}" for i, fn in enumerate(hoist_files)}
+            cm_re = []
+            for it in cm_pf:
+                if isinstance(it, dict) and isinstance(it.get("locator"), str):
+                    mlf = _loc_fname_re.match(it["locator"].strip())
+                    if mlf and mlf.group(1) in f_alias:
+                        cit = dict(it)
+                        cit["locator"] = f"{f_alias[mlf.group(1)]}:{mlf.group(2)}"
+                        cm_re.append(cit)
+                        continue
+                cm_re.append(it)
+            trimmed["content_map"] = cm_re
+            trimmed["source_files"] = {v: k for k, v in f_alias.items()}
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2c: Drop inline "locator" / default "version": "v1" / redundant sources==[source_id] on content_map FIRST
-    # and hoist modal `export_check` dict to `export_check_summary` (keeping non-modal exceptions as full dicts!)
-    # so ALL <= 60 content_map rows AND ALL 6-key compliance_checks fit losslessly inside 32 KB.
+    # Step 2d: Tighten source_excerpts 260c -> 160c BEFORE dropping locator or data_marks
+    if isinstance(trimmed.get("source_excerpts"), dict):
+        se_tight = {
+            k: ((v[:157] + "...") if isinstance(v, str) and len(v) > 160 else v)
+            for k, v in trimmed["source_excerpts"].items()
+        }
+        if se_tight != trimmed["source_excerpts"]:
+            trimmed["source_excerpts"] = se_tight
+            if _ind1_len(trimmed) <= max_bytes:
+                return trimmed
+
+    # Offload inline data_marks ONLY if indent=1 STILL exceeds 32 KB (full rows always live in content_map.json)
+    cm_dm_chk = trimmed.get("content_map")
+    if isinstance(cm_dm_chk, list):
+        schem_only = [it for it in cm_dm_chk if not (isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar"))]
+        dm_only = [it for it in cm_dm_chk if isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar")]
+        if dm_only:
+            trimmed["content_map"] = schem_only
+            _sync_ec_summary(trimmed)
+            trimmed.setdefault("_truncated", {})["content_map.data_marks"] = {
+                "shown": 0, "total": max(len(dm_only), orig_dm_eb_total), "full_file": "content_map.json",
+            }
+            if _ind1_len(trimmed) <= max_bytes:
+                return trimmed
+
+    # Step 2e: Only if indent=1 STILL overflows, strip inline locator (and orphan source_files!) then trim source_excerpts
     cm_loc = trimmed.get("content_map")
     if isinstance(cm_loc, list):
         cm_slim = []
         changed_loc = False
         for it in cm_loc:
-            if isinstance(it, dict):
+            if isinstance(it, dict) and "locator" in it:
                 cit = dict(it)
-                if "locator" in cit:
-                    cit.pop("locator", None)
-                    changed_loc = True
-                if cit.get("version") == "v1":
-                    cit.pop("version", None)
-                    changed_loc = True
-                if isinstance(cit.get("sources"), list) and len(cit["sources"]) == 1 and cit["sources"][0] == cit.get("source_id"):
-                    cit.pop("sources", None)
-                    changed_loc = True
+                cit.pop("locator", None)
+                changed_loc = True
                 cm_slim.append(cit)
             else:
                 cm_slim.append(it)
         if changed_loc:
             trimmed["content_map"] = cm_slim
+            trimmed.pop("source_files", None)
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-        # Hoist modal export_check dict (when >=60% of rows share identical export_check dict) BEFORE row slicing!
-        if len(cm_slim) >= 8:
-            ec_counts: dict[str, tuple[int, dict[str, Any]]] = {}
-            for it in cm_slim:
-                if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
-                    sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
-                    prev_n, prev_d = ec_counts.get(sig, (0, it["export_check"]))
-                    ec_counts[sig] = (prev_n + 1, prev_d)
-            if ec_counts:
-                modal_sig, (modal_n, modal_d) = max(ec_counts.items(), key=lambda kv: kv[1][0])
-                if modal_n >= max(6, int(0.60 * len(cm_slim))):
-                    cm_hoisted = []
-                    for it in cm_slim:
-                        if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
-                            sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
-                            if sig == modal_sig:
-                                cit = dict(it)
-                                cit.pop("export_check", None)
-                                cm_hoisted.append(cit)
-                                continue
-                        cm_hoisted.append(it)
-                    trimmed["content_map"] = cm_hoisted
-                    trimmed["export_check_summary"] = {
-                        "default": modal_d,
-                        "total": len(cm_hoisted),
-                        "matched": modal_n,
-                    }
-                    if _ind1_len(trimmed) <= max_bytes:
-                        return trimmed
-
-    # Drop sidecar-backed source_excerpts BEFORE slicing <=60 content_map rows (preserves 60/60 lossless rows!)
     if "source_excerpts" in trimmed:
         se_map = trimmed.get("source_excerpts") or {}
         if isinstance(se_map, dict) and len(se_map) > 12:
@@ -859,10 +993,11 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if _ind1_len(trimmed) <= max_bytes:
             return trimmed
 
-    # Step 2e: Stratify only truly huge content_map (> 60 rows) when indent=1 still exceeds 32 KB
+    # Step 2f: Stratify only truly huge content_map (> 60 rows) when indent=1 still exceeds 32 KB
     cm_val = trimmed.get("content_map")
     if isinstance(cm_val, list) and len(cm_val) > 60:
         trimmed["content_map"] = _stratify_content_map(cm_val, 60)
+        _sync_ec_summary(trimmed)
         trimmed.setdefault("_truncated", {})["content_map"] = {
             "shown": len(trimmed["content_map"]),
             "total": len(cm_val),
@@ -889,6 +1024,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
             if key == "content_map":
                 trimmed[key] = _stratify_content_map(val, cap_n)
+                _sync_ec_summary(trimmed)
             else:
                 trimmed[key] = val[:6]
             trimmed.setdefault("_truncated", {})[key] = {

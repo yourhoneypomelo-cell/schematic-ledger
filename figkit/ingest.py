@@ -1216,12 +1216,20 @@ def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[Eviden
 # ---------------------------------------------------------------------------
 
 def _tokenize_query(text: str) -> list[str]:
-    toks = re.findall(r"[A-Za-z0-9αβγμ\u4e00-\u9fff\-/]{2,}", text)
+    toks = re.findall(r"[A-Za-z0-9αβγμ\-/]{2,}|[\u4e00-\u9fff]{2,}", text)
     out: list[str] = []
     for t in toks:
         tl = t.lower().strip("-/")
-        if len(tl) >= 2 and tl not in _STOP_WORDS and tl not in out:
+        if len(tl) < 2 or tl in _STOP_WORDS:
+            continue
+        if tl not in out:
             out.append(tl)
+        # Split long unspaced CJK phrases into overlapping bigrams so Chinese retrieval hits matching PDF text
+        if len(tl) >= 3 and all("\u4e00" <= ch <= "\u9fff" for ch in tl):
+            for bi_i in range(min(len(tl) - 1, 14)):
+                bg = tl[bi_i : bi_i + 2]
+                if bg not in _STOP_WORDS and bg not in out:
+                    out.append(bg)
     return out
 
 
@@ -1291,23 +1299,40 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
         raw_fig = ""
     title_s = str(wo.get("title") or "").strip()
     task_head = contract.task_text[:1800]
-    search_blob = " ".join(x for x in (raw_fig, title_s, contract.case_id, task_head) if x)
-    nums: list[str] = []
-    supp_blob = " ".join(x for x in (raw_fig, title_s, task_head) if x)
-    want_supp = bool(
-        re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
-        or re.search(
-            r"(?:\b(?:supplementary|extended\s+data)\s+(?:figs?\.?|figure|scheme)"
-            r"|(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S\d+[a-z]?(?![A-Za-z])"
-            r"|附图|补充图)",
-            supp_blob,
-            re.IGNORECASE,
-        )
+    _fig_num_re = re.compile(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)", re.IGNORECASE)
+    _supp_re = re.compile(
+        r"(?:\b(?:supplementary|extended\s+data)\s+(?:figs?\.?|figure|scheme)"
+        r"|(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S\d+[a-z]?(?![A-Za-z])"
+        r"|附图|补充图)",
+        re.IGNORECASE,
     )
-    for m in re.finditer(r"(?:\b(?:figs?\.?|figure|scheme)|(?:补充|附)?图)[\s_\-]*S?0*(\d+)", search_blob, re.IGNORECASE):
-        n = str(int(m.group(1)))
-        if n not in nums:
-            nums.append(n)
+    nums: list[str] = []
+    if raw_fig:
+        for m in _fig_num_re.finditer(raw_fig):
+            n = str(int(m.group(1)))
+            if n not in nums:
+                nums.append(n)
+        if not nums:
+            m_bare = re.fullmatch(r"(S?)0*(\d+)[a-z]?", raw_fig.strip(), re.IGNORECASE)
+            if m_bare:
+                nums.append(str(int(m_bare.group(2))))
+    # When explicit figure_id provides figure number(s), isolate from task.md prose ("Do not confuse with Figure 1")!
+    if nums:
+        want_supp = bool(
+            re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
+            or _supp_re.search(raw_fig)
+        )
+    else:
+        search_blob = " ".join(x for x in (raw_fig, title_s, contract.case_id, task_head) if x)
+        supp_blob = " ".join(x for x in (raw_fig, title_s, task_head) if x)
+        want_supp = bool(
+            re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+[a-z]?)\b", raw_fig, re.IGNORECASE)
+            or _supp_re.search(supp_blob)
+        )
+        for m in _fig_num_re.finditer(search_blob):
+            n = str(int(m.group(1)))
+            if n not in nums:
+                nums.append(n)
     if not nums:
         return None
     n_alt = "|".join(re.escape(n) for n in nums[:3])
@@ -2003,6 +2028,12 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
 
     def _is_err_col_name(cname: str, col_letter: str = "", dup_stems: Optional[set[str]] = None) -> bool:
         s = _strip_excel_disambig(cname, col_letter, dup_stems)
+        if re.search(
+            r"[A-Za-z0-9\u4e00-\u9fff%)）]\s*(?:±|\+/-|\+-)\s*(?:sd|sem|se|std\.?\s*dev\.?|std\.?\s*err\.?|standard\s+dev(?:iation)?|standard\s+err(?:or)?|err(?:or)?|(?:95%\s*)?ci|标准差|误差)",
+            s,
+            re.IGNORECASE,
+        ):
+            return False
         if re.search(r"(?:^|\b)(?:err|error|sem|std\.?\s*err|std\.?\s*dev|stdev|s\.d\.|s\.e\.)(?:\b|\.)", s, re.IGNORECASE):
             return True
         # Require uppercase SD / SE so chemical element "Se" (Selenium) is never misclassified as error
@@ -2246,7 +2277,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     )
                     full_lines.append(bline)
                     if b_i < 4:
-                        compact_lines.append(bline[:175])
+                        compact_lines.append(bline[:240])
                     if b_i < 2 and blk.get("preview"):
                         for bpv in blk["preview"][:1]:
                             full_lines.append(f"    * {bpv}")
@@ -2292,8 +2323,16 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     pltr = chr(ord("b") + s_i)
                     xl_c = _safe_xlabel(cols_o[0])
                     max_r_csv = min(max(1, int(tm_o["row_count"])), 200)
-                    compact_lines.append(f'data {tm_o["id"]} file="{tm_o["file"]}" key="{cols_o[0]}" value="{cols_o[1]}" unit="" map=fill legend="{cols_o[1]}"')
-                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{cols_o[1]}" unit="" xlabel="{xl_c}" ylabel="{cols_o[1]}" title="{cols_o[1]}" @{tm_o["id"]}:r1-r{max_r_csv}')
+                    val_col_c = next((c for c in cols_o[1:] if not _is_err_col_name(c)), cols_o[1])
+                    val_idx_c = cols_o.index(val_col_c) if val_col_c in cols_o else 1
+                    err_col_c = ""
+                    if val_idx_c + 1 < len(cols_o) and _is_err_col_name(cols_o[val_idx_c + 1]):
+                        err_col_c = cols_o[val_idx_c + 1]
+                    else:
+                        err_col_c = next((c for c in cols_o[1:] if c != val_col_c and _is_err_col_name(c)), "")
+                    err_frag_c = f' err="{err_col_c}"' if err_col_c else ""
+                    compact_lines.append(f'data {tm_o["id"]} file="{tm_o["file"]}" key="{cols_o[0]}" value="{val_col_c}"{err_frag_c} unit="" map=fill legend="{val_col_c}"')
+                    compact_lines.append(f'panel {pltr} chart=bar data={tm_o["id"]} x="{cols_o[0]}" y="{val_col_c}"{err_frag_c} unit="" xlabel="{xl_c}" ylabel="{val_col_c}" title="{val_col_c}" @{tm_o["id"]}:r1-r{max_r_csv}')
             compact_lines.append("```")
 
     if svg_inv:
@@ -2368,7 +2407,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             svg_cmp_b += b
             return True
 
-        for t in texts_pri[:10]:
+        for t in texts_pri[:16]:
             t_str = f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
             if not _add_svg_cmp(t_str[:135]):
                 break

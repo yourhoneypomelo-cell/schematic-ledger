@@ -694,7 +694,19 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            src, op, dst = pos[0][0], pos[1][0], pos[2][0]
+            explicit_eid = kv.get("id", "").strip()
+            # Accept optional positional edge ID (`edge <id> <src> <op> <dst>`) seen in live runs
+            if (
+                len(pos) >= 4
+                and pos[1][0] not in EDGE_OPERATORS
+                and pos[2][0] in EDGE_OPERATORS
+                and _IDENT_RE.match(pos[0][0])
+            ):
+                if not explicit_eid:
+                    explicit_eid = pos[0][0]
+                src, op, dst = pos[1][0], pos[2][0], pos[3][0]
+            else:
+                src, op, dst = pos[0][0], pos[1][0], pos[2][0]
             if op not in EDGE_OPERATORS:
                 ledger.errors.append(
                     LedgerError(
@@ -718,7 +730,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 basis = "direct"
-            explicit_eid = kv.get("id", "").strip()
             known = {"id", "verb", "basis", "cond", "why", "show", "ok", "label"}
             # Cross-file edge override when explicit id= or exact (src, op, dst) already exists from an earlier file
             replaced_edge = False
@@ -1157,7 +1168,7 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
                 if sid and sid not in target_obj.sources:
                     target_obj.sources.append(sid)
 
-        if ed.action == "rename":
+        if ed.action in ("rename", "relabel"):
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].label
                 nmap[ed.target].label = ed.value
@@ -1170,6 +1181,15 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
                 _merge_src(gmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
+            elif ed.action == "relabel":
+                for e_obj in v2.edges:
+                    if e_obj.id == ed.target:
+                        rec["before"] = e_obj.label or e_obj.verb
+                        e_obj.label = ed.value
+                        _merge_src(e_obj)
+                        rec["after"] = ed.value
+                        rec["applied"] = True
+                        break
         elif ed.action == "recolor":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].color

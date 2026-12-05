@@ -32,6 +32,9 @@ _CP1_STOP = {
     "dpi", "png", "pdf", "svg", "tiff", "tif", "eps", "rgb", "cmyk", "pt", "mm", "vs",
     "solid", "dashed", "hedged", "indirect", "vector", "palette", "export", "format", "formats",
     "color", "colour", "resolution", "size", "width", "height", "distinguish", "hypotheses",
+    "readable", "clean", "publication", "bilingual", "chinese", "english", "unchanged", "unmodified",
+    "layout", "spacing", "overlap", "clipping", "embedded", "selectable", "consistent", "verified",
+    "deliverable", "editable", "layered",
 }
 
 _CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
@@ -931,6 +934,42 @@ def _render_section4_lines(
             f"- In-run Defect Self-Check: `{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}` "
             f"caught, clean_baseline_ok=`{selfcheck.get('clean_baseline_ok')}` ({selfcheck.get('elapsed_s')}s)"
         )
+    by_id = {str(c.get("id") or ""): c for c in all_checks if isinstance(c, dict)}
+    exp_bits = [
+        f"`{cid}`={by_id[cid].get('verdict')} ({_md_cell(by_id[cid].get('observed', ''), 36)})"
+        for cid in ("EX1", "EX3", "EX4", "EX5", "ED1", "ED4")
+        if cid in by_id
+    ]
+    if exp_bits:
+        lines.append("- Deliverable & Export Compliance: " + "; ".join(exp_bits[:5]))
+    fm_groups = (
+        ("Sign/Dir", ("JD2", "JD3")),
+        ("Neg/Hedge/Pert", ("JD4", "JD5", "JD6")),
+        ("Provenance", ("PR1", "PR2", "PR3", "PR4", "PR5")),
+        ("Geom/Layout", ("RL3", "RL4", "LY1", "LY2", "LY6", "LY10")),
+        ("Data", ("DT1", "DT4", "DT5", "DT6")),
+        ("Edit", ("VE1", "VE5", "CP5")),
+    )
+    fm_bits: list[str] = []
+    for fnm, fids in fm_groups:
+        pres = [by_id[i] for i in fids if i in by_id]
+        if not pres:
+            continue
+        f_cnt = sum(1 for c in pres if c.get("verdict") == "fail")
+        w_cnt = sum(1 for c in pres if c.get("verdict") == "warn")
+        nr_cnt = sum(1 for c in pres if c.get("verdict") == "not_run")
+        p_cnt = sum(1 for c in pres if c.get("verdict") == "pass")
+        if f_cnt:
+            st_f = f"fail={f_cnt}"
+        elif w_cnt:
+            st_f = f"warn={w_cnt}"
+        elif nr_cnt:
+            st_f = f"{p_cnt}/{len(pres)} pass ({nr_cnt} not_run)"
+        else:
+            st_f = f"{p_cnt}/{len(pres)} pass"
+        fm_bits.append(f"{fnm}={st_f}")
+    if fm_bits:
+        lines.append("- Failure Modes Checked: " + " | ".join(fm_bits))
     return lines
 
 
@@ -1061,8 +1100,24 @@ def write_report_md(
             f"{len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels"
         )
         if layout.panels:
-            p_desc = ", ".join(f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y})" for p in layout.panels[:4])
+            p_desc = ", ".join(
+                f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y}" + (f", err={p.spec.err}" if p.spec.err else "") + ")"
+                for p in layout.panels[:4]
+            )
             lines.append(f"- Data panels: {p_desc}")
+        _all_drawn = list(layout.groups) + list(layout.nodes) + list(layout.edges)
+        _grounded_n = sum(1 for el_d in _all_drawn if getattr(el_d.spec, "sources", None))
+        _cited_files = sorted({
+            str(unit_map[sid].source_file)
+            for el_d in _all_drawn
+            for sid in (getattr(el_d.spec, "sources", None) or [])
+            if sid in unit_map and getattr(unit_map[sid], "source_file", "")
+        })
+        if _all_drawn:
+            lines.append(
+                f"- Source-to-Element Traceability: {_grounded_n}/{len(_all_drawn)} elements grounded"
+                + (f" across {len(_cited_files)} source file(s): {', '.join(_cited_files[:4])}" if _cited_files else "")
+            )
         if layout.edges:
             lines.append("")
             lines.append("| Relation | Verb | Basis | Condition | Source | Evidence |")
@@ -1072,7 +1127,7 @@ def write_report_md(
                 u = unit_map.get(sid)
                 if u:
                     raw_s = re.sub(r"\s+", " ", str(u.text or "")).replace("|", "/").strip()
-                    max_sn = 104
+                    max_sn = 260
                     if len(raw_s) <= max_sn:
                         snip = raw_s
                     else:

@@ -816,6 +816,7 @@ def _render_group(
     group_index: int = 0,
     band_cy: Optional[float] = None,
     stage_num: int = 0,
+    group_stroke_pt: float = 0.68,
 ) -> list[str]:
     gid = g.spec.id
     r = g.rect
@@ -825,6 +826,8 @@ def _render_group(
     motif = getattr(g, "motif", "compartment")
     style_attr = f' data-style="{_esc(g.spec.style)}"' if g.spec.style else ""
     motif_attr = f' data-motif="{_esc(motif)}"'
+    g_sw_68 = f"{group_stroke_pt:.2f}" if group_stroke_pt > 0.681 else "0.68"
+    g_sw_72 = f"{max(0.72, group_stroke_pt):.2f}" if group_stroke_pt > 0.721 else "0.72"
 
     out = [
         f'    <g id="group-{_esc(gid)}" class="group" data-kind="group" '
@@ -856,7 +859,7 @@ def _render_group(
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="11.00" ry="11.00" '
-            f'fill="none" stroke="{_esc(nuc_stroke)}" stroke-width="0.72" stroke-dasharray="9.0,4.2"/>'
+            f'fill="none" stroke="{_esc(nuc_stroke)}" stroke-width="{g_sw_72}" stroke-dasharray="9.0,4.2"/>'
         )
         hdr_text_col = "#433362"
         pad_txt_x = 11.0
@@ -872,7 +875,7 @@ def _render_group(
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="6.50" ry="6.50" '
-            f'fill="none" stroke="{_esc(cpal["line"])}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
+            f'fill="none" stroke="{_esc(cpal["line"])}" stroke-width="{g_sw_68}" stroke-dasharray="4.0,2.5"/>'
         )
         hdr_text_col = cpal["hdr"]
         pad_txt_x = 9.0
@@ -887,7 +890,7 @@ def _render_group(
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="12.50" ry="12.50" '
-            f'fill="none" stroke="{_esc(mito_stroke)}" stroke-width="0.72"/>'
+            f'fill="none" stroke="{_esc(mito_stroke)}" stroke-width="{g_sw_72}"/>'
         )
         hdr_text_col = "#6E3A28"
         pad_txt_x = 11.0
@@ -910,7 +913,7 @@ def _render_group(
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68" stroke-dasharray="4.0,2.5"/>'
+            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="{g_sw_68}" stroke-dasharray="4.0,2.5"/>'
         )
         if stage_num > 0:
             title_w_b = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
@@ -958,7 +961,7 @@ def _render_group(
         out.append(
             f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
             f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.68"{dash_attr}/>'
+            f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="{g_sw_68}"{dash_attr}/>'
         )
         hdr_text_col = g.header_text
 
@@ -1530,7 +1533,16 @@ def render_svg(
         if getattr(g, "motif", "") == "workflow_stage" and not has_explicit_stage_prefix(g.spec.label):
             wf_stage_counter += 1
             stage_n = wf_stage_counter
-        lines.extend(_render_group(g, font_stack, group_index=idx_g, band_cy=band_cy, stage_num=stage_n))
+        lines.extend(
+            _render_group(
+                g,
+                font_stack,
+                group_index=idx_g,
+                band_cy=band_cy,
+                stage_num=stage_n,
+                group_stroke_pt=float(getattr(layout, "group_stroke_pt", 0.68) or 0.68),
+            )
+        )
     lines.append("  </g>")
 
     # Layer 3: Nodes

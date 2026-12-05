@@ -396,7 +396,12 @@ def _stem_root(word: str) -> str:
         "ments", "ment", "ness", "ical", "etic", "atic", "ions", "ion", "ing", "ied", "ies", "ed", "es", "s",
     ):
         if w.endswith(suf) and len(w) - len(suf) >= 4:
-            return w[: -len(suf)]
+            root = w[: -len(suf)]
+            # Deduplicate doubled final stop/nasal/r consonant on >=5-char stems after -ed/-ing
+            # (e.g., formatted->format, cropped->crop, trapped->trap; never strip native double-l/s/f/z like kill/fill/stall!)
+            if suf in ("ed", "ing") and len(root) >= 5 and root[-1] == root[-2] and root[-1] in "bdgmnprt":
+                root = root[:-1]
+            return root
     return w
 
 
@@ -409,6 +414,20 @@ _IRREGULAR_VERB_FAMILIES: tuple[tuple[str, ...], ...] = (
     ("catalyz", "catalyt", "catalys"),
     ("synthesiz", "synthes"),
     ("adsorb", "adsorpt"),
+    ("absorb", "absorpt"),
+    ("reduc", "reduct"),
+    ("induc", "induct"),
+    ("produc", "product"),
+    ("stabiliz", "stabilit"),
+    ("destabiliz", "instabilit", "unstable"),
+    ("heat", "thermal"),
+    ("rise", "rises", "rising", "rose", "risen"),
+    ("lose", "loses", "losing", "lost"),
+    ("break", "breaks", "breaking", "broke", "broken"),
+    ("hold", "holds", "holding", "held"),
+    ("make", "makes", "making", "made"),
+    ("keep", "keeps", "keeping", "kept"),
+    ("build", "builds", "building", "built"),
     ("cleav", "cleavage"),
     ("scaveng", "scavenging"),
     ("degrad", "degradation"),
@@ -453,14 +472,42 @@ def verb_matches_sentence(verb: str, sentence: str, lexicon: dict[str, Any]) -> 
         matched_parts: list[str] = []
         for vw in v_words:
             root = _stem_root(vw)
-            if _word_starts_in_text(vw, sn) or (len(root) >= 4 and _word_starts_in_text(root, sn)):
-                matched_parts.append(root)
+            # Safe 3-char doubled-CVC stem (e.g. mapped->map, tagged->tag, fitted->fit, capped->cap) matched ONLY as a whole word!
+            short3 = ""
+            for _s2 in ("ed", "ing"):
+                if vw.endswith(_s2) and len(vw) - len(_s2) == 4:
+                    _r4 = vw[: -len(_s2)]
+                    if _r4[-1] == _r4[-2] and _r4[-1] in "bdgmnprt":
+                        short3 = _r4[:-1]
+                        break
+            if (
+                _word_starts_in_text(vw, sn)
+                or (len(root) >= 4 and _word_starts_in_text(root, sn))
+                or (
+                    short3
+                    and re.search(
+                        rf"(?<![a-z]){re.escape(short3)}(?:s|ed|ing|{re.escape(short3[-1])}(?:ed|ing))?(?![a-z])",
+                        sn,
+                    )
+                )
+            ):
+                matched_parts.append(short3 or root)
                 continue
             found_stem = False
-            # Irregular / morphological lemma families (bind/bound, drive/drove, oxidiz/oxidat, etc.)
+            # Irregular / morphological lemma families (whole-word for <=4-char forms so 'rose' never matches 'rosette' and 'ros' never matches 'rise')
             for fam in _IRREGULAR_VERB_FAMILIES:
-                if any(vw.startswith(f) or f.startswith(vw) for f in fam):
-                    hit_f = next((f for f in fam if _word_starts_in_text(f, sn)), None)
+                if any(vw == f or (len(f) >= 4 and vw.startswith(f)) or (len(vw) >= 4 and f.startswith(vw)) for f in fam):
+                    hit_f = next(
+                        (
+                            f for f in fam
+                            if (
+                                bool(re.search(rf"(?<![a-z]){re.escape(f)}(?![a-z])", sn))
+                                if (f.isascii() and len(f) <= 4)
+                                else _word_starts_in_text(f, sn)
+                            )
+                        ),
+                        None,
+                    )
                     if hit_f:
                         matched_parts.append(hit_f)
                         found_stem = True
@@ -1494,7 +1541,9 @@ def audit_ledger_evidence(
                     "JD1", e.line_no, e.id, "fail", msg, sentence=cited_raw,
                     resolution="Set verb=\"<word>\" copied from cited sentence",
                 ))
-                jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
+                _cid_ref = f"@{found_ids[0]}" if found_ids else ""
+                _snip_c = cited_raw.replace(";", ",")[:65].strip()
+                jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r} ({_cid_ref}: \"{_snip_c}\")")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
         # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF-node double-negation & intrinsic-action guards!)
@@ -1621,7 +1670,7 @@ def audit_ledger_evidence(
                         })
                     else:
                         hint = (
-                            " (for basis=perturbation on wild-type source, set verb= to the OBSERVED change word e.g. 'promotes'/'raised'; if source node itself is a KO/inhibitor, do NOT double-invert)"
+                            " (for basis=perturbation on wild-type source, set verb= to the OBSERVED change word e.g. 'promotes'/'raised' — if source node itself is a KO/inhibitor, do NOT double-invert)"
                             if invert_loss
                             else ""
                         )
@@ -1709,7 +1758,9 @@ def audit_ledger_evidence(
                         "JD4", e.line_no, e.id, "fail", msg, sentence=cited_raw,
                         resolution="Remove negated relation or add ok=negation with why=\"...\"",
                     ))
-                    jd_fails["JD4"].append(f"L{e.line_no} {e.id}: {neg_cue!r}")
+                    _cid_ref4 = f"@{found_ids[0]}" if found_ids else ""
+                    _snip_c4 = cited_raw.replace(";", ",")[:65].strip()
+                    jd_fails["JD4"].append(f"L{e.line_no} {e.id}: {neg_cue!r} ({_cid_ref4}: \"{_snip_c4}\")")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD4: {msg}"})
 
         # JD5: Hedge word present near trigger verb when basis != hedged
@@ -1731,7 +1782,9 @@ def audit_ledger_evidence(
                     "JD5", e.line_no, e.id, "fail", msg, sentence=cited_raw,
                     resolution="Set basis=hedged (and operator ..>) or add ok=hedge with why=\"...\"",
                 ))
-                jd_fails["JD5"].append(f"L{e.line_no} {e.id}: {hedge_cue!r}")
+                _cid_ref5 = f"@{found_ids[0]}" if found_ids else ""
+                _snip_c5 = cited_raw.replace(";", ",")[:65].strip()
+                jd_fails["JD5"].append(f"L{e.line_no} {e.id}: {hedge_cue!r} ({_cid_ref5}: \"{_snip_c5}\")")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD5: {msg}"})
 
         # JD6: Perturbation cue with basis=direct, or basis=perturbation without naming what was perturbed & measured outcome
@@ -1920,12 +1973,13 @@ def audit_ledger_evidence(
         ("PR5", "paired numbers and conditions co-occur in the same source record"),
     ):
         fails = pr_fails[cid]
+        _pr_tail = f" (+{len(fails) - 8} more)" if len(fails) > 8 else ""
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "evidence_unit_lookup",
             "expected": "0 violations",
             "observed": (
                 f"{n_elems_a} elements ({n_nodes_a} nodes, {n_groups_a} groups, {n_edges_a} edges) verified, 0 violations"
-                if not fails else "; ".join(fails[:5])
+                if not fails else ("; ".join(fails[:8]) + _pr_tail)
             ),
             "verdict": "pass" if not fails else "fail",
         })
@@ -1945,10 +1999,12 @@ def audit_ledger_evidence(
         fails = jd_fails[cid]
         warns = jd_warns[cid]
         verdict = "fail" if fails else ("warn" if warns else "pass")
+        _jd_tail = f" (+{len(fails) - 8} more)" if len(fails) > 8 else ""
+        _jw_tail = f" (+{len(warns) - 6} more)" if len(warns) > 6 else ""
         obs = (
-            "; ".join(fails[:4])
+            ("; ".join(fails[:8]) + _jd_tail)
             if fails
-            else ("; ".join(warns[:4]) if warns else f"{n_edges_a} relation(s) audited, 0 unresolved conflicts")
+            else (("; ".join(warns[:6]) + _jw_tail) if warns else f"{n_edges_a} relation(s) audited, 0 unresolved conflicts")
         )
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "lexicon_judgement_check",
@@ -2029,10 +2085,43 @@ def load_evidence_units(path: Path) -> list[EvidenceUnit]:
     return out
 
 
-def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> list[tuple[float, EvidenceUnit]]:
+def find_units(
+    units: list[EvidenceUnit],
+    terms: list[str],
+    limit: int = 15,
+    kind_filter: Optional[str] = None,
+) -> list[tuple[float, EvidenceUnit]]:
+    # Direct unit-ID lookup (e.g. `fig.py find A:p3.s12` or `@A:p3.s12`) returns exact unit + +/-1 neighbors!
+    if len(terms) == 1:
+        raw_q = terms[0].strip().lstrip("@")
+        if re.match(r"^[A-Za-z0-9_]+:(?:p\d+\.s\d+|r\d+(?:\.[^.\s]+)?|#\S+|/\S+)$", raw_q):
+            for idx_u, u in enumerate(units):
+                if u.id == raw_q:
+                    res_ctx: list[tuple[float, EvidenceUnit]] = [(100.0, u)]
+                    for off_i in (-1, 1):
+                        nb_i = idx_u + off_i
+                        if 0 <= nb_i < len(units) and units[nb_i].source_file == u.source_file:
+                            res_ctx.append((80.0, units[nb_i]))
+                    return res_ctx
+
+    pool = units
+    if kind_filter:
+        kf = kind_filter.strip().lower()
+        if kf == "caption":
+            pool = [u for u in units if u.is_caption]
+        elif kf == "table":
+            pool = [u for u in units if u.kind in ("table", "table_cell")]
+        elif kf == "svg":
+            pool = [u for u in units if u.kind == "svg" or u.id.startswith("S:")]
+        elif kf == "perturbation":
+            _pert_re_f = re.compile(r"\b(?:knockout|knockdown|deletion|depletion|inhibitor|overexpression|mutant|deficient|silencing|sirna|shrna|ko|kd|crispr)\b|敲除|敲低|缺失|抑制剂|过表达", re.IGNORECASE)
+            pool = [u for u in units if _pert_re_f.search(u.text)]
+        else:
+            pool = [u for u in units if u.kind.lower() == kf]
+
     norm_terms = [normalize_text(t) for t in terms if t.strip()]
     if not norm_terms:
-        return []
+        return [(10.0, u) for u in pool[:limit]] if kind_filter else []
 
     def _run_score(qterms: list[str]) -> list[tuple[float, int, str, EvidenceUnit]]:
         num_res: dict[str, re.Pattern[str]] = {
@@ -2043,7 +2132,7 @@ def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> 
         out: list[tuple[float, int, str, EvidenceUnit]] = []
         matched_rows: set[str] = set()
         cell_candidates: list[tuple[float, int, str, EvidenceUnit]] = []
-        for u in units:
+        for u in pool:
             un = normalize_text(u.text)
             ch = _COMPACT_RE.sub("", un)
             hits = 0
@@ -2078,11 +2167,11 @@ def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> 
         return out
 
     scored = _run_score(norm_terms)
-    # Auto-split a single long quoted multi-word query (>= 4 words) when exact phrase yields 0 hits
+    # Auto-split a single quoted multi-word query (>= 2 words) when exact phrase yields 0 hits
     if not scored and len(norm_terms) == 1:
         raw_words = [w.strip(",.;:()[]{}\"'") for w in norm_terms[0].split()]
         words = [w for w in raw_words if len(w) >= 2 and w not in _FIND_STOPWORDS]
-        if len(raw_words) >= 4:
+        if len(raw_words) >= 2:
             if not words:
                 words = [w for w in raw_words if len(w) >= 2]
             if len(words) >= 2:

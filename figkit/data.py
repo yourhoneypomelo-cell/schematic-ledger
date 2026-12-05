@@ -264,10 +264,15 @@ def _parse_xlsx_sheet_sparse(
         chosen_name, chosen_target = sheet_targets[0]
         if sheet_name:
             sl = sheet_name.strip().lower()
+            matched_sh = False
             for sname, tgt in sheet_targets:
                 if sname.lower() == sl:
                     chosen_name, chosen_target = sname, tgt
+                    matched_sh = True
                     break
+            if not matched_sh:
+                avail = [sn for sn, _ in sheet_targets]
+                raise ValueError(f"Sheet {sheet_name!r} not found in {path.name}; available sheets: {avail}")
 
         ws_root = ET.fromstring(zf.read(chosen_target))
         merge_ranges: list[tuple[int, int, int, int]] = []
@@ -339,8 +344,11 @@ def _is_error_header_text(text: str) -> bool:
     if not s:
         return False
     return bool(
-        _ERR_COL_HINT_RE.search(s)
-        or re.search(r"(?:standard\s+deviation|std\.?\s*dev\.?|std\.?\s*err\.?|error\s*bar)", s, re.IGNORECASE)
+        _is_pure_err_col(s)
+        or (
+            not re.search(r"[A-Za-z0-9\u4e00-\u9fff]\s*(?:±|\+/-)\s*(?:sd|sem|se|std|err|ci)\b", s, re.IGNORECASE)
+            and re.search(r"(?:standard\s+deviation|std\.?\s*dev\.?|std\.?\s*err\.?|error\s*bar)", s, re.IGNORECASE)
+        )
     )
 
 
@@ -534,6 +542,15 @@ def _build_block_from_sparse(
         col_letters[cname] = letter
         col_by_idx[c] = cname
 
+    # Propagate vertical <mergeCells> in data rows (strictly below header_rno) down to empty merged cells
+    v_merges: list[tuple[int, int, int, str]] = []
+    if merges:
+        for mr1, mr2, mc1, mc2 in merges:
+            if mr2 > mr1 and mc1 == mc2 and c_start <= mc1 <= c_end and mr1 > header_rno:
+                top_val = sparse.get(mr1, {}).get(mc1, "").strip()
+                if top_val:
+                    v_merges.append((mr1, mr2, mc1, top_val))
+
     rows: list[dict[str, str]] = []
     cell_refs: list[dict[str, str]] = []
     for seq_i, (rno, sub) in enumerate(block_rows[hdr_pos + 1 :], 1):
@@ -543,6 +560,11 @@ def _build_block_from_sparse(
         for c in cols_in_block:
             cname = col_by_idx[c]
             val = sub.get(c, "").strip()
+            if not val and v_merges:
+                for mr1, mr2, mc, top_val in v_merges:
+                    if mc == c and mr1 < rno <= mr2:
+                        val = top_val
+                        break
             row_d[cname] = val
             ref_d[cname] = f"{_idx_to_col_ref(c)}{rno}"
             if val:
@@ -792,11 +814,49 @@ def load_table(
 
     delimiter = "\t" if suffix == ".tsv" else ","
     if suffix == ".csv":
-        first_line = next((ln for ln in raw.splitlines() if ln.strip()), "")
-        if "," not in first_line and ";" in first_line:
+        # Majority vote on unquoted `,` vs `;` across first 8 non-empty lines (so one semicolon banner never overrides comma rows!)
+        sample_lines = [ln for ln in raw.splitlines() if ln.strip()][:8]
+        def _count_unquoted(ln: str, ch: str) -> int:
+            in_q = False
+            cnt = 0
+            for c_ch in ln:
+                if c_ch == '"':
+                    in_q = not in_q
+                elif not in_q and c_ch == ch:
+                    cnt += 1
+            return cnt
+        c_votes = 0
+        s_votes = 0
+        for ln_s in sample_lines:
+            cu = _count_unquoted(ln_s, ",")
+            su = _count_unquoted(ln_s, ";")
+            if su > 0 and su > cu:
+                s_votes += 1
+            elif cu > 0 and cu >= su:
+                c_votes += 1
+        if s_votes > c_votes:
             delimiter = ";"
-    reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)
-    raw_hdr = next(reader, None) or []
+    all_csv_rows = list(csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter))
+    # Skip leading blank rows and leading single-cell banner lines in col 0 (NEVER skip pandas/R ",Mean" where col 0 is blank!)
+    hdr_idx_csv = 0
+    while hdr_idx_csv < len(all_csv_rows) and not any(str(c or "").strip() for c in all_csv_rows[hdr_idx_csv]):
+        hdr_idx_csv += 1
+    while hdr_idx_csv + 1 < len(all_csv_rows) and hdr_idx_csv < 5:
+        cur_row_c = all_csv_rows[hdr_idx_csv]
+        non_empty_c = [str(c or "").strip() for c in cur_row_c if str(c or "").strip()]
+        col0_val = str(cur_row_c[0] or "").strip() if cur_row_c else ""
+        is_single_col0_banner = (len(non_empty_c) == 1 and bool(col0_val))
+        if not is_single_col0_banner:
+            break
+        has_real_hdr_ahead = any(
+            len([str(c or "").strip() for c in all_csv_rows[ci] if str(c or "").strip()]) >= 2
+            for ci in range(hdr_idx_csv + 1, min(len(all_csv_rows), hdr_idx_csv + 5))
+        )
+        if not has_real_hdr_ahead:
+            break
+        hdr_idx_csv += 1
+    raw_hdr = all_csv_rows[hdr_idx_csv] if hdr_idx_csv < len(all_csv_rows) else []
+    data_csv_rows = all_csv_rows[hdr_idx_csv + 1 :] if hdr_idx_csv < len(all_csv_rows) else []
     hdr_stripped = [str(c or "").strip() for c in raw_hdr]
     hdr_counts: dict[str, int] = {}
     for hc in hdr_stripped:
@@ -817,7 +877,7 @@ def load_table(
         cols.append(cname)
         col_letters[cname] = cref
     rows = []
-    for r_idx, raw_vals in enumerate(reader, 1):
+    for r_idx, raw_vals in enumerate(data_csv_rows, 1):
         row = {"_row_idx": str(r_idx)}
         for c_i, cname in enumerate(cols):
             row[cname] = str(raw_vals[c_i]).strip() if c_i < len(raw_vals) and raw_vals[c_i] is not None else ""
@@ -876,8 +936,8 @@ def _parse_float(val: str) -> Optional[float]:
     s = str(val).strip().replace(",", "").replace("−", "-").replace("–", "-")
     if not s:
         return None
-    # Strip trailing percentage sign ("91.6%" -> "91.6") and extract leading mean from "91.6 ± 1.2" / "-135 +/- -9.5"
-    m_pm = re.match(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:±|\+/-)\s*[+-]?\d", s)
+    # Strip trailing percentage sign ("91.6%" -> "91.6") and extract leading mean from "91.6 ± 1.2" / "42.3% ± 1.5%" / "42.3 +- 1.5"
+    m_pm = re.match(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*%?\s*(?:±|\+/-|\+-)\s*[+-]?\d", s)
     if m_pm:
         s = m_pm.group(1)
     elif s.endswith("%"):
@@ -1855,7 +1915,12 @@ def render_data_panel_svg(
     pspec = placed_panel.spec
     r = placed_panel.rect
     letter = placed_panel.letter
-    font_stack = _font_stack(font_family)
+    _p_cjk_blob = " ".join(
+        [pspec.title or "", pspec.xlabel or "", pspec.ylabel or "", data_spec.legend or "", placed_panel.title or ""]
+        + list(table.columns)
+        + [str(v) for rw in table.rows[:24] for v in rw.values()]
+    )
+    font_stack = _font_stack(font_family, has_cjk=bool(re.search(r"[\u4e00-\u9fff]", _p_cjk_blob)))
     chart = pspec.chart.lower()
     is_log = (pspec.scale.lower() == "log")
 
@@ -2321,16 +2386,25 @@ def render_data_panel_svg(
         )
         out.append("      </g>")
     if x_axis_label:
+        xl_font = axis_font
+        xl_lines = [x_axis_label]
+        xl_max_w = max(55.0, plot_w * 1.06)
+        xl_w_est = measure_text_pt(re.sub(r"[_^]\{([^}]*)\}", r"\1", x_axis_label), xl_font, bold=True)
+        if xl_w_est > xl_max_w:
+            xl_font = max(6.4, axis_font * (xl_max_w / xl_w_est))
+            if measure_text_pt(re.sub(r"[_^]\{([^}]*)\}", r"\1", x_axis_label), xl_font, bold=True) > xl_max_w * 1.04:
+                xl_lines = _wrap_chart_lines(x_axis_label, xl_max_w, xl_font, bold=True, max_lines=2)
+        xl_y = r.y2 - (9.5 if len(xl_lines) > 1 else 4.5)
         out.append(
             "      "
             + _render_multiline_text(
                 f"xlabel-{letter}",
-                [x_axis_label],
+                xl_lines,
                 0.5 * (plot_x1 + plot_x2),
-                r.y2 - 4.5,
-                9.0,
+                xl_y,
+                8.2,
                 font_stack,
-                axis_font,
+                xl_font,
                 "#111827",
                 anchor="middle",
                 all_bold=True,
@@ -3524,6 +3598,20 @@ _ERR_COL_HINT_RE = re.compile(
 )
 
 
+def _is_pure_err_col(col_name: str) -> bool:
+    """True for dedicated error-bar columns; False for combined value columns like 'Mean ± SD (%)' or '均值 ± 标准差'."""
+    s = (col_name or "").strip()
+    if not s:
+        return False
+    if re.search(
+        r"[A-Za-z0-9\u4e00-\u9fff%)）]\s*(?:±|\+/-|\+-)\s*(?:sd|sem|se|std\.?\s*dev\.?|std\.?\s*err\.?|standard\s+dev(?:iation)?|standard\s+err(?:or)?|err(?:or)?|(?:95%\s*)?ci|标准差|误差)",
+        s,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(_ERR_COL_HINT_RE.search(s))
+
+
 _CJK_ERR_STRIP_RE = re.compile(r"(?:标准差|误差棒|误差|均值|平均|比值|数值|值)+$")
 _GROUP_PREFIX_WORDS = {"group", "sample", "series", "site", "panel", "tier", "type", "phase", "cat", "condition", "cluster", "cohort", "strain", "arm", "set", "batch", "catalyst"}
 
@@ -3584,7 +3672,7 @@ def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Opt
 
     y_toks = _col_qualifiers(y_col)
     e_toks = _col_qualifiers(err_col)
-    err_like_cols = [c for c in cols if c != y_col and _ERR_COL_HINT_RE.search(c)]
+    err_like_cols = [c for c in cols if c != y_col and _is_pure_err_col(c)]
     if err_col not in err_like_cols:
         err_like_cols.append(err_col)
 
@@ -3610,7 +3698,7 @@ def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Opt
     # false-triggering when y_col and err_col already share a genuine exact/high qualifier overlap (D25-13).
     if e_toks and score_self[0] == 0:
         for other_c in cols:
-            if other_c in (y_col, err_col) or _ERR_COL_HINT_RE.search(other_c):
+            if other_c in (y_col, err_col) or _is_pure_err_col(other_c):
                 continue
             if table.rows and not _col_has_numeric_data(other_c, table):
                 continue
@@ -4164,7 +4252,7 @@ def resolve_data_edit_request(
                         break
         # Explicit column mention (case-insensitive, prefer plotted y_cols first, then non-error columns)
         col_hit: Optional[str] = None
-        for col_pool in (ycs, [c for c in bp.table.columns if c != xc and not _ERR_COL_HINT_RE.search(c)]):
+        for col_pool in (ycs, [c for c in bp.table.columns if c != xc and not _is_pure_err_col(c)]):
             for cname in sorted(col_pool, key=lambda s: (-len(s), s)):
                 if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", er_str, flags=re.IGNORECASE):
                     col_hit = cname
@@ -4521,7 +4609,7 @@ def resolve_data_edit_request(
         "candidate_targets": [],
         "clauses": clauses_out,
         "raw_text": er_str,
-        "error": f"data edit_request {er_str!r} did not resolve to any exact row key in {row_keys}",
+        "error": f"unresolved row_key (valid={row_keys[:8]}) for {er_str[:70]!r}",
     }
 
 

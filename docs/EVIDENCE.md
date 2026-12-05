@@ -44,6 +44,32 @@ All measurements documented here were collected locally on synthetic and open-ac
 | **Byte-preserving SVG patch** | Real Inkscape SVG (`Signal_transduction_pathways.svg`, 5 edits, 6 protected IDs) | 100% of bytes outside edited spans identical; wrong `old=` & protected ID edits refused |
 | **Route degradation (Gate F)** | Progressive disable: Chromium -> PyMuPDF -> matplotlib -> stdlib fallback -> none | Valid `result.json` at every stage; `not_run` reported honestly when export absent |
 
+## Local Ablation: Unassisted Baseline vs. `schematic-ledger`
+
+All measurements below are **local engineering checks** recorded during development under identical model settings on real open-access scientific papers, publisher Source Data tables, and third-party SVGs (never platform evaluation grades):
+
+| Dimension (Local Dev Benchmark) | Unassisted Baseline (No Skill, 2 Cases) | With `schematic-ledger` (9 Runs Across 3 Cases) | Measured Local Shift |
+| --- | --- | --- | --- |
+| Model requests per case (64-request budget) | 85–91 requests (0/2 within budget) | Median 35 requests (8/9 within 64; max 67 pre-tuning) | ~59% fewer requests; survives 64-request cap |
+| Wall-clock time per case | 687–755 s (1/2 incomplete on stop) | 163–490 s (9/9 completed) | -35% to -60% latency |
+| Evidence retrieval recall (5 open-access cases, 45-unit cap) | 0.657 (naive top-K) | 0.800 (stratified) -> 0.900 (with caption-block & window expansion) | +0.243 recall |
+| Ledger syntax experiment (same model, 4 arms) | JSON blank: 0.737 F1, 132.4 s, 6,921 B | Line starter (`ledger.txt`): 0.889 F1, 76.0 s, 2,437 B, 0/3 distractors | +0.152 F1, 1.74x faster, 65% smaller |
+| Scientific / visual / audit defects per run | 9–12 counted defects (broken `<marker>` T-bars, clipped legend, misread subtitle, 0/2 `before_after.png`, 0/2 `REPORT.md`, 0/2 self-check) | 0 out-of-material/condition-swap fails (`PR2`-`PR5`), 0 live-disk/width/orphan fails, 100% byte-preserving SVG edits, 20/20 self-check | Eliminates silent `complete` false passes |
+| Cross-run stability (rendered SVG Jaccard) | Unmeasured (ad-hoc scripts per run) | 0.926 on molecular mechanism; 0.794 on SVG patch; 1.000 SVG edit recall | Deterministic byte-identical SVG output |
+
+Honest local limits observed in development:
+- On data-heavy multi-panel figures with sparse mechanism prose, diagram-only relation recall lagged table-driven panels (0.400 vs. 1.000 table-mark fidelity) until figure-caption and source-page visual inspection were added.
+- Dense graphs above ~30 nodes still benefit from explicit `at=row,col` layout hints; unhinted auto-layout may produce advisory edge crossings (`LY4=warn`).
+
+## Scope & Boundary Matrix
+
+| Capability Area | Supported & Verified Automatically | Explicit Boundary / Honest Handling |
+| --- | --- | --- |
+| Editable vector generation | Layered Inkscape-compatible SVG (`workflow`, `structure`, `mechanism`, `concept`), 24 vector icons, chemical sub/superscripts, explicit arrowheads | No arbitrary 3D molecular surface rendering or freehand hand-drawn illustration meshes |
+| Data-bound scientific charts | 6 chart types (`bar`, `line`, `hbar`, `scatter` + optional OLS `fit=linear`, `heatmap`, `box`), linear & `scale=log`, paired error bars, `DT1`-`DT7` | No unauthorized statistical tests, smoothing, or imputation; plots source cells verbatim |
+| Provided-SVG editing | Raw-byte span-level `set`/`style`/`attr`/`move`/`reattach`/`swap-marker`/`rebar`/`hide`/`remove`, protected IDs, differential `VE5`/`VE6`, `before_after.png` | Raster-only inputs are never falsely claimed as original-vector edits (`rebuilt_from_raster=true` + human confirmation) |
+| Export & color | Chromium -> PyMuPDF -> `svg_tools` -> matplotlib -> stdlib ladder; 300+ DPI PNG, TrueType vector PDF, same-source TIFF/EPS | RGB only; CMYK prepress separation is out of scope and flagged (`EX6=warn` + `human_confirmation`) |
+
 ## Comparison Protocol (With vs. Without Skill)
 
 When evaluating agent runs with and without `schematic-ledger` on the same benchmark cases:

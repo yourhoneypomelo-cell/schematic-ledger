@@ -149,7 +149,7 @@ def _idx_to_col_ref(idx: int) -> str:
 
 
 def _clean_xlsx_num_str(raw_val: str) -> str:
-    """Normalize IEEE-754 float jitter in raw Excel XML values (e.g. 1.2300000000000002 -> 1.23)."""
+    """Normalize IEEE-754 float jitter in raw Excel XML values (e.g. 1.2300000000000002 -> 1.23, 1.0000000000000001E-5 -> 1e-5)."""
     s = raw_val.strip()
     if not s:
         return ""
@@ -157,16 +157,46 @@ def _clean_xlsx_num_str(raw_val: str) -> str:
         return s[:-2]
     try:
         fv = float(s)
-        if not (math.isnan(fv) or math.isinf(fv)):
-            if abs(fv - round(fv)) < 1e-11 and abs(fv) < 1e12 and ("e" not in s.lower()):
+        if math.isfinite(fv):
+            if fv == 0.0:
+                return "0"
+            av = abs(fv)
+            has_exp = ("e" in s.lower())
+            if abs(fv - round(fv)) < 1e-11 and av < 1e12 and not has_exp:
                 return str(int(round(fv)))
             cleaned = f"{fv:.12g}"
+            if has_exp:
+                # Render human-readable decimals for moderate scientific values (e.g. 1E-4 -> 0.0001)
+                if 1e-4 <= av < 1e6:
+                    dec = f"{fv:.10f}".rstrip("0").rstrip(".")
+                    if dec and dec != "-0":
+                        return dec
+                # Compact scientific exponent without leading zeros (e.g. 1.0000000000000001E-5 -> 1e-5)
+                if "e" in cleaned.lower():
+                    mant, exp_p = cleaned.lower().split("e", 1)
+                    return f"{mant}e{int(exp_p)}"
+                return cleaned
             # Keep original string if exponent format would obscure a clean decimal
             if "e" not in cleaned.lower() and len(cleaned) < len(s):
                 return cleaned
     except ValueError:
         pass
     return s
+
+
+def _num_keys_equal(a: str, b: str) -> bool:
+    """Compare two table row keys for exact string or IEEE-754 numeric equivalence (e.g. '1E-4' == '0.0001')."""
+    sa = (a or "").strip()
+    sb = (b or "").strip()
+    if sa == sb:
+        return True
+    if not sa or not sb:
+        return False
+    fa = _parse_float(sa)
+    fb = _parse_float(sb)
+    if fa is None or fb is None or not (math.isfinite(fa) and math.isfinite(fb)):
+        return False
+    return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-15)
 
 
 def _parse_xlsx_sheet_sparse(
@@ -670,7 +700,8 @@ def load_table(
         if parsed_rng is not None:
             c1, c2, r1, r2 = parsed_rng
             actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_clean)
-            blk = _build_block_from_sparse(actual_sheet, sparse, c1, c2, row_min=r1, row_max=r2)
+            merges_rng = _LAST_XLSX_MERGES.get((str(path), actual_sheet), [])
+            blk = _build_block_from_sparse(actual_sheet, sparse, c1, c2, row_min=r1, row_max=r2, merges=merges_rng)
             if blk is None:
                 return TableData(data_id=data_id, path=path, columns=[], rows=[], sheet_name=actual_sheet, col_range=cols_clean)
             return TableData(
@@ -764,18 +795,42 @@ def load_table(
         first_line = next((ln for ln in raw.splitlines() if ln.strip()), "")
         if "," not in first_line and ";" in first_line:
             delimiter = ";"
-    reader = csv.DictReader(io.StringIO(raw, newline=""), delimiter=delimiter)
-    cols = [c.strip() for c in (reader.fieldnames or []) if c is not None]
+    reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)
+    raw_hdr = next(reader, None) or []
+    hdr_stripped = [str(c or "").strip() for c in raw_hdr]
+    hdr_counts: dict[str, int] = {}
+    for hc in hdr_stripped:
+        if hc:
+            hdr_counts[hc] = hdr_counts.get(hc, 0) + 1
+    cols = []
+    col_letters: dict[str, str] = {}
+    blank_hdr_cols: set[str] = set()
+    for c_i, hc in enumerate(hdr_stripped):
+        cref = _idx_to_col_ref(c_i)
+        if not hc:
+            cname = f"col_{cref}"
+            blank_hdr_cols.add(cname)
+        elif hdr_counts.get(hc, 0) > 1:
+            cname = f"{hc} ({cref})"
+        else:
+            cname = hc
+        cols.append(cname)
+        col_letters[cname] = cref
     rows = []
-    for r_idx, raw_row in enumerate(reader, 1):
+    for r_idx, raw_vals in enumerate(reader, 1):
         row = {"_row_idx": str(r_idx)}
-        for k, v in raw_row.items():
-            if k is None:
-                continue
-            row[k.strip()] = (v or "").strip()
+        for c_i, cname in enumerate(cols):
+            row[cname] = str(raw_vals[c_i]).strip() if c_i < len(raw_vals) and raw_vals[c_i] is not None else ""
         if any(row.get(c, "") for c in cols):
             rows.append(row)
-    return TableData(data_id=data_id, path=path, columns=cols, rows=rows)
+    return TableData(
+        data_id=data_id,
+        path=path,
+        columns=cols,
+        rows=rows,
+        col_letters=col_letters,
+        blank_header_cols=blank_hdr_cols,
+    )
 
 
 def _extra_hex_color(idx: int) -> str:
@@ -892,6 +947,8 @@ def _uniform_decimal_places(vals: list[float]) -> Optional[int]:
     """Return consistent decimal places (1 or 2) when numeric X ticks have fractional steps like 0.05."""
     if len(vals) < 2:
         return None
+    if any(0.0 < abs(v) < 1e-3 for v in vals):
+        return None
     max_dec = 0
     for v in vals:
         s = f"{v:.4f}".rstrip("0").rstrip(".")
@@ -902,12 +959,33 @@ def _uniform_decimal_places(vals: list[float]) -> Optional[int]:
     return None
 
 
+def _format_pow10_x_ticks(keys: list[str]) -> Optional[list[str]]:
+    """If >=3 strictly positive numeric keys span >=2.5 decades and are exact powers of 10, format as 10^{k}."""
+    if len(keys) < 3:
+        return None
+    exps: list[int] = []
+    pos_vs: list[float] = []
+    for k in keys:
+        fv = _parse_float(k)
+        if fv is None or not math.isfinite(fv) or fv <= 0.0:
+            return None
+        lv = math.log10(fv)
+        ex = round(lv)
+        if abs(lv - ex) > 1e-4:
+            return None
+        exps.append(ex)
+        pos_vs.append(fv)
+    if max(pos_vs) / min(pos_vs) < 300.0:
+        return None
+    return [f"10^{{{f'−{abs(e)}' if e < 0 else str(e)}}}" for e in exps]
+
+
 def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, list[float]]:
     """Compute decade-aligned positive log10 axis bounds and major ticks (10^k) with clean bottom/top breathing room."""
     lo_pos = max(lo_val, 1e-12)
     hi_pos = max(hi_val, lo_pos * 1.1)
     e_lo = math.floor(math.log10(lo_pos * 0.72))
-    e_hi = math.ceil(math.log10(hi_pos * 1.25))
+    e_hi = math.ceil(math.log10(hi_pos * 1.55))
     if e_hi <= e_lo:
         e_hi = e_lo + 1
     ticks = [10.0 ** e for e in range(e_lo, e_hi + 1)]
@@ -915,6 +993,8 @@ def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, l
 
 
 def _format_num(v: float) -> str:
+    if not math.isfinite(v):
+        return str(v)
     if v == 0.0 or abs(v) < 1e-15:
         return "0"
     av = abs(v)
@@ -1857,7 +1937,7 @@ def render_data_panel_svg(
             ]
         )
         cmap = color_map if color_map is not None else build_color_map(bar_cats)
-        if chart == "bar" and not data_spec.legend.strip() and bar_cats and all(_parse_float(c) is not None for c in bar_cats):
+        if chart == "bar" and bar_cats and all(_parse_float(c) is not None for c in bar_cats):
             categories = []
         else:
             categories = bar_cats
@@ -1908,7 +1988,8 @@ def render_data_panel_svg(
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
     if is_log and any(v > 0 for v in all_vals):
-        pos_lo = min(v for v in all_vals if v > 0)
+        pos_lo_cands = [v for v in all_lo if v > 0] or [v for v in all_vals if v > 0]
+        pos_lo = min(pos_lo_cands)
         pos_hi = max(all_hi)
         y_min, y_max, ticks = _nice_log_axis_bounds(pos_lo, pos_hi)
     elif (
@@ -1960,18 +2041,22 @@ def render_data_panel_svg(
     pad_top = 22.0 + title_extra_main + legend_h
     # Pre-check category X-tick wrapping/tilt for bar/box so colliding category ticks never overlap (VE5)
     cat_xtick_wrapped: list[list[str]] = []
+    cat_xtick_disp: list[str] = []
     cat_xtick_tilt = False
     pad_bottom = 32.0
     if chart in ("bar", "box") and table.rows:
         est_pw = max(40.0, (r.x2 - pad_right) - (r.x + pad_left))
-        cat_keys_chk = (
+        raw_cat_keys = (
             list(box_groups_order)
             if (chart == "box" and box_rep_mode)
-            else [_minus_typographic(row.get(x_col, f"r{i + 1}")) for i, row in enumerate(table.rows)]
+            else [row.get(x_col, f"r{i + 1}") for i, row in enumerate(table.rows)]
         )
+        pow10_bar = _format_pow10_x_ticks(raw_cat_keys)
+        cat_keys_chk = pow10_bar if pow10_bar is not None else [_minus_typographic(ck) for ck in raw_cat_keys]
+        cat_xtick_disp = list(cat_keys_chk)
         est_slot = est_pw / max(1, len(cat_keys_chk))
         cat_xtick_wrapped = [
-            _wrap_chart_lines(ck, max(18.0, est_slot * 0.92), tick_font, bold=True, max_lines=2)
+            [ck] if pow10_bar is not None else _wrap_chart_lines(ck, max(18.0, est_slot * 0.92), tick_font, bold=True, max_lines=2)
             for ck in cat_keys_chk
         ]
         max_cat_xlines = max((len(ls) for ls in cat_xtick_wrapped), default=1)
@@ -2166,7 +2251,7 @@ def render_data_panel_svg(
                     out.append(
                         f'      <line id="mtick-y-{_esc(letter)}-{m_idx}" class="log-minor-tick" '
                         f'x1="{_f(plot_x1 - 1.55)}" y1="{_f(mty)}" x2="{_f(plot_x1)}" y2="{_f(mty)}" '
-                        f'stroke="#475569" stroke-width="0.52"/>'
+                        f'stroke="#475569" stroke-width="0.58"/>'
                     )
                     m_idx += 1
 
@@ -2236,27 +2321,29 @@ def render_data_panel_svg(
     if chart == "bar" and n_rows > 0:
         n_series = max(1, len(y_cols))
         slot_w = plot_w / n_rows
-        group_w = slot_w * 0.60
+        group_w = slot_w * (0.72 if n_series >= 2 else 0.60)
         bar_w = min(40.0, group_w / n_series)
         zero_y = y_to_pt(max(y_min, 0.0))
+        placed_val_boxes: list[tuple[float, float, float, float]] = []
 
         for r_i, row in enumerate(table.rows):
             row_idx = row.get("_row_idx", str(r_i + 1))
             key_val = row.get(x_col, f"r{row_idx}")
+            disp_key_b = cat_xtick_disp[r_i] if r_i < len(cat_xtick_disp) else _minus_typographic(key_val)
             slot_cx = plot_x1 + (r_i + 0.5) * slot_w
 
             out.append(
                 f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
                 f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 2.6)}" stroke="#111827" stroke-width="0.60"/>'
             )
-            xl_lines_b = cat_xtick_wrapped[r_i] if r_i < len(cat_xtick_wrapped) else [_minus_typographic(key_val)]
+            xl_lines_b = cat_xtick_wrapped[r_i] if r_i < len(cat_xtick_wrapped) else [disp_key_b]
             if cat_xtick_tilt:
                 out.append(f'      <g transform="rotate(-28 {_f(slot_cx)} {_f(plot_y2 + 9.5)})">')
                 out.append(
                     "        "
                     + _render_multiline_text(
                         f"xtick-lbl-{letter}-{r_i}",
-                        [_minus_typographic(key_val)],
+                        [disp_key_b],
                         slot_cx,
                         plot_y2 + 9.5,
                         8.2,
@@ -2324,30 +2411,53 @@ def render_data_panel_svg(
                     )
                     out.append(
                         f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.65"/>'
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.65" stroke-linecap="square"/>'
                     )
                     out.append(
                         f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y2)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.65"/>'
+                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.65" stroke-linecap="square"/>'
                     )
                     top_label_y = min(top_label_y, eb_y1)
                     bot_label_y = max(bot_label_y, eb_y2)
 
+                val_txt = _minus_typographic(_format_num(fv))
+                val_font = 6.3
+                if n_series >= 2:
+                    est_vw = measure_text_pt(val_txt, val_font, bold=True)
+                    if est_vw > bar_w * 1.05:
+                        val_font = max(5.2, round(val_font * (bar_w * 1.05 / max(est_vw, 1.0)), 2))
+                val_cx = bx + bar_w * 0.5
+                val_hw = measure_text_pt(val_txt, val_font, bold=True) * 0.5 + 1.0
                 val_lbl_y = (
                     min(plot_y2 - 2.0, bot_label_y + 7.8)
                     if fv < 0
                     else max(plot_y1 + 6.0, top_label_y - 3.2)
                 )
+                # Prevent adjacent grouped-bar value labels from overlapping
+                for _ in range(3):
+                    vx1, vx2 = val_cx - val_hw, val_cx + val_hw
+                    vy1, vy2 = val_lbl_y - val_font, val_lbl_y + 1.2
+                    hit_vb = any(
+                        not (vx2 < ox1 or vx1 > ox2 or vy2 < oy1 or vy1 > oy2)
+                        for ox1, oy1, ox2, oy2 in placed_val_boxes
+                    )
+                    if not hit_vb:
+                        break
+                    if fv < 0:
+                        val_lbl_y = min(plot_y2 - 1.5, val_lbl_y + val_font + 1.8)
+                    else:
+                        val_lbl_y = max(plot_y1 + 5.0, val_lbl_y - (val_font + 1.8))
+                placed_val_boxes.append((val_cx - val_hw, val_lbl_y - val_font, val_cx + val_hw, val_lbl_y + 1.2))
                 out.append(
                     "      "
                     + _render_multiline_text(
                         f"val-{mark_id}",
-                        [_minus_typographic(_format_num(fv))],
-                        bx + bar_w * 0.5,
+                        [val_txt],
+                        val_cx,
                         val_lbl_y,
                         7.8,
                         font_stack,
-                        6.3,
+                        val_font,
                         "#111827",
                         anchor="middle",
                         all_bold=True,
@@ -2358,28 +2468,47 @@ def render_data_panel_svg(
     elif chart == "line" and n_rows > 0:
         x_nums = [_parse_float(row.get(x_col, "")) for row in table.rows]
         numeric_x = all(v is not None for v in x_nums)
+        raw_x_keys = [row.get(x_col, str(i + 1)) for i, row in enumerate(table.rows)]
+        pow10_line = _format_pow10_x_ticks(raw_x_keys)
+        line_log_x = False
         if numeric_x and len(set(x_nums)) > 1:
-            x_min_v = min(v for v in x_nums if v is not None)
-            x_max_v = max(v for v in x_nums if v is not None)
-            x_span = (x_max_v - x_min_v) or 1.0
+            x_vals_f = [v for v in x_nums if v is not None]
+            x_min_v = min(x_vals_f)
+            x_max_v = max(x_vals_f)
             pad_in = plot_w * 0.06
+            if len(set(x_vals_f)) >= 4 and x_min_v > 0.0 and (x_max_v / x_min_v) >= 300.0:
+                line_log_x = True
+                lx_min = math.log10(x_min_v)
+                lx_max = math.log10(x_max_v)
+                lx_span = (lx_max - lx_min) or 1.0
 
-            def x_to_pt(idx_r: int) -> float:
-                xv = x_nums[idx_r]
-                assert xv is not None
-                return plot_x1 + pad_in + ((xv - x_min_v) / x_span) * (plot_w - 2.0 * pad_in)
+                def x_to_pt(idx_r: int) -> float:
+                    xv = x_nums[idx_r]
+                    assert xv is not None
+                    return plot_x1 + pad_in + ((math.log10(xv) - lx_min) / lx_span) * (plot_w - 2.0 * pad_in)
+            else:
+                x_span = (x_max_v - x_min_v) or 1.0
+
+                def x_to_pt(idx_r: int) -> float:
+                    xv = x_nums[idx_r]
+                    assert xv is not None
+                    return plot_x1 + pad_in + ((xv - x_min_v) / x_span) * (plot_w - 2.0 * pad_in)
         else:
             def x_to_pt(idx_r: int) -> float:
                 return plot_x1 + ((idx_r + 0.5) / max(1, n_rows)) * plot_w
 
         tick_step = max(1, math.ceil(n_rows / 10)) if n_rows > 12 else 1
-        uni_dec = _uniform_decimal_places([v for v in x_nums if v is not None]) if numeric_x else None
+        uni_dec = _uniform_decimal_places([v for v in x_nums if v is not None]) if (numeric_x and not line_log_x) else None
         for r_i, row in enumerate(table.rows):
             if tick_step > 1 and (r_i % tick_step != 0) and (r_i != n_rows - 1):
                 continue
             px = x_to_pt(r_i)
             key_val = row.get(x_col, str(r_i + 1))
-            if uni_dec is not None and x_nums[r_i] is not None:
+            if pow10_line is not None and r_i < len(pow10_line):
+                disp_x = pow10_line[r_i]
+            elif line_log_x and x_nums[r_i] is not None:
+                disp_x = _minus_typographic(_format_num(x_nums[r_i]))
+            elif uni_dec is not None and x_nums[r_i] is not None:
                 disp_x = _minus_typographic(f"{x_nums[r_i]:.{uni_dec}f}")
             else:
                 disp_x = _minus_typographic(key_val)
@@ -2752,9 +2881,24 @@ def build_data_content_map_entries(
     bound_panels: list[BoundPanel],
     *,
     version: str = "v1",
-    export_checks: Optional[dict[str, str]] = None,
+    export_checks: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Build traceable content_map entries for every plotted bar/point mark AND error bar with exact table row/col/cell provenance."""
+    def _ec_for(elem_id: str, panel_ltr: str) -> dict[str, Any]:
+        if not isinstance(export_checks, dict) or not export_checks:
+            return {}
+        hit = export_checks.get(elem_id) or export_checks.get(f"panel-{panel_ltr}")
+        if isinstance(hit, dict):
+            return dict(hit)
+        # Flat boolean/status dict fallback (legacy callers passing {"svg": True, ...})
+        if all(not isinstance(v, dict) for v in export_checks.values()):
+            return dict(export_checks)
+        # Infer aggregate panel export status from first element dict (all formats share canvas export)
+        sample = next((v for v in export_checks.values() if isinstance(v, dict) and v), None)
+        if sample:
+            return {k: (True if k == "svg" else v) for k, v in sample.items()}
+        return {}
+
     entries: list[dict[str, Any]] = []
     for bp in bound_panels or []:
         tbl = bp.table
@@ -2818,8 +2962,7 @@ def build_data_content_map_entries(
                         }
                         if sheet:
                             m_entry["sheet"] = sheet
-                        if export_checks:
-                            m_entry["export_checks"] = dict(export_checks)
+                        m_entry["export_check"] = _ec_for(mark_id, ltr)
                         entries.append(m_entry)
                 continue
 
@@ -2871,13 +3014,13 @@ def build_data_content_map_entries(
                     m_entry["err_value"] = err_str
                     if err_cell:
                         m_entry["err_cell"] = err_cell
-                if export_checks:
-                    m_entry["export_checks"] = dict(export_checks)
+                m_entry["export_check"] = _ec_for(mark_id, ltr)
                 entries.append(m_entry)
 
                 if ec and err_val is not None and err_val > 0 and chart_l != "heatmap":
+                    eb_id = f"err-{mark_id}"
                     eb_entry: dict[str, Any] = {
-                        "id": f"err-{mark_id}",
+                        "id": eb_id,
                         "kind": "error_bar",
                         "panel": ltr,
                         "label": f"{key_val} error bar ({ec}=±{err_str})",
@@ -2896,8 +3039,7 @@ def build_data_content_map_entries(
                         eb_entry["sheet"] = sheet
                     if err_cell:
                         eb_entry["err_cell"] = err_cell
-                    if export_checks:
-                        eb_entry["export_checks"] = dict(export_checks)
+                    eb_entry["export_check"] = _ec_for(eb_id, ltr)
                     entries.append(eb_entry)
     return entries
 
@@ -3337,10 +3479,10 @@ _COL_GENERIC_TOKS = {
 # Match explicit error terms case-insensitively with ()/space/underscore/hyphen boundaries, while requiring
 # uppercase SD/SE/CI after hyphens so chemical formulas like "Fe-Se" never false-match "-Se"!
 _ERR_COL_HINT_RE = re.compile(
-    r"(?:(?i:(?:^|[_\-\s/()])(?:err|error|std|stdev|sem|unc|uncertainty)(?:$|[_\-\s/()\d]))"
-    r"|(?:^|[_\-\s/()])(?:SD|SE|CI)(?:$|[_\-\s/()\d])"
-    r"|(?:^|[_\s/(±])(?:sd|se|ci)(?:$|[_\s/()\d])"
-    r"|(?i:standard\s+deviation|std\.?\s*dev|误差|标准差|±))"
+    r"(?:(?i:(?:^|[_\-\s/()])(?:err|error|std|stdev|sem|unc|uncertainty)(?:$|[_\-\s/()\d.]))"
+    r"|(?:^|[_\-\s/()])(?:SD|SE|CI)(?:$|[_\-\s/()\d.])"
+    r"|(?:^|[_\s/(±])(?:sd|se|ci)(?:$|[_\s/()\d.])"
+    r"|(?i:standard\s+deviation|standard\s+error|std\.?\s*dev|std\.?\s*err|误差|标准差|±))"
 )
 
 
@@ -3597,9 +3739,9 @@ def parse_edit_request_clauses(raw_er: Any) -> dict[str, Any]:
         ]
         if not val_matches:
             val_matches = [
-                m for m in re.finditer(rf"(?<![A-Za-z0-9_])=\s*({_NUM_SCI})", er_str, flags=re.IGNORECASE)
+                m for m in re.finditer(rf"(?<![=<>!])=\s*({_NUM_SCI})", er_str, flags=re.IGNORECASE)
                 if not any(ks <= m.start() and m.end() <= ke for ks, ke in keep_spans)
-                and not re.search(r"\b(?:x|y|t|n|p|k|m|ph|temp)\s*$", er_str[: m.start()], flags=re.IGNORECASE)
+                and not re.search(r"\b(?:x|y|t|n|p|k|m|r|ph|temp|id|col|row|panel|fig)\s*$", er_str[: m.start()], flags=re.IGNORECASE)
             ]
         if val_matches:
             new_val = _parse_float(val_matches[-1].group(1))
@@ -3642,7 +3784,7 @@ def resolve_data_edit_request(
         if not rk or not cname:
             return None
         for rw in bp.table.rows:
-            if rw.get(xc, "").strip() == rk:
+            if _num_keys_equal(rw.get(xc, ""), rk):
                 return _parse_float(rw.get(cname, ""))
         return None
 
@@ -3687,7 +3829,9 @@ def resolve_data_edit_request(
                     ):
                         continue
                 xc, ycs, rks = _panel_meta(cand_bp)
-                if rk_s in rks:
+                hit_rk = next((k for k in rks if k == rk_s), None) or next((k for k in rks if _num_keys_equal(k, rk_s)), None)
+                if hit_rk is not None:
+                    rk_s = hit_rk
                     chosen_bp, chosen_xc, chosen_ycs, chosen_rks = cand_bp, xc, ycs, rks
                     matched_bp = True
                     break
@@ -3754,19 +3898,70 @@ def resolve_data_edit_request(
         for vm in re.finditer(vp, er_str, flags=re.IGNORECASE):
             val_trans_spans.append((vm.start(), vm.end()))
 
-    def _eval_panel(bp: BoundPanel) -> tuple[tuple[int, int, int, int, int], BoundPanel, str, list[str], list[str], list[tuple[int, int, str]], Optional[str]]:
+    _GENERIC_SHEET_NAMES = frozenset({"data", "sheet", "sheet1", "sheet2", "table", "table1", "source", "results", "summary"})
+    _REF_PREFIX_RE = re.compile(
+        r"(?:\b(?:figure|figs?|sheet|table|panel|step|row|col(?:umn)?|no\.?|extended\s+data\s+fig\.?)\s*|#\s*)$",
+        re.IGNORECASE,
+    )
+    _STANDALONE_NUM_RE = re.compile(rf"(?<![A-Za-z0-9/_.\-])({_NUM_SCI_R})(?![A-Za-z0-9/_.\-])")
+    er_compact_alnum = re.sub(r"[^a-z0-9]+", "", er_str.lower()).replace("figure", "fig")
+
+    def _sheet_alias_hit(bp: BoundPanel) -> int:
+        sn = (bp.table.sheet_name or "").strip()
+        if len(sn) >= 3:
+            sn_low = sn.lower()
+            if sn_low in _GENERIC_SHEET_NAMES:
+                if re.search(rf"\bsheet\s+['\"]?{re.escape(sn)}['\"]?(?![A-Za-z0-9])", er_str, re.IGNORECASE):
+                    return 1
+            elif re.search(rf"(?<![A-Za-z0-9]){re.escape(sn)}(?![A-Za-z0-9])", er_str, re.IGNORECASE):
+                return 1
+            # Compact alias (e.g. "Figure 3b" <-> "fig3b")
+            sn_c = re.sub(r"[^a-z0-9]+", "", sn_low).replace("figure", "fig")
+            if len(sn_c) >= 4 and re.search(r"\d", sn_c) and sn_c in er_compact_alnum:
+                return 1
+        stem = Path(bp.data_spec.file or "").stem.strip().lower()
+        if len(stem) >= 4 and stem not in _GENERIC_SHEET_NAMES:
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(stem)}(?![A-Za-z0-9])", er_str, re.IGNORECASE):
+                return 1
+            st_c = re.sub(r"[^a-z0-9]+", "", stem).replace("figure", "fig")
+            m_fg = re.search(r"fig\d+[a-z]?", st_c)
+            if m_fg and m_fg.group(0) in er_compact_alnum:
+                return 1
+        return 0
+
+    def _eval_panel(bp: BoundPanel) -> tuple[tuple[int, int, int, int, int, int], BoundPanel, str, list[str], list[str], list[tuple[int, int, str]], Optional[str]]:
         xc, ycs, rks = _panel_meta(bp)
+        uniq_rks = sorted(set(rks), key=lambda s: (-len(s), s))
         m_spans: list[tuple[int, int, str]] = []
-        for kv in sorted(set(rks), key=lambda s: (-len(s), s)):
+        for kv in uniq_rks:
             is_num_key = (_parse_float(kv) is not None)
             pat = re.compile(rf"(?<![A-Za-z0-9/_.\-]){re.escape(kv)}(?![A-Za-z0-9/_.\-])")
             for m in pat.finditer(er_str):
                 s0, e0 = m.start(), m.end()
                 if any(ms <= s0 and e0 <= me for ms, me, _ in m_spans):
                     continue
-                if is_num_key and any(vs <= s0 and e0 <= ve for vs, ve in val_trans_spans):
+                if is_num_key and (
+                    any(vs <= s0 and e0 <= ve for vs, ve in val_trans_spans)
+                    or _REF_PREFIX_RE.search(er_str[max(0, s0 - 24):s0])
+                ):
                     continue
                 m_spans.append((s0, e0, kv))
+        # Numeric float-equivalence fallback (e.g. request mentions "0.0001" while sheet stores "1E-4")
+        num_rks = [kv for kv in uniq_rks if _parse_float(kv) is not None]
+        if num_rks:
+            for nm in _STANDALONE_NUM_RE.finditer(er_str):
+                s0, e0 = nm.start(1), nm.end(1)
+                if any(ms <= s0 and e0 <= me for ms, me, _ in m_spans):
+                    continue
+                if any(vs <= s0 and e0 <= ve for vs, ve in val_trans_spans):
+                    continue
+                if _REF_PREFIX_RE.search(er_str[max(0, s0 - 24):s0]):
+                    continue
+                tok = nm.group(1)
+                for kv in num_rks:
+                    if _num_keys_equal(tok, kv):
+                        m_spans.append((s0, e0, kv))
+                        break
         # Explicit column mention (case-insensitive, prefer plotted y_cols first, then non-error columns)
         col_hit: Optional[str] = None
         for col_pool in (ycs, [c for c in bp.table.columns if c != xc and not _ERR_COL_HINT_RE.search(c)]):
@@ -3777,13 +3972,20 @@ def resolve_data_edit_request(
             if col_hit is not None:
                 break
         panel_mentioned = 1 if re.search(rf"\bpanel\s+{re.escape(bp.panel.letter)}\b", er_str, re.IGNORECASE) else 0
-        sheet_mentioned = 1 if (bp.table.sheet_name and re.search(re.escape(bp.table.sheet_name), er_str, re.IGNORECASE)) else 0
+        sheet_mentioned = _sheet_alias_hit(bp)
         col_matched = 1 if col_hit is not None else 0
         if col_hit is None and ycs:
             col_hit = ycs[0]
+        old_val_matched = 0
+        if er_old is not None and col_hit and m_spans:
+            for _, _, kv in m_spans:
+                tv = _lookup_table_old(bp, xc, kv, col_hit)
+                if tv is not None and math.isclose(tv, er_old, rel_tol=1e-4, abs_tol=1e-12):
+                    old_val_matched = 1
+                    break
         uniq_k = len({kv for _, _, kv in m_spans})
         max_klen = max((len(kv) for _, _, kv in m_spans), default=0)
-        score = (panel_mentioned, sheet_mentioned, 1 if uniq_k > 0 else 0, col_matched, max_klen)
+        score = (panel_mentioned, sheet_mentioned, old_val_matched, 1 if uniq_k > 0 else 0, col_matched, max_klen)
         return score, bp, xc, ycs, rks, m_spans, col_hit
 
     evaluated = [_eval_panel(bp) for bp in bound_panels]
@@ -3837,7 +4039,12 @@ def resolve_data_edit_request(
     # Attach matched keys onto each parsed clause for auditability in work/edit_request_parse.json
     for cl in clauses_out:
         ctext = cl["text"]
-        cl["keys"] = [k for k in matched_keys if re.search(rf"(?<![A-Za-z0-9/_.\-]){re.escape(k)}(?![A-Za-z0-9/_.\-])", ctext)]
+        c_nums = [nm.group(1) for nm in _STANDALONE_NUM_RE.finditer(ctext)]
+        cl["keys"] = [
+            k for k in matched_keys
+            if re.search(rf"(?<![A-Za-z0-9/_.\-]){re.escape(k)}(?![A-Za-z0-9/_.\-])", ctext)
+            or (_parse_float(k) is not None and any(_num_keys_equal(cn, k) for cn in c_nums))
+        ]
 
     if len(edit_cands) == 1:
         resolved_key = edit_cands[0]
@@ -4042,7 +4249,7 @@ def verify_data_svg(
         elif (
             (chart_kind == "hbar" and len(y_cols) == 1)
             or (chart_kind in ("line", "scatter") and len(y_cols) == 1 and not bp.data_spec.legend.strip())
-            or (chart_kind == "bar" and len(y_cols) == 1 and not bp.data_spec.legend.strip() and used_cats and all(_parse_float(c) is not None for c in used_cats))
+            or (chart_kind == "bar" and len(y_cols) == 1 and used_cats and all(_parse_float(c) is not None for c in used_cats))
         ):
             pass
         else:
@@ -4493,10 +4700,15 @@ def run_propagation_proof(
     # Pick target row: NEVER silently fall back to row 0 when an explicit row_key was requested!
     target_row_idx = None
     if row_key is not None:
+        rk_req = str(row_key).strip()
         matching_idxs = [
             idx_r
             for idx_r, row in enumerate(target_bp.table.rows)
-            if row.get(x_col, "").strip() == str(row_key).strip()
+            if row.get(x_col, "").strip() == rk_req
+        ] or [
+            idx_r
+            for idx_r, row in enumerate(target_bp.table.rows)
+            if _num_keys_equal(row.get(x_col, ""), rk_req)
         ]
         if not matching_idxs:
             avail = [r.get(x_col, "") for r in target_bp.table.rows]
@@ -4696,4 +4908,5 @@ def run_propagation_proof(
         "before_value": old_val,
         "after_value": expected_after_val,
         "svg_after": svg_after,
+        "bound_panels_after": mut_bound,
     }

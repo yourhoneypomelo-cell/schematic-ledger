@@ -279,7 +279,11 @@ def evaluate_completeness_checks(
         "target_source": "workorder" if req_elems else "default",
         "method": "strict_drawn_requirement_coverage",
         "expected": f"{len(req_elems)}/{len(req_elems)} covered in drawn elements" if req_elems else "n/a",
-        "observed": "all covered" if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
+        "observed": (
+            f"{len(req_elems)}/{len(req_elems)} requirements covered"
+            if req_elems
+            else "0 workorder requirements"
+        ) if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
         "verdict": "pass" if not uncovered else "fail",
     })
 
@@ -501,6 +505,26 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
 # Contract checks CT1-CT3 (used by `fig.py check`)
 # ---------------------------------------------------------------------------
 
+def _resolve_out_file(p_str: str, out_dir: Path) -> Path:
+    """Resolve a deliverable path recorded in result.json safely against out_dir when relative."""
+    p = Path(str(p_str))
+    if p.is_absolute():
+        return p
+    if p.is_file():
+        return p
+    cand = out_dir / p
+    if cand.is_file():
+        return cand
+    cand_name = out_dir / p.name
+    if cand_name.is_file():
+        return cand_name
+    return cand
+
+
+def _file_nonempty(p: Path) -> bool:
+    return p.is_file() and p.stat().st_size > 0
+
+
 def evaluate_contract_checks(
     result_obj: dict[str, Any],
     contract: CaseContract,
@@ -508,43 +532,57 @@ def evaluate_contract_checks(
 ) -> list[dict[str, Any]]:
     """Audit result.json against case contract (CT1 fields, CT2 files exist, CT3 status consistency)."""
     missing_fields = [k for k in contract.required_fields if k not in result_obj or result_obj[k] is None]
+    n_req_f = len(contract.required_fields)
     ct1 = {
         "id": "CT1", "target": "every contract field present in result.json",
         "method": "contract_audit", "expected": ", ".join(contract.required_fields),
-        "observed": "all present" if not missing_fields else f"missing={missing_fields}",
+        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not missing_fields else f"missing={missing_fields}",
         "verdict": "pass" if not missing_fields else "fail",
     }
 
-    # CT2: referenced output paths exist on disk
+    # CT2: referenced output paths exist on disk and are non-empty (> 0 B)
     missing_files: list[str] = []
+    checked_files = 0
     es = result_obj.get("editable_source")
     if isinstance(es, dict) and es.get("path"):
-        if not Path(str(es["path"])).is_file():
+        checked_files += 1
+        if not _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)):
             missing_files.append(str(es["path"]))
     ea = result_obj.get("export_artifact")
     if isinstance(ea, dict):
-        if ea.get("path") and not Path(str(ea["path"])).is_file():
-            missing_files.append(str(ea["path"]))
+        if ea.get("path"):
+            checked_files += 1
+            if not _file_nonempty(_resolve_out_file(str(ea["path"]), out_dir)):
+                missing_files.append(str(ea["path"]))
         arts = ea.get("artifacts")
         if isinstance(arts, dict):
             for fmt, info in arts.items():
                 if isinstance(info, dict) and info.get("ok") and info.get("path"):
-                    if not Path(str(info["path"])).is_file():
+                    checked_files += 1
+                    if not _file_nonempty(_resolve_out_file(str(info["path"]), out_dir)):
                         missing_files.append(str(info["path"]))
+        sfiles = ea.get("saved_files")
+        if isinstance(sfiles, list):
+            for sf in sfiles:
+                if isinstance(sf, dict) and sf.get("path"):
+                    checked_files += 1
+                    if not _file_nonempty(_resolve_out_file(str(sf["path"]), out_dir)):
+                        missing_files.append(str(sf["path"]))
     # Also verify any custom contract filenames declared via output_contract or workorder
     for key, _, dest in resolve_contract_file_targets(contract, out_dir):
-        if not dest.is_file() or dest.stat().st_size == 0:
+        checked_files += 1
+        if not _file_nonempty(dest):
             missing_files.append(f"{key}:{dest.name}")
     ct2 = {
         "id": "CT2", "target": "every referenced deliverable exists and is non-empty",
         "method": "file_existence_audit", "expected": "0 missing files",
-        "observed": "all exist" if not missing_files else f"missing={missing_files[:4]}",
+        "observed": f"{checked_files}/{checked_files} deliverables exist (>0 B)" if not missing_files else f"missing={missing_files[:4]}",
         "verdict": "pass" if not missing_files else "fail",
     }
 
     # CT3: status consistent with check verdicts and deliverables
     checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
-    has_fig = bool(isinstance(es, dict) and es.get("path") and Path(str(es["path"])).is_file())
+    has_fig = bool(isinstance(es, dict) and es.get("path") and _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)))
     run_fails = ((result_obj.get("exceptions") or {}).get("run_failure") or [])
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
@@ -898,11 +936,47 @@ def write_report_md(
             for e in layout.edges[:16]:
                 sid = e.spec.sources[0] if e.spec.sources else "-"
                 u = unit_map.get(sid)
-                snip = (_md_cell(u.text, 58) + "...") if u else "-"
+                if u:
+                    raw_s = re.sub(r"\s+", " ", str(u.text or "")).replace("|", "/").strip()
+                    max_sn = 104
+                    if len(raw_s) <= max_sn:
+                        snip = raw_s
+                    else:
+                        v_toks = [t for t in re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", e.spec.verb or "") if len(t) >= 3]
+                        anchor = -1
+                        raw_low = raw_s.lower()
+                        for vt in sorted(v_toks, key=len, reverse=True):
+                            pos = raw_low.find(vt.lower()[:6])
+                            if pos >= 0:
+                                anchor = pos
+                                break
+                        if anchor > 28:
+                            st_i = max(0, anchor - 36)
+                            if st_i > 0:
+                                sp = raw_s.find(" ", st_i)
+                                if 0 <= sp < anchor - 6:
+                                    st_i = sp + 1
+                            seg = raw_s[st_i : st_i + max_sn - 6]
+                            if st_i + len(seg) < len(raw_s):
+                                lsp = seg.rfind(" ")
+                                if lsp > len(seg) // 2:
+                                    seg = seg[:lsp]
+                                seg = seg.rstrip(" ,;:") + "..."
+                            snip = ("..." + seg) if st_i > 0 else seg
+                        else:
+                            snip = _md_cell(raw_s, max_sn)
+                else:
+                    snip = "-"
                 cond = _md_cell(e.spec.cond or (e.spec.why if e.spec.basis == "perturbation" else "-"), 32)
                 lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {_md_cell(e.spec.verb, 28)} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
             if len(layout.edges) > 16:
                 lines.append(f"- *(+{len(layout.edges) - 16} additional grounded relations in `content_map.json`)*")
+        cap_txt_r = " ".join(layout.caption_lines or []).strip()
+        if not cap_txt_r and ledger is not None:
+            cap_obj = getattr(ledger, "caption", None)
+            cap_txt_r = str(getattr(cap_obj, "text", cap_obj) or "").strip()
+        if cap_txt_r:
+            lines.append(f"- Figure caption: {_md_cell(cap_txt_r, 240)}")
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched).")
 
@@ -942,7 +1016,15 @@ def write_report_md(
     lines.append("## 5. Exceptions & Human Confirmation")
     for cls in ("missing_material", "undecidable", "run_failure"):
         items = exceptions.get(cls) or []
-        lines.append(f"- `{cls}` ({len(items)}): " + ("; ".join(_md_cell(it.get("note") or it.get("reason") or it.get("about", ""), 70) for it in items[:3]) if items else "none"))
+        if not items:
+            lines.append(f"- `{cls}` (0): none")
+        else:
+            lines.append(f"- `{cls}` ({len(items)}):")
+            for it in items[:5]:
+                txt_it = it.get("note") or it.get("reason") or it.get("about", "")
+                lines.append(f"  - {_md_cell(txt_it, 140)}")
+            if len(items) > 5:
+                lines.append(f"  - *(+{len(items) - 5} more in `result.json`)*")
     hedged_edges_r = [
         e for e in (ledger.edges if ledger is not None else [])
         if e.basis == "hedged" or e.op == "..>"
@@ -962,9 +1044,19 @@ def write_report_md(
             u_parts.append(f"gaps={len(gaps_r)}")
         lines.append(f"- Uncertainty & hedged claims: {'; '.join(u_parts)}")
     if human_confirmation:
-        lines.append(f"- Human confirmation ({len(human_confirmation)}):")
-        for hc in human_confirmation[:8]:
-            lines.append(f"  - `{hc.get('element_id', '-')}`: {_md_cell(hc.get('reason', ''), 100)}")
+        hc_merged: dict[str, list[str]] = {}
+        for hc in human_confirmation:
+            eid = str(hc.get("element_id", "-"))
+            rsn = _md_cell(hc.get("reason", ""), 100)
+            bucket = hc_merged.setdefault(eid, [])
+            if rsn and rsn not in bucket:
+                bucket.append(rsn)
+        hc_items = list(hc_merged.items())
+        lines.append(f"- Human confirmation ({len(hc_items)} unique elements, {len(human_confirmation)} raw):")
+        for eid, rsns in hc_items[:8]:
+            lines.append(f"  - `{eid}`: {'; '.join(rsns[:2])}")
+        if len(hc_items) > 8:
+            lines.append(f"  - *(+{len(hc_items) - 8} more in `result.json`)*")
     else:
         lines.append("- Human confirmation: none.")
 
@@ -974,7 +1066,7 @@ def write_report_md(
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
         lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")
-    lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record['one_command_rebuild']}`.")
+    lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record.get('one_command_rebuild', 'fig.py build')}`.")
 
     # Enforce <= 150 lines strictly (AC12)
     final_lines = lines[:149]

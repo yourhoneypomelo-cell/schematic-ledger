@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -265,14 +266,14 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "LY8": "connect orphan node with a grounded edge or remove it",
     "LY9": "re-check group row/col range so edges do not cut group header",
     "LY10": "adjust node grid placement so bent arrowheads have clean lead-in clearance",
-    "ED1": "ensure output SVG is valid well-formed XML",
-    "ED2": "ensure every element ID in SVG is unique",
-    "ED3": "ensure SVG retains live <text> elements",
-    "ED4": "ensure required semantic SVG layer groups are present",
+    "ED1": "ensure output SVG is valid well-formed XML with <svg> root",
+    "ED2": "ensure every element ID in SVG is unique (0 duplicate id attributes)",
+    "ED3": "ensure SVG contains live editable <text> elements (never curves/outlined paths)",
+    "ED4": "ensure standard semantic SVG layer groups (layer-nodes, layer-edges, etc.) exist",
     "SC1": "switch to `scale=none`, label layer thicknesses explicitly, and include 'not to scale' in caption",
     "DT1": "ensure data legend matches drawn categories/series",
     "DT2": "verify bound data table has >=1 plottable numeric rows",
-    "DT3": "verify data panel axes and units match source table",
+    "DT3": "verify rendered data marks and axis bounds/units match bound source table cells",
     "DT4": "check exact paired error column (err=<paired_err_col>) in brief.md table block",
     "DT5": "verify exact row key, value column & new value for workorder edit_request",
     "DT6": "verify `calc` operands and exact arithmetic value against source cells",
@@ -285,13 +286,58 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "EX3": "reduce grid rows/cols, fold vertical multi-stage workflows into a 2-row snake, or shrink panel heights so exported PDF fits journal width and max_height_mm",
     "VE1": "re-run `fig.py patch` (never re-serialize or change LF/CRLF of provided SVG)",
     "VE1_BUILD": "keep renamed node label concise so locked v2 layout preserves untouched node/edge positions",
-    "VE2": "keep locked v1 node coordinates unchanged during v2 edits",
-    "VE5": "inspect rendered SVG for edited text overlap or canvas-edge clipping",
+    "VE2": "keep protected IDs byte-identical (patch) or locked v1 coordinates unchanged (build v2)",
+    "VE5": "inspect rendered SVG for edited text overlap, glyph squish, or canvas-edge clipping",
     "WO1": "never modify /input workorder or switch FIG_INPUT to a rewritten copy",
     "CT1": "ensure result.json contains all required output_contract keys",
-    "CT2": "ensure all output_contract deliverable files exist and are non-empty",
-    "CT3": "ensure result.json stays <= 32 KB",
+    "CT2": "ensure all output_contract deliverable files exist and are non-empty (>0 B)",
+    "CT3": "re-run `fig.py check` to trim result.json <= 32 KB (offloading detail to sidecars)",
 }
+
+
+def _word_trunc(text: str, max_len: int = 600) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len].rsplit(" ", 1)[0]
+    if len(cut) < max_len * 0.65:
+        cut = s[:max_len]
+    return cut.rstrip(" ,;:") + "..."
+
+
+def _effective_wo_export(wo: dict[str, Any]) -> dict[str, Any]:
+    """Merge top-level workorder export hints with nested wo['export'] (nested takes precedence)."""
+    out: dict[str, Any] = {}
+    for top_k, dst_k in (
+        ("target_width_mm", "width_mm"),
+        ("width_mm", "width_mm"),
+        ("max_height_mm", "max_height_mm"),
+        ("dpi", "dpi"),
+        ("font_family", "font"),
+        ("font", "font"),
+        ("formats", "formats"),
+        ("journal_preset", "journal_preset"),
+        ("journal", "journal"),
+        ("min_font_pt", "min_font_pt"),
+        ("min_stroke_pt", "min_stroke_pt"),
+        ("color_mode", "color_mode"),
+    ):
+        if wo.get(top_k) is not None and dst_k not in out:
+            out[dst_k] = wo[top_k]
+    nested = wo.get("export")
+    if isinstance(nested, dict):
+        for k, v in nested.items():
+            if v is not None:
+                out[k] = v
+    return out
+
+
+def _extract_sheet_arg(dspec: Any) -> str:
+    sh = str(getattr(dspec, "sheet", "") or "").strip()
+    if sh:
+        return sh
+    fp = str(getattr(dspec, "file", "") or "")
+    return fp.split("#", 1)[1].strip() if "#" in fp else ""
 
 
 def _build_content_map_entries(
@@ -310,7 +356,7 @@ def _build_content_map_entries(
         u = unit_map.get(sid)
         if u is None:
             return sid, "", ""
-        return sid, f"{u.source_file} {u.locator}".strip(), u.text[:220]
+        return sid, f"{u.source_file} {u.locator}".strip(), _word_trunc(u.text, 600)
 
     for g in layout.groups:
         sid, loc, sent = _src_meta(g.spec.sources)
@@ -335,7 +381,7 @@ def _build_content_map_entries(
             "version": version, "export_check": export_checks.get(e.spec.id, {}),
         })
     if bound_panels:
-        entries.extend(build_data_content_map_entries(bound_panels, version=version))
+        entries.extend(build_data_content_map_entries(bound_panels, version=version, export_checks=export_checks))
     return entries
 
 
@@ -360,20 +406,28 @@ def cmd_scan(args: argparse.Namespace, t0: float) -> int:
 
 
 def cmd_find(args: argparse.Namespace, t0: float) -> int:
+    t_step0 = time.time()
     _, work_dir, _ = _dirs()
     units_path = work_dir / "evidence_units.json"
     if not units_path.is_file():
         print(f"FAIL: {units_path} not found. Run `fig.py scan` first.")
-        print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: run `fig.py scan`")
+        print(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s (step {time.time() - t_step0:.2f}s) | Next: run `fig.py scan`")
         return 1
     units = load_evidence_units(units_path)
     hits = find_units(units, args.terms, limit=min(max(1, args.limit), 25))
-    lines = [f"FIND terms={args.terms} matches={len(hits)} (of {len(units)} units)"]
+    split_note = ""
+    if hits and len(args.terms) == 1 and len(args.terms[0].split()) >= 4:
+        if all(args.terms[0].lower() not in u.text.lower() for _, u in hits[:3]):
+            split_note = " [auto-split phrase]"
+    lines = [f"FIND terms={args.terms}{split_note} matches={len(hits)} (of {len(units)} units)"]
     for sc, u in hits[:20]:
         snippet = u.text[:180] + ("..." if len(u.text) > 180 else "")
         lines.append(f"  {u.id} [{u.source_file} {u.locator}] (s={sc:.0f}): {snippet}")
+    step_s = time.time() - t_step0
     elapsed = _elapsed_seconds(work_dir, t0)
-    lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: cite unit IDs in ledger.txt and run `fig.py build`")
+    lines.append(
+        f"Elapsed: step={step_s:.2f}s | total_elapsed={elapsed:.1f}s | {_time_guidance(elapsed)} | Next: cite unit IDs in ledger.txt and run `fig.py build`"
+    )
     print("\n".join(lines[:40]))
     return 0
 
@@ -407,7 +461,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     # Load case contract if input_dir exists
     contract = load_case_contract(in_dir)
     wo_audit = _record_workorder_audit(work_dir, "build", contract)
-    wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
+    wo_exp = _effective_wo_export(contract.workorder)
     j_preset_name = str(
         wo_exp.get("journal_preset")
         or wo_exp.get("journal")
@@ -648,6 +702,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
 
     dt_checks: list[dict[str, Any]] = []
     dt5_svg_after: str = ""
+    dt5_panels_after: Optional[list[Any]] = None
     dt5_record: Optional[dict[str, Any]] = None
     if bound_panels or active_ledger.panels or data_errs:
         raw_dl = contract.workorder.get("data_legend") or contract.workorder.get("chart_legend")
@@ -676,6 +731,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             base_layout=layout,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
+        dt5_panels_after = dt5_raw.pop("bound_panels_after", None)
         dt_checks.append(dt5_raw)
         if dt5_svg_after:
             v2_data_svg = versions_dir / "v2_data_update.svg"
@@ -791,6 +847,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                     layout_before=layout,
                     layout_after=layout,
                     bound_panels=bound_panels,
+                    bound_panels_after=dt5_panels_after,
                     dpi=min(150, target_dpi),
                     target_width_mm=target_width_mm,
                     before_stem="v1_data_preview",
@@ -1188,7 +1245,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     versions_dir = out_dir / "versions"
     versions_dir.mkdir(parents=True, exist_ok=True)
     orig_copy = versions_dir / "original.svg"
-    orig_copy.write_bytes(orig_svg.read_bytes())
+    if not orig_copy.is_file():
+        orig_copy.write_bytes(orig_svg.read_bytes())
 
     patched_svg = out_dir / "figure.svg"
     patched_bytes = pres.patched_svg_text.encode("utf-8")
@@ -1218,7 +1276,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     edit_rec_disk = pres.to_edit_record(orig_svg, patched_svg, workorder=wo, raw_byte_audit=raw_byte_audit)
     _write_json(out_dir / "edit_record.json", edit_rec_disk)
 
-    wo_exp = wo.get("export") if isinstance(wo.get("export"), dict) else {}
+    wo_exp = _effective_wo_export(wo)
     target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
     target_width_mm: Optional[float] = None
     if wo_exp.get("width_mm") is not None:
@@ -1404,7 +1462,12 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "observed": obs_ve5,
                 "verdict": verdict_ve5,
             })
-    fn_check_p, fn_note_p = check_font_availability(str((wo.get("export") or {}).get("font") or "Arial"), work_dir / "tools.json")
+    req_font_p = str(wo_exp.get("font") or "").strip()
+    if not req_font_p:
+        svg_fams = re.findall(r"""font-family\s*[:=]\s*['"]?([A-Za-z][A-Za-z0-9 _-]{1,40})""", pres.patched_svg_text, flags=re.I)
+        _gen_fams = {"sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "inherit"}
+        req_font_p = next((f.strip() for f in svg_fams if f.strip().lower() not in _gen_fams), "Arial")
+    fn_check_p, fn_note_p = check_font_availability(req_font_p, work_dir / "tools.json")
     wo_sha_p = str(wo_audit_p.get("workorder_sha256") or wo_audit_p.get("original_sha256") or "none")
     wo1_patch_chk = {
         "id": "WO1",
@@ -1443,6 +1506,17 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     _write_json(out_dir / "content_map.json", cmap)
     _write_json(out_dir / "compliance_report.json", {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info})
 
+    scan_missing_p: list[dict[str, Any]] = []
+    prev_res_p = out_dir / "result.json"
+    if prev_res_p.is_file():
+        try:
+            prev_exc_p = json.loads(prev_res_p.read_text(encoding="utf-8")).get("exceptions")
+            if isinstance(prev_exc_p, dict) and isinstance(prev_exc_p.get("missing_material"), list):
+                scan_missing_p = [m for m in prev_exc_p["missing_material"] if isinstance(m, dict) and m.get("source")]
+        except Exception:
+            pass
+    exceptions = build_exceptions(scan_missing_material=scan_missing_p, run_failures=run_failures, contract_notes=contract.notes)
+
     fails_n = sum(1 for c in all_checks if c.get("verdict") == "fail")
     warns_n = sum(1 for c in all_checks if c.get("verdict") == "warn")
     passes_n = sum(1 for c in all_checks if c.get("verdict") == "pass")
@@ -1452,6 +1526,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         missing_deliverables=[f["format"] for f in run_failures],
         stage="patch",
     )
+    if exceptions.get("missing_material") and status == "complete":
+        status = "partial"
 
     elapsed = _elapsed_seconds(work_dir, t0)
     edit_rec = edit_rec_disk
@@ -1466,16 +1542,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         human_confirmation=human_conf_p, edit_record=edit_rec,
         total_elements=len(cmap), stage="patch",
     )
-    scan_missing_p: list[dict[str, Any]] = []
-    prev_res_p = out_dir / "result.json"
-    if prev_res_p.is_file():
-        try:
-            prev_exc_p = json.loads(prev_res_p.read_text(encoding="utf-8")).get("exceptions")
-            if isinstance(prev_exc_p, dict) and isinstance(prev_exc_p.get("missing_material"), list):
-                scan_missing_p = [m for m in prev_exc_p["missing_material"] if isinstance(m, dict) and m.get("source")]
-        except Exception:
-            pass
-    exceptions = build_exceptions(scan_missing_material=scan_missing_p, run_failures=run_failures, contract_notes=contract.notes)
     exp_str = " ".join(f"{k}={export_bundle.items[k].route}" for k in sorted(export_bundle.items)) if export_bundle else "skipped"
     report_path = write_report_md(
         out_dir / "REPORT.md",
@@ -1600,7 +1666,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     cached_hashes = run_rec.get("artifact_hashes") if isinstance(run_rec.get("artifact_hashes"), dict) else {}
     exp_targets = run_rec.get("export_targets") if isinstance(run_rec.get("export_targets"), dict) else {}
 
-    wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
+    wo_exp = _effective_wo_export(contract.workorder)
     j_preset_name_c = str(
         wo_exp.get("journal_preset")
         or wo_exp.get("journal")
@@ -1746,7 +1812,15 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                     dp_c = resolve_data_path(ds_c.file, in_dir, work_dir)
                     if dp_c is not None:
                         try:
-                            chk_tables[ds_c.id] = load_table(dp_c, sheet=ds_c.sheet, block=ds_c.block, cols=ds_c.cols)
+                            chk_tables[ds_c.id] = load_table(
+                                dp_c,
+                                data_id=ds_c.id,
+                                sheet=_extract_sheet_arg(ds_c),
+                                block=ds_c.block,
+                                cols=ds_c.cols,
+                                key_hint=ds_c.key,
+                                value_hint=ds_c.value,
+                            )
                         except Exception:
                             pass
                 chk_unit_map = {u.id: u for u in chk_units}
@@ -1912,8 +1986,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         "verdict": "pass" if wo1_ok_c else "fail",
     }
 
-    # Run contract audit (CT1-CT3) and in-run defect self-check (< 10 s)
-    ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
+    # Run in-run defect self-check (< 10 s), merge live overrides first, then audit contract checks (CT1-CT3)
     sc = run_inrun_selfcheck()
 
     # Reload FULL untruncated checks from compliance_report.json when available so 32 KB trimming never drops checks!
@@ -1942,9 +2015,24 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     for cid, lc in live_overrides.items():
         if cid not in seen_ids:
             merged_checks.append(lc)
-    merged_checks.extend(ct_checks)
 
-    res_obj["compliance_checks"] = merged_checks
+    # Ensure contract deliverable mirrors are synced before CT2 verification
+    try:
+        mirror_contract_deliverables(
+            contract,
+            out_dir,
+            live_paths,
+            {
+                "report": out_dir / "REPORT.md" if (out_dir / "REPORT.md").is_file() else None,
+                "content_map": out_dir / "content_map.json" if (out_dir / "content_map.json").is_file() else None,
+                "compliance_report": comp_rep_path if comp_rep_path.is_file() else None,
+                "edit_record": out_dir / "edit_record.json" if (out_dir / "edit_record.json").is_file() else None,
+                "before_after": out_dir / "before_after.png" if (out_dir / "before_after.png").is_file() else None,
+            },
+        )
+    except Exception:
+        pass
+
     res_obj["selfcheck"] = {
         "executed": sc["executed"],
         "elapsed_s": sc["elapsed_s"],
@@ -1955,22 +2043,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         "record_path": "selfcheck_record.json",
         "results": sc["results"],
     }
-    ct_str = " ".join(f"{c['id']}={c['verdict']}" for c in ct_checks)
-    fails_n = sum(1 for c in merged_checks if c.get("verdict") == "fail")
-    warns_n = sum(1 for c in merged_checks if c.get("verdict") == "warn")
-    passes_n = sum(1 for c in merged_checks if c.get("verdict") == "pass")
-    not_run_n = sum(1 for c in merged_checks if c.get("verdict") == "not_run")
+    res_obj["compliance_checks"] = list(merged_checks)
 
-    # Recompute honest status strictly from live disk checks (never preserve stale "complete" when fails > 0!)
-    missing_req_fmts = [f for f in req_formats if f not in live_paths]
-    if not svg_p.is_file() or svg_p.stat().st_size == 0:
-        res_obj["status"] = "failed"
-    elif fails_n > 0 or missing_req_fmts or not all(c["verdict"] == "pass" for c in ct_checks):
-        res_obj["status"] = "partial"
-    elif res_obj.get("status") not in ("partial", "failed"):
-        res_obj["status"] = "complete"
-
-    # Update refreshed artifact hashes for files that were re-measured cleanly
+    # Update refreshed artifact hashes before CT3 size check
     new_hashes = dict(cached_hashes)
     for fmt_k, fp in live_paths.items():
         raw_b = fp.read_bytes()
@@ -1979,6 +2054,30 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     run_rec["workorder_audit"] = wo_audit_c
     run_rec["live_disk_reverified"] = True
     res_obj["run_record"] = run_rec
+
+    # Recompute honest status from live checks (allowing clean restoration to "complete" when all issues & missing_material cleared)
+    missing_req_fmts = [f for f in req_formats if f not in live_paths]
+    exc_obj = res_obj.get("exceptions") if isinstance(res_obj.get("exceptions"), dict) else {}
+    has_missing_mat = bool(exc_obj.get("missing_material"))
+    pre_ct_fails = sum(1 for c in merged_checks if c.get("verdict") == "fail")
+    if not svg_p.is_file() or svg_p.stat().st_size == 0:
+        res_obj["status"] = "failed"
+    elif pre_ct_fails > 0 or missing_req_fmts or has_missing_mat:
+        res_obj["status"] = "partial"
+    else:
+        res_obj["status"] = "complete"
+
+    # Evaluate contract checks (CT1-CT3) AFTER live merge & deliverable mirroring
+    ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
+    merged_checks.extend(ct_checks)
+    res_obj["compliance_checks"] = merged_checks
+    ct_str = " ".join(f"{c['id']}={c['verdict']}" for c in ct_checks)
+    fails_n = sum(1 for c in merged_checks if c.get("verdict") == "fail")
+    warns_n = sum(1 for c in merged_checks if c.get("verdict") == "warn")
+    passes_n = sum(1 for c in merged_checks if c.get("verdict") == "pass")
+    not_run_n = sum(1 for c in merged_checks if c.get("verdict") == "not_run")
+    if res_obj["status"] == "complete" and (fails_n > 0 or not all(c["verdict"] == "pass" for c in ct_checks)):
+        res_obj["status"] = "partial"
 
     # Keep result.json, compliance_report.json, selfcheck_record.json, and REPORT.md 100% synchronized!
     if isinstance(res_obj.get("summary"), list):

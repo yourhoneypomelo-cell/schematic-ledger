@@ -68,8 +68,23 @@ def darken_hex(hex_col: str, amount: float = 0.22) -> str:
 # Group / compartment motif inference & sculpted pure-SVG rendering
 # ---------------------------------------------------------------------------
 
-_MEMBRANE_KW_RE = re.compile(r"\b(?:membrane|bilayer|lipid\s+bilayer|plasma\s+membrane)\b|细胞膜|双分子层", re.I)
-_NON_BIO_MEMBRANE_RE = re.compile(r"\b(?:nafion|proton[- ]exchange|ion[- ]exchange|filtration|ultrafiltration|nanofiltration|dialysis|reverse\s+osmosis|polymer\s+membrane|separator\s+membrane|gas[- ]separation)\b|质子交换膜|离子交换膜|滤膜|隔膜", re.I)
+_EXPLICIT_BIO_MEMBRANE_RE = re.compile(
+    r"\b(?:bilayer|lipid\s+bilayer|phospholipid|plasma\s+membrane|cell\s+membrane|"
+    r"mitochondrial\s+(?:outer|inner)?\s*membrane|omm|imm|er\s+membrane|nuclear\s+membrane|"
+    r"golgi\s+membrane|lysosomal\s+membrane|endosomal\s+membrane|thylakoid\s+membrane|"
+    r"outer\s+membrane|inner\s+membrane)\b|细胞膜|双分子层|脂质双层|线粒体膜|质膜|核膜",
+    re.I,
+)
+_BARE_MEMBRANE_RE = re.compile(r"\bmembrane\b", re.I)
+_NON_BIO_MEMBRANE_RE = re.compile(
+    r"\b(?:nafion|proton[- ]exchange|ion[- ]exchange|filtration|ultrafiltration|nanofiltration|"
+    r"dialysis|reverse\s+osmosis|polymer\s+membrane|separator\s+membrane|gas[- ]separation|"
+    r"lamellar|mof|cof|mxene|graphene|ceramic|zeolite|pvdf|ptfe|nanochannel|sub[- ]?nanochannel|"
+    r"porous|osmotic|composite|separator|pem|aem|inorganic|polymer|oxide|perovskite|electrolyte|"
+    r"tcpp|go\s+membrane|2d\s+membrane|metal[- ]organic)\b|"
+    r"质子交换膜|离子交换膜|滤膜|隔膜|层状膜|陶瓷膜|无机膜|复合膜|渗透膜|纳米通道|多孔膜",
+    re.I,
+)
 _NUCLEUS_KW_RE = re.compile(r"\b(?:nucleus|nuclear|chromatin|nucleoplasm)\b|细胞核|染色质", re.I)
 _NON_BIO_NUCLEUS_RE = re.compile(r"\b(?:nmr|nuclear\s+magnetic|atomic\s+nucle\w*|nuclear\s+(?:reactor|fission|fusion|spin|physics))\b|核磁共振|原子核", re.I)
 _MITO_KW_RE = re.compile(r"\b(?:mitochondri\w*|cristae)\b|线粒体", re.I)
@@ -78,12 +93,30 @@ _CATALYST_KW_RE = re.compile(
     re.I,
 )
 _CYTO_KW_RE = re.compile(r"\b(?:cytoplasm|cytosol\w*|intracellular|extracellular)\b|细胞质|胞质|胞外", re.I)
+_EXPLICIT_STAGE_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:step|stage|phase|module|part|tier)\s*[0-9ivxIVX]+|第\s*[0-9一二三四五六七八九十]+\s*[步阶段部分]|(?:步骤|阶段|模块)\s*[0-9一二三四五六七八九十]+|[0-9]+(?:\.[0-9]+)?[\s.:：、)\]])",
+    re.I,
+)
 
 
-def infer_group_motif(style: str, label: str, figure_kind: str) -> str:
+def has_explicit_stage_prefix(label: str) -> bool:
+    """Return True when a workflow group header already starts with an explicit step/stage number."""
+    return bool(_EXPLICIT_STAGE_PREFIX_RE.match((label or "").strip()))
+
+
+def infer_group_motif(
+    style: str,
+    label: str,
+    figure_kind: str,
+    *,
+    is_bio_context: Optional[bool] = None,
+) -> str:
     """Classify a group into a sculpted CNS compartment visual form."""
     st = (style or "").strip().lower()
+    lbl = label or ""
     if st in ("membrane", "bilayer"):
+        if _NON_BIO_MEMBRANE_RE.search(lbl) or is_bio_context is False:
+            return "compartment"
         return "membrane"
     if st in ("nucleus", "nuclear", "chromatin"):
         return "nucleus"
@@ -96,9 +129,11 @@ def infer_group_motif(style: str, label: str, figure_kind: str) -> str:
     if st in ("device", "stack"):
         return "device_stack"
 
-    lbl = label or ""
-    if _MEMBRANE_KW_RE.search(lbl) and not _NON_BIO_MEMBRANE_RE.search(lbl):
-        return "membrane"
+    if not _NON_BIO_MEMBRANE_RE.search(lbl):
+        if _EXPLICIT_BIO_MEMBRANE_RE.search(lbl):
+            return "membrane"
+        if _BARE_MEMBRANE_RE.search(lbl) and is_bio_context is True:
+            return "membrane"
     if _NUCLEUS_KW_RE.search(lbl) and not _NON_BIO_NUCLEUS_RE.search(lbl):
         return "nucleus"
     if _MITO_KW_RE.search(lbl):
@@ -222,7 +257,7 @@ def render_membrane_bilayer_motif(
         # Bilayer hydrophobic midplane guide (keeps class="membrane-inner" selector intact!)
         f'        <line id="bilayer-group-{_esc(gid)}" class="membrane-inner" '
         f'x1="{_f(x1 + 2.0)}" y1="{_f(y_mid)}" x2="{_f(x2 - 2.0)}" y2="{_f(y_mid)}" '
-        f'stroke="{_esc(m_stroke)}" stroke-width="0.56" stroke-opacity="0.40" stroke-dasharray="2.5,2.5"/>',
+        f'stroke="{_esc(m_stroke)}" stroke-width="0.60" stroke-opacity="0.40" stroke-dasharray="2.5,2.5"/>',
     ]
     # Repeating hydrophilic head beads + paired delicate hydrophobic tails along top & bottom leaflets
     cx = x1 + 3.4
@@ -239,16 +274,16 @@ def render_membrane_bilayer_motif(
             f'Q {_f(cx - 1.15)},{_f(y_mid + 2.5)} {_f(cx - 0.58)},{_f(y_mid + 0.8)} '
             f'M {_f(cx + 0.72)},{_f(bot_y - head_r + 0.1)} '
             f'Q {_f(cx + 1.15)},{_f(y_mid + 2.5)} {_f(cx + 0.58)},{_f(y_mid + 0.8)}" '
-            f'fill="none" stroke="{_esc(m_tail)}" stroke-width="0.55" stroke-linecap="round"/>'
+            f'fill="none" stroke="{_esc(m_tail)}" stroke-width="0.60" stroke-linecap="round"/>'
         )
         # Top & bottom hydrophilic head circles
         out.append(
             f'        <circle cx="{_f(cx)}" cy="{_f(top_y)}" r="{_f(head_r)}" '
-            f'fill="{_esc(m_head)}" stroke="{_esc(m_stroke)}" stroke-width="0.56"/>'
+            f'fill="{_esc(m_head)}" stroke="{_esc(m_stroke)}" stroke-width="0.60"/>'
         )
         out.append(
             f'        <circle cx="{_f(cx)}" cy="{_f(bot_y)}" r="{_f(head_r)}" '
-            f'fill="{_esc(m_head)}" stroke="{_esc(m_stroke)}" stroke-width="0.56"/>'
+            f'fill="{_esc(m_head)}" stroke="{_esc(m_stroke)}" stroke-width="0.60"/>'
         )
         cx += pitch
     out.append("      </g>")
@@ -378,7 +413,10 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "antibody"
     if re.search(r"\b(?:lysis|lysate|pulveriz\w*|homogen\w*|sample\s+prep|tissue)\b", low):
         return "tube"
-    if re.search(r"\b(?:enrich\w*|purif\w*|imac|column|chromatog\w*|filtrat\w*|elut\w*)\b", low):
+    if re.search(r"\b(?:enrich\w*|purif\w*|imac|chromatog\w*|filtrat\w*|elut\w*)\b", low) or (
+        re.search(r"\bcolumn\b", low)
+        and not re.search(r"\b(?:table|data|matrix|csv|excel|header|layout|feature|statist\w*|pathway|metabol\w*|bioinform\w*|comput\w*|single[- ]?col|double[- ]?col)\b", low)
+    ):
         return "column"
     if re.search(r"\b(?:tmt\w*|label(?:ing)?|isotop\w*|barcod\w*|multiplex)\b", low):
         return "tag"
@@ -392,11 +430,21 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "transport"
     if re.search(r"\b(?:mxene|nanosheet|2d\s+material|graphene|additive|passivat\w*)\b", low) or nt == "material":
         return "nanosheet"
+    if nt == "substrate" and re.search(r"\b(?:pvdf|ptfe|polymer|porous|glass|quartz|pdms|support|nylon|cellulose|polyimide|pet|wafer)\b", low):
+        return "nanosheet"
     if nt in ("electrode", "substrate") or re.search(r"\b(?:contact|electrode|cathode|anode|ito|fto|substrate)\b", low):
+        if re.search(r"\b(?:pvdf|ptfe|polymer|porous|glass|quartz|pdms|support)\b", low) and not re.search(r"\b(?:electrode|cathode|anode|ito|fto)\b", low):
+            return "nanosheet"
         return "electrode"
-    if re.search(r"\b(?:recombin\w*|excessive|defect|trap|damage|stress)\b", low):
+    if re.search(r"\b(?:recombin\w*|excessive|defect|trap|damage|stress)\b", low) and not re.search(
+        r"\b(?:cerebellar|cardiac|birth|neural|congenital|genetic|developmental|clinical|patient|disease|syndrome|neurolog\w*)\b",
+        low,
+    ):
         return "defect"
-    if nt == "metric" or re.search(r"\b(?:pce|efficiency|fe\s*=|yield|selectiv\w*|score)\b", low):
+    if nt == "metric" or re.search(r"\b(?:pce|efficiency|fe\s*=|yield|score)\b", low) or (
+        re.search(r"\bselectivity\b", low)
+        and not re.search(r"\b(?:mitophagy|autophagy|phagocytosis|transport|exclusion|permeat\w*)\b", low)
+    ):
         return "metric"
 
     # 3. Biology / signaling / epigenetic / redox / ferroptosis icons (Nature Reviews & Science style)
@@ -416,7 +464,10 @@ def infer_node_icon(ntype: str, label: str, shape: str = "", explicit_icon: str 
         return "redox"
     if nt in ("drug", "ligand", "modifier") or re.search(r"\b(?:agonist|antagonist|inhibitor|drug|ligand|mimic|cytokine|dkk|sfrp|tgf|metformin)\b", low):
         return "drug"
-    if nt in ("catalyst", "site", "surface") or re.search(r"\b(?:catalyst|active\s+site|surface|alloy)\b", low):
+    if (nt in ("catalyst", "site") or re.search(r"\b(?:catalyst|active\s+site|alloy)\b", low)) or (
+        (nt == "surface" or re.search(r"\bsurface\b", low))
+        and not re.search(r"\b(?:zeta|potential|charge|charged|hydrophil\w*|hydrophob\w*|wettabil\w*|contact\s+angle|roughness)\b", low)
+    ):
         return "catalyst"
     if nt in ("molecule", "metabolite", "species", "intermediate", "product") or re.search(
         r"(?:H2O|CO2|NO3|NO2|NH3|O2|COH\*|\*CH|GSH|NADPH|ATP|ROS|oxygenate|feedstock)", lbl

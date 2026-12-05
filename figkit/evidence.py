@@ -149,23 +149,32 @@ def load_lexicon(path: Optional[Path] = None) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+_NORM_TRANS = str.maketrans({
+    "\u00ad": "",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb00": "ff",
+    "\u00a0": " ",
+    "\u2009": " ",
+    **_GREEK_MAP,
+    "℃": "c",
+})
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_COMPACT_RE = re.compile(r"[\s\-_/]+")
+_SUBPART_SPLIT_RE = re.compile(r"[\-/+]")
+_PURE_NUM_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_FIND_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "onto",
+    "of", "in", "on", "to", "at", "by", "or", "as", "is", "are", "was", "were", "be",
+})
+
+
 def normalize_text(text: str) -> str:
     """Normalize case, ligatures, hyphens, Greek letters, superscripts and whitespace."""
     if not text:
         return ""
-    t = (
-        text.replace("\u00ad", "")
-        .replace("\ufb01", "fi")
-        .replace("\ufb02", "fl")
-        .replace("\ufb00", "ff")
-        .replace("\u00a0", " ")
-        .replace("\u2009", " ")
-    )
-    for k, v in _GREEK_MAP.items():
-        t = t.replace(k, v)
-    t = t.lower()
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+    t = text.translate(_NORM_TRANS).lower()
+    return _WS_COLLAPSE_RE.sub(" ", t).strip()
 
 
 def _strip_num_commas(s: str) -> str:
@@ -262,21 +271,27 @@ def _extract_label_entities(label: str, aka: str = "") -> list[str]:
     return [norm for norm, _ in _extract_label_entities_typed(label, aka)]
 
 
-def _term_in_text(term_norm: str, hay_norm: str, *, allow_stem: bool = True) -> bool:
+def _term_in_text(
+    term_norm: str,
+    hay_norm: str,
+    *,
+    allow_stem: bool = True,
+    compact_h: Optional[str] = None,
+) -> bool:
     """Check normalized term occurrence with hyphen/space-insensitive and morphological stem fallback."""
     if not term_norm:
         return True
     if term_norm in hay_norm:
         return True
-    compact_t = re.sub(r"[\s\-_/]+", "", term_norm)
-    compact_h = re.sub(r"[\s\-_/]+", "", hay_norm)
-    if len(compact_t) >= 3 and compact_t in compact_h:
+    compact_t = _COMPACT_RE.sub("", term_norm)
+    ch = _COMPACT_RE.sub("", hay_norm) if compact_h is None else compact_h
+    if len(compact_t) >= 3 and compact_t in ch:
         return True
     # Sub-parts for slash/hyphen compounds (e.g. "sno2-ti3c2", "tgf-beta", "pre-tmt")
-    raw_parts = [p for p in re.split(r"[\-/+]", term_norm) if p]
+    raw_parts = [p for p in _SUBPART_SPLIT_RE.split(term_norm) if p]
     if len(raw_parts) >= 2:
         parts = [p for p in raw_parts if len(p) >= 2 and p not in _BENIGN_LABEL_WORDS]
-        if parts and all(_term_in_text(p, hay_norm, allow_stem=allow_stem) for p in parts):
+        if parts and all(_term_in_text(p, hay_norm, allow_stem=allow_stem, compact_h=ch) for p in parts):
             return True
     # Morphological stem fallback for alphabetic English prose words (e.g. phosphorylation <-> phosphorylated)
     if allow_stem and term_norm.isascii() and term_norm.isalpha() and len(term_norm) >= 6:
@@ -1275,7 +1290,7 @@ def audit_ledger_evidence(
 
         # Grade strong vs weak: strong if primary entity appears in cited unit (or neighbor);
         # composite workflow/compartment group headers whose constituent terms are all verified in materials are strong.
-        if not ents or any(_term_in_text(e, cited_norm, allow_stem=is_group) for e in ents):
+        if not ents or any(_term_in_text(e, cited_norm) for e in ents):
             return "strong"
         if is_group and not missing_ents and len(ents) >= 2:
             return "strong"
@@ -1542,9 +1557,10 @@ def audit_ledger_evidence(
             pols = (pols - {"negative"}) | {"positive"}
 
         if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
-            if "neutral_modification" in pols and "positive" not in pols and "negative" not in pols:
-                # Neutral modifications (e.g. phosphorylation, dephosphorylation, cleavage) can be activating OR inhibitory;
-                # never force '->' — only verify no explicit opposite net-effect statement in why= (checked in JD7).
+            if ("neutral_modification" in pols or "neutral_relation" in pols) and "positive" not in pols and "negative" not in pols:
+                # Neutral modifications (phosphorylation, cleavage, ...) & direction-neutral relation verbs
+                # (reaches, exhibits, targets, protects, delays, segregates, regulates, ...) can appear on
+                # activating, inhibitory, binding, or workflow arrows without forcing a polarity hard-fail.
                 pass
             elif is_redox_reduction and e.op in ("->", "=>"):
                 # Chemical / biochemical redox reduction is valid on both '=>' and '->'
@@ -1589,7 +1605,7 @@ def audit_ledger_evidence(
                     jd_warns["JD2"].append(f"L{e.line_no} {e.id}: ambiguous verb {e.verb!r}")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
                 elif expected_op is not None and e.op != expected_op:
-                    if _has_ok(e, "sign") and e.why.strip() and not why_contra:
+                    if (_has_ok(e, "sign") or (e.op == "-|" and _has_ok(e, "negation"))) and e.why.strip() and not why_contra:
                         audit.attention.append(AttentionItem(
                             "JD2", e.line_no, e.id, "resolved",
                             f"Sign override accepted for {e.src} {e.op} {e.dst} (verb={e.verb!r})",
@@ -2017,17 +2033,60 @@ def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> 
     norm_terms = [normalize_text(t) for t in terms if t.strip()]
     if not norm_terms:
         return []
-    scored: list[tuple[float, int, str, EvidenceUnit]] = []
-    for u in units:
-        un = normalize_text(u.text)
-        hits = sum(1 for t in norm_terms if _term_in_text(t, un))
-        if hits == 0:
-            continue
-        sc = hits * 10.0 + (3.0 if u.is_caption else 0.0) + (2.0 if u.page and u.page <= 5 else 0.0)
-        if len(u.text) <= 280:
-            sc += 2.0
-        scored.append((sc, u.page, u.id, u))
-    scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+
+    def _run_score(qterms: list[str]) -> list[tuple[float, int, str, EvidenceUnit]]:
+        num_res: dict[str, re.Pattern[str]] = {
+            t: re.compile(rf"(?<![\d.]){re.escape(t)}(?![\d.])")
+            for t in qterms
+            if _PURE_NUM_TOKEN_RE.match(t)
+        }
+        out: list[tuple[float, int, str, EvidenceUnit]] = []
+        matched_rows: set[str] = set()
+        cell_candidates: list[tuple[float, int, str, EvidenceUnit]] = []
+        for u in units:
+            un = normalize_text(u.text)
+            ch = _COMPACT_RE.sub("", un)
+            hits = 0
+            for t in qterms:
+                nre = num_res.get(t)
+                if nre is not None:
+                    if nre.search(un):
+                        hits += 1
+                elif _term_in_text(t, un, compact_h=ch):
+                    hits += 1
+            if hits == 0:
+                continue
+            sc = hits * 10.0 + (3.0 if u.is_caption else 0.0) + (2.0 if u.page and u.page <= 5 else 0.0)
+            if u.kind in ("pdf", "text"):
+                sc += 4.0
+            if len(u.text) <= 280:
+                sc += 2.0
+            rec = (sc, u.page, u.id, u)
+            if u.kind == "table_cell":
+                cell_candidates.append(rec)
+            else:
+                if u.kind == "table":
+                    matched_rows.add(u.id)
+                out.append(rec)
+        # Skip redundant table_cell matches whose parent table row already matched
+        for rec in cell_candidates:
+            parent_id = rec[2].rsplit(".", 1)[0]
+            if parent_id in matched_rows and len(out) >= min(limit, 4):
+                continue
+            out.append(rec)
+        out.sort(key=lambda x: (-x[0], x[1], x[2]))
+        return out
+
+    scored = _run_score(norm_terms)
+    # Auto-split a single long quoted multi-word query (>= 4 words) when exact phrase yields 0 hits
+    if not scored and len(norm_terms) == 1:
+        raw_words = [w.strip(",.;:()[]{}\"'") for w in norm_terms[0].split()]
+        words = [w for w in raw_words if len(w) >= 2 and w not in _FIND_STOPWORDS]
+        if len(raw_words) >= 4:
+            if not words:
+                words = [w for w in raw_words if len(w) >= 2]
+            if len(words) >= 2:
+                scored = _run_score(words[:10])
     return [(sc, u) for sc, _, _, u in scored[:limit]]
 
 

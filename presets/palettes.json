@@ -37,7 +37,8 @@
     {"fill": "#EFEBF5", "stroke": "#6F5A8A"},
     {"fill": "#FAF2DE", "stroke": "#A6762C"},
     {"fill": "#E8F0F8", "stroke": "#3A6A9B"},
-    {"fill": "#EAF4F8", "stroke": "#387596"}
+    {"fill": "#EAF4F8", "stroke": "#387596"},
+    {"fill": "#EAF6F4", "stroke": "#1F7A68"}
   ],
   "contrast_policy": {
     "canvas_bg": "#FFFFFF",

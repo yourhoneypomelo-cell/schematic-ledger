@@ -26,6 +26,7 @@ from xml.sax.saxutils import escape
 from . import MEMBRANE_STYLE
 from .icons import (
     catalyst_palette_for_group,
+    has_explicit_stage_prefix,
     lighten_hex,
     mix_hex,
     render_catalyst_lattice_motif,
@@ -66,7 +67,29 @@ _KNOWN_CHEM_FORMULAS = {
     "Cu2O", "Ag2O", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2", "Fe2O3", "Fe3O4", "Al2O3", "Co3O4",
     "CaCO3", "NaHCO3", "KHCO3", "Na2CO3", "K2CO3", "Na2SO4", "H2SO4", "HNO3", "H3PO4", "H2O2",
     "BaH2", "NH4Cl", "NiCl2", "CuCl2", "FeCl3", "MgCl2", "CaCl2",
+    "CH3OH", "CH3COOH", "CH3COO", "NH2OH", "H3O", "N2O", "H2S", "SF6", "BF4", "PF6", "CH3CN",
 }
+
+# Biological / channel / viral / protein identifiers that resemble inorganic formulas (must stay baseline!)
+_BIO_FORMULA_GUARD_RE = re.compile(
+    r"^(?:CoV\d+|NaV\d+(?:\.\d+)?|CaV\d+(?:\.\d+)?|KV\d+(?:\.\d+)?|ClC\d+|BCl\d+|ZnF\d+|CD\d+[A-Za-z]?|PD\d+|H\d+K\d+(?:me\d*|ac)?)$"
+)
+_RANGE_PREV_WORDS = frozenset({
+    "day", "days", "week", "weeks", "month", "months", "year", "years",
+    "page", "pages", "pp", "fig", "figure", "table", "lane", "lanes",
+    "sample", "samples", "step", "stage", "group", "clone", "line", "age", "ages", "grade", "p", "n",
+})
+_CLASS_PREV_WORDS = frozenset({
+    "type", "class", "vitamin", "vit", "group", "grade", "stage", "phase", "factor",
+    "family", "subfamily", "subtype", "isoform", "panel", "figure", "fig", "table",
+    "lane", "clone", "strain", "patient", "cohort", "sample", "arm", "case", "tier",
+    "section", "part", "appendix", "box", "block", "well", "plate", "column", "row",
+    "channel", "complex", "subunit", "chain", "region", "zone", "site",
+    "hla", "mhc", "apo", "apolipoprotein", "collagen", "interferon", "ifn",
+    "hepatitis", "influenza", "annexin", "cathepsin", "cyclin", "laminin", "myosin",
+    "tubulin", "keratin", "histone", "caspase", "protein", "kinase", "receptor",
+    "antibody", "series", "model", "version", "format", "formula", "variant",
+})
 
 # Element/simple-radical bases valid directly before an ionic charge (e.g. H+, OH-, Ca2+, Fe3+, Zr4+, La3+, Cl-, N3-)
 _ION_SIMPLE_BASES = {
@@ -79,7 +102,7 @@ _ION_SIMPLE_BASES = {
 
 # Physically valid unit exponents only (guards amino-acid residues like K63, K158, K48, S6 from superscripting!)
 _UNIT_EXP_RE = re.compile(
-    r"^(?:(cm|mm|nm|μm|um|m|s)([-−][1-4]|[23])|(min|h|L|mL|mol|mmol|μmol|K|g|mg|kg|V|A|W)([-−][1-4]))$"
+    r"^(?:(cm|mm|nm|μm|um|m|s|Å)([-−][1-4]|[23])|(min|h|L|mL|mol|mmol|μmol|K|g|mg|kg|V|A|W)([-−][1-4]))$"
 )
 
 
@@ -129,6 +152,12 @@ def _is_chemical_formula_part(part: str) -> bool:
     # Strip optional leading/trailing adsorption asterisk (*CHx, COH*)
     core = part.strip("*")
     if not core:
+        return False
+    # Check curated chemical whitelist FIRST so HCO3, HNO3, HPO4, HSO4, KHCO3, MAPbI3, FAPbI3 are never rejected!
+    if core in _KNOWN_CHEM_FORMULAS:
+        return True
+    # Protect biological / viral / ion-channel IDs (CoV2, NaV1.5, CaV1.2, KV1.3, ClC2, BCl2, ZnF2, CDn, PDn)
+    if _BIO_FORMULA_GUARD_RE.match(core):
         return False
     # Reject all-caps 3+ letter acronyms with trailing digits (CDH1, PHF2, STAT3, PI3K, DUSP3, AMPK, LUAD, GPX4)
     if re.match(r"^[A-Z]{3,}\d+[A-Z]?$", core):
@@ -194,6 +223,10 @@ def _split_chemical_part(part: str) -> list[tuple[str, str]]:
         part = part[:-1]
 
     pos = 0
+    # Handle hybrid organic-inorganic perovskite cations MA/FA (MAPbI3 -> MAPbI₃, FAPbI3 -> FAPbI₃)
+    if part.startswith(("MA", "FA")) and len(part) >= 5 and _CHEM_UNIT_RE.match(part, 2):
+        runs.append((part[:2], ""))
+        pos = 2
     while pos < len(part):
         m = _CHEM_UNIT_RE.match(part, pos)
         if not m:
@@ -382,11 +415,14 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
     runs: list[tuple[str, str]] = []
     # Split whitespace AND CJK <-> non-CJK transitions so embedded formulas in Chinese text (e.g. "抑制H2O2产生") format cleanly!
     raw_pieces = re.split(r"(\s+|[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)", text)
+    prev_word = ""
     for chunk in raw_pieces:
         if not chunk:
             continue
         if chunk.isspace() or ("\u4e00" <= chunk[0] <= "\u9fff") or ("\u3000" <= chunk[0] <= "\u303f") or ("\uff00" <= chunk[0] <= "\uffef"):
             runs.append((chunk, ""))
+            if not chunk.isspace():
+                prev_word = ""
             continue
 
         lead, body, trail = _strip_outer_punctuation(chunk)
@@ -397,6 +433,7 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
                 runs.append((trail, ""))
             continue
 
+        prev_low = prev_word.lower()
         # 0) Special reaction-hyphen token eNO3-RR / NO3-RR / NO2-RR -> eNO₃⁻RR / NO₃⁻RR
         m_ion_rr = re.match(r"^(e?)([A-Z][a-z]?(?:[A-Z][a-z]?)?)(\d+)(-|−)(RR)$", body)
         if m_ion_rr and _is_chemical_formula_part(m_ion_rr.group(2) + m_ion_rr.group(3)):
@@ -408,10 +445,37 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
             ])
             if trail:
                 runs.append((trail, ""))
+            prev_word = body
+            continue
+
+        # 0b) Middle-dot / dot-operator compound units (e.g. W·m-2, mA·cm-2, S⋅m-1)
+        if ("·" in body or "⋅" in body) and not _is_chemical_formula_part(body):
+            dot_parts = re.split(r"([·⋅])", body)
+            for dp in dot_parts:
+                if not dp:
+                    continue
+                if dp in ("·", "⋅"):
+                    runs.append((dp, ""))
+                else:
+                    runs.extend(_tokenize_single_chem_or_plain(dp))
+            if trail:
+                runs.append((trail, ""))
+            prev_word = body
+            continue
+
+        # 0c) Compact scientific notation with multiplication sign (e.g. 1×10-5, 2.5×10-4)
+        m_sci_mul = re.match(r"^(\d+(?:\.\d+)?[×x]10)([-−]\d{1,2})$", body)
+        if m_sci_mul:
+            runs.extend([(m_sci_mul.group(1), ""), (m_sci_mul.group(2).replace("-", "−"), "sup")])
+            if trail:
+                runs.append((trail, ""))
+            prev_word = body
             continue
 
         # 1) Whole-token match first (unit exponent, ion like NO3-/Ca2+/Auδ+/e-/h+, bandgap Eg, formula like Ni(OH)x)
         mu = _match_unit_exp(body)
+        if mu is not None and re.match(r"^[AKVWsghm][-−][1-4]$", body) and prev_low in _CLASS_PREV_WORDS:
+            mu = None  # Guard "Type A-1", "Vitamin K-1", "Class V-2" from superscripting!
         if mu is not None:
             runs.append((mu[0], ""))
             runs.append((mu[1], "sup"))
@@ -425,7 +489,7 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
             runs.extend(_split_ion_token(body) or [])
         elif _is_chemical_formula_part(body):
             runs.extend(_split_chemical_part(body))
-        elif re.match(r"^10([-−][1-9])$", body):
+        elif re.match(r"^10([-−][1-9])$", body) and prev_low not in _RANGE_PREV_WORDS:
             runs.extend([("10", ""), (body[2:].replace("-", "−"), "sup")])
         elif re.match(r"^Eg(=.*)?$", body):
             runs.append(("E", ""))
@@ -486,6 +550,7 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
 
         if trail:
             runs.append((trail, ""))
+        prev_word = body
     return runs
 
 
@@ -1415,20 +1480,28 @@ def render_svg(
     w_mm = layout.width_mm
     h_mm = layout.height_mm
 
+    title_meta = (layout.ledger.figure.title or "Scientific Schematic").strip()
+    desc_meta = (
+        f"Editable layered {layout.ledger.figure.kind} schematic ({len(layout.nodes)} nodes, "
+        f"{len(layout.edges)} relations, {len(layout.groups)} groups, {len(layout.panels)} data panels)."
+    )
     lines: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" id="figure-root" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" id="figure-root" '
         f'width="{_f(w_mm)}mm" height="{_f(h_mm)}mm" '
         f'viewBox="0 0 {_f(w_pt)} {_f(h_pt)}" '
         f'data-kind="{_esc(layout.ledger.figure.kind)}" '
         f'data-scale="{_esc(layout.ledger.figure.scale)}">',
+        f'  <title>{_esc(title_meta)}</title>',
+        f'  <desc>{_esc(desc_meta)}</desc>',
     ]
 
     # Editorial <defs> linear/radial gradients for Nature Reviews sculptural depth
     lines.extend(_render_defs(layout))
 
     # Layer 1: Background (pure open CNS white canvas — no dashboard card border around panel a)
-    lines.append('  <g id="layer-background">')
+    lines.append('  <g id="layer-background" inkscape:groupmode="layer" inkscape:label="Background">')
     lines.append(
         f'    <rect id="canvas-bg" x="0.00" y="0.00" width="{_f(w_pt)}" height="{_f(h_pt)}" fill="#FFFFFF" stroke="none"/>'
     )
@@ -1445,26 +1518,26 @@ def render_svg(
     for n in layout.nodes:
         if n.spec.group:
             grp_node_cys.setdefault(n.spec.group, []).append(n.rect.cy)
-    lines.append('  <g id="layer-groups">')
+    lines.append('  <g id="layer-groups" inkscape:groupmode="layer" inkscape:label="Groups">')
     wf_stage_counter = 0
     for idx_g, g in enumerate(layout.groups):
         cys = grp_node_cys.get(g.spec.id)
         band_cy = (sum(cys) / len(cys)) if cys else None
         stage_n = 0
-        if getattr(g, "motif", "") == "workflow_stage":
+        if getattr(g, "motif", "") == "workflow_stage" and not has_explicit_stage_prefix(g.spec.label):
             wf_stage_counter += 1
             stage_n = wf_stage_counter
         lines.extend(_render_group(g, font_stack, group_index=idx_g, band_cy=band_cy, stage_num=stage_n))
     lines.append("  </g>")
 
     # Layer 3: Nodes
-    lines.append('  <g id="layer-nodes">')
+    lines.append('  <g id="layer-nodes" inkscape:groupmode="layer" inkscape:label="Nodes">')
     for n in layout.nodes:
         lines.extend(_render_node(n, font_stack))
     lines.append("  </g>")
 
     # Layer 4: Edges (one group per relation + clean overlay labels)
-    lines.append('  <g id="layer-edges">')
+    lines.append('  <g id="layer-edges" inkscape:groupmode="layer" inkscape:label="Edges">')
     for e in layout.edges:
         lines.extend(_render_edge(e, font_stack))
     if any(e.label_lines and e.label_rect is not None for e in layout.edges):
@@ -1475,7 +1548,7 @@ def render_svg(
     lines.append("  </g>")
 
     # Layer 5: Data Panels
-    lines.append('  <g id="layer-panels">')
+    lines.append('  <g id="layer-panels" inkscape:groupmode="layer" inkscape:label="Data Panels">')
     for p in layout.panels:
         if extra_panel_svgs and p.spec.id in extra_panel_svgs:
             lines.append(extra_panel_svgs[p.spec.id])
@@ -1484,7 +1557,7 @@ def render_svg(
     lines.append("  </g>")
 
     # Layer 6: Annotations (title, panel letter a, legend, caption)
-    lines.append('  <g id="layer-annotations">')
+    lines.append('  <g id="layer-annotations" inkscape:groupmode="layer" inkscape:label="Annotations">')
     if layout.title_rect is not None and layout.title_lines:
         tr = layout.title_rect
         lh = layout.title_font_size * 1.28

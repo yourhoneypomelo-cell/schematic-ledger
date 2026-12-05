@@ -52,14 +52,14 @@
   },
   "semantic_shapes": ["rect", "pill", "capsule", "hexagon", "diamond", "ellipse", "slab"],
   "ptm_badges": ["P", "Palm", "Ub", "Ac", "Me"],
-  "compartment_motifs": ["compartment", "membrane", "nucleus", "catalyst", "mitochondria", "workflow_stage"],
+  "compartment_motifs": ["compartment", "membrane", "nucleus", "catalyst", "mitochondria", "workflow_stage", "device_stack", "cytoplasm"],
   "vector_icons": [
     "molecule", "catalyst", "enzyme", "receptor", "dna", "complex", "drug", "ferroptosis",
     "cell", "clinical", "redox", "tube", "antibody", "scissors", "column", "tag",
     "spectrum", "electrode", "absorber", "transport", "nanosheet", "metric", "defect", "gear"
   ],
   "chart_types": ["bar", "line", "hbar", "scatter", "heatmap", "box"],
-  "chart_features": ["multi_series", "paired_error_bars", "scale_log_minor_ticks", "ols_linear_fit", "2d_multipanel_grid"],
+  "chart_features": ["multi_series", "paired_error_bars", "scale_log_minor_ticks", "auto_log_x_line", "pow10_x_ticks", "ols_linear_fit", "2d_multipanel_grid"],
   "node_types": {
     "drug": {"shape": "pill", "rx": 9},
     "ligand": {"shape": "pill", "rx": 9},

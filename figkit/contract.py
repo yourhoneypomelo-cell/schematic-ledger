@@ -246,16 +246,19 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
         if isinstance(val, str) and val.strip():
             raw_pairs.append((k, val.strip()))
 
-    for wo_key in ("output_files", "deliverables"):
-        wf = contract.workorder.get(wo_key)
-        if isinstance(wf, dict):
-            for k, val in wf.items():
-                if isinstance(val, str) and val.strip():
-                    raw_pairs.append((str(k), val.strip()))
-        elif isinstance(wf, list):
-            for idx, val in enumerate(wf):
-                if isinstance(val, str) and val.strip():
-                    raw_pairs.append((f"{wo_key}_{idx}", val.strip()))
+    for src_dict in (contract.workorder, contract.raw_case):
+        if not isinstance(src_dict, dict):
+            continue
+        for wo_key in ("output_files", "deliverables"):
+            wf = src_dict.get(wo_key)
+            if isinstance(wf, dict):
+                for k, val in wf.items():
+                    if isinstance(val, str) and val.strip():
+                        raw_pairs.append((str(k), val.strip()))
+            elif isinstance(wf, list):
+                for idx, val in enumerate(wf):
+                    if isinstance(val, str) and val.strip():
+                        raw_pairs.append((f"{wo_key}_{idx}", val.strip()))
 
     out_root = out_dir.resolve()
     targets: list[tuple[str, str, Path]] = []
@@ -439,10 +442,10 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     if isinstance(cr, dict):
         for list_k in ("applied", "refused", "dangling_connectors"):
             lv = cr.get(list_k)
-            if isinstance(lv, list) and len(lv) > 8:
-                cr[list_k] = lv[:8]
+            if isinstance(lv, list) and len(lv) > 25:
+                cr[list_k] = lv[:25]
                 trimmed.setdefault("_truncated", {})[f"change_records.{list_k}"] = {
-                    "shown": 8, "total": len(lv), "full_file": "edit_record.json",
+                    "shown": 25, "total": len(lv), "full_file": "edit_record.json",
                 }
         if _pretty_len(trimmed) <= max_bytes:
             return trimmed
@@ -517,17 +520,37 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if _pretty_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2b: Offload source_excerpts & redundant default fields before touching compliance_checks schema or content_map rows
-    if "source_excerpts" in trimmed:
-        n_exc = len(trimmed.pop("source_excerpts") or {})
-        trimmed.setdefault("_truncated", {})["source_excerpts"] = {
-            "shown": 0, "total": n_exc, "full_file": "content_map.json",
-        }
-        if _pretty_len(trimmed) <= max_bytes:
-            return trimmed
+    def _ind1_len(obj: dict[str, Any]) -> int:
+        return len((json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
 
-    # Drop redundant "target_source": "default" on compliance_checks (preserves 100% of {id, target, method, expected, observed, verdict})
-    # and inline "locator" / default "version": "v1" on content_map (full records live in output/content_map.json).
+    # Before evicting source_excerpts, content_map rows, or full-schema compliance_checks,
+    # accept indent=1 multi-line JSON (~20-25% smaller than indent=2, still fully readable!).
+    if _ind1_len(trimmed) <= max_bytes:
+        return trimmed
+
+    # Step 2b: Trim verbose export_artifact.artifacts attempt logs (NEVER strip directory prefix from `path`! CT2 relies on real paths)
+    # and drop redundant default "target_source": "default" on compliance_checks before offloading source_excerpts.
+    ea_now = trimmed.get("export_artifact")
+    if isinstance(ea_now, dict) and isinstance(ea_now.get("artifacts"), dict):
+        slim_arts = {}
+        changed_ea = False
+        for ak, av in ea_now["artifacts"].items():
+            if isinstance(av, dict):
+                sav = dict(av)
+                if "attempts" in sav:
+                    sav.pop("attempts", None)
+                    changed_ea = True
+                if "error" in sav and not sav["error"]:
+                    sav.pop("error", None)
+                    changed_ea = True
+                slim_arts[ak] = sav
+            else:
+                slim_arts[ak] = av
+        if changed_ea:
+            trimmed["export_artifact"] = {**ea_now, "artifacts": slim_arts}
+            if _ind1_len(trimmed) <= max_bytes:
+                return trimmed
+
     chks_def = trimmed.get("compliance_checks")
     if isinstance(chks_def, list):
         chks_clean = []
@@ -542,9 +565,11 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 chks_clean.append(c)
         if changed_def:
             trimmed["compliance_checks"] = chks_clean
-            if _pretty_len(trimmed) <= max_bytes:
+            if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
+    # Drop inline "locator" / default "version": "v1" on content_map (full records live in output/content_map.json).
+    # IMPORTANT: always keep `export_check` as a dict (never mutate dict -> str).
     cm_loc = trimmed.get("content_map")
     if isinstance(cm_loc, list):
         cm_slim = []
@@ -558,39 +583,21 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 if cit.get("version") == "v1":
                     cit.pop("version", None)
                     changed_loc = True
-                ec = cit.get("export_check")
-                if isinstance(ec, dict) and ec:
-                    cit["export_check"] = ",".join(f"{k}={'1' if v else '0'}" for k, v in ec.items())
-                    changed_loc = True
                 cm_slim.append(cit)
             else:
                 cm_slim.append(it)
         if changed_loc:
             trimmed["content_map"] = cm_slim
-            if _pretty_len(trimmed) <= max_bytes:
+            if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Trim verbose export_artifact.artifacts attempt logs before ever stripping compliance_checks metadata
-    ea_now = trimmed.get("export_artifact")
-    if isinstance(ea_now, dict) and isinstance(ea_now.get("artifacts"), dict):
-        slim_arts = {}
-        changed_ea = False
-        for ak, av in ea_now["artifacts"].items():
-            if isinstance(av, dict):
-                sav = {k: v for k, v in av.items() if k not in ("attempts", "error") or v}
-                if "attempts" in sav:
-                    sav.pop("attempts", None)
-                    changed_ea = True
-                if isinstance(sav.get("path"), str) and ("/" in sav["path"] or "\\" in sav["path"]):
-                    sav["path"] = Path(sav["path"]).name
-                    changed_ea = True
-                slim_arts[ak] = sav
-            else:
-                slim_arts[ak] = av
-        if changed_ea:
-            trimmed["export_artifact"] = {**ea_now, "artifacts": slim_arts}
-            if _pretty_len(trimmed) <= max_bytes:
-                return trimmed
+    if "source_excerpts" in trimmed:
+        n_exc = len(trimmed.pop("source_excerpts") or {})
+        trimmed.setdefault("_truncated", {})["source_excerpts"] = {
+            "shown": 0, "total": n_exc, "full_file": "content_map.json",
+        }
+        if _ind1_len(trimmed) <= max_bytes:
+            return trimmed
 
     # Step 2c: Stratify very large schematic content_map (> 24 rows) before ever stripping check metadata
     cm_val = trimmed.get("content_map")
@@ -601,7 +608,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             "total": len(cm_val),
             "full_file": "content_map.json",
         }
-        if _pretty_len(trimmed) <= max_bytes:
+        if _ind1_len(trimmed) <= max_bytes:
             return trimmed
 
     # Step 2d (Emergency fallback only): Compact boilerplate keys on PASSING compliance_checks while preserving 100%
@@ -621,7 +628,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             for c in chks_now
         ]
         trimmed["compliance_checks"] = compacted_chks
-        if _pretty_len(trimmed) <= max_bytes:
+        if _ind1_len(trimmed) <= max_bytes:
             return trimmed
 
     # Step 3: Further tighten secondary list head counts to keep pretty indent=2 JSON whenever possible
@@ -679,7 +686,11 @@ def write_result_json(
     if len(raw_pretty.encode("utf-8")) <= max_bytes:
         text = raw_pretty
     else:
-        text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
+        raw_ind1 = json.dumps(bounded, ensure_ascii=False, indent=1) + "\n"
+        if len(raw_ind1.encode("utf-8")) <= max_bytes:
+            text = raw_ind1
+        else:
+            text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
 
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_path.write_bytes(text.encode("utf-8"))

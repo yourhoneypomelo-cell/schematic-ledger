@@ -22,7 +22,7 @@ from . import (
     SIZE_WIDTH_MM,
     STRUCTURE_LAYER_CYCLE,
 )
-from .icons import infer_group_motif, infer_node_icon
+from .icons import has_explicit_stage_prefix, infer_group_motif, infer_node_icon
 from .ledger import EdgeSpec, GroupSpec, Ledger, NodeSpec, PanelSpec
 
 MM_TO_PT = 72.0 / 25.4
@@ -271,12 +271,21 @@ def measure_text_pt(text: str, font_size: float, bold: bool = False) -> float:
     return total * font_size * scale
 
 
-_CJK_PUNCT_NO_LEAD = set("，。；：、）】》」』！？,.);:!?")
+_CJK_PUNCT_NO_LEAD = set("，。；：、）】》」』！？·•・,.);:!?")
 _CJK_PUNCT_NO_TRAIL = set("（【《「『“‘(")
 
 
 def _has_cjk(text: str) -> bool:
     return any(0x2E80 <= ord(ch) <= 0x9FFF for ch in text)
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    return 0x2E80 <= ord(ch) <= 0x9FFF
+
+
+def _is_fw_cjk_punct(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x3000 <= cp <= 0x303F) or (0xFF00 <= cp <= 0xFFEF) or (0x2018 <= cp <= 0x201F)
 
 
 def _split_wrappable_tokens(text: str) -> list[str]:
@@ -308,8 +317,11 @@ def _split_wrappable_tokens(text: str) -> list[str]:
 def _join_tokens(cur: str, tok: str) -> str:
     if not cur:
         return tok
-    # Omit artificial space between two CJK tokens or around fullwidth CJK punctuation
-    if ord(cur[-1]) >= 0x2E80 or ord(tok[0]) >= 0x2E80:
+    # Omit artificial space only between two CJK ideographs, around fullwidth CJK punct, or tight delimiters
+    c_end, t_beg = cur[-1], tok[0]
+    if (_is_cjk_ideograph(c_end) and _is_cjk_ideograph(t_beg)) or _is_fw_cjk_punct(c_end) or _is_fw_cjk_punct(t_beg):
+        return f"{cur}{tok}"
+    if c_end in "([" or t_beg in ")]·•・,.;:!?":
         return f"{cur}{tok}"
     return f"{cur} {tok}"
 
@@ -1084,24 +1096,33 @@ def layout_figure(
         # Compute generous per-column gap (extra clearance for inter-group borders, horizontal edge labels,
         # parallel horizontal edges, and structure-stack side carrier arrows — P2/P4/P14)
         base_col_gap = (22.0 if (is_narrow or n_cols >= 4) else (28.0 if kind == "workflow" else 34.0)) * h_scale
+        grp_box_spans: dict[str, tuple[int, int, int, int]] = {}
+        for _g in ledger.groups:
+            _gm = [grid_pos[n.id] for n in ledger.nodes if _g.id in _group_ancestors(n.group, gmap)]
+            if _gm:
+                grp_box_spans[_g.id] = (
+                    min(p[0] for p in _gm),
+                    max(p[0] for p in _gm),
+                    min(p[1] for p in _gm),
+                    max(p[1] for p in _gm),
+                )
+        occ_rc = {grid_pos[n.id] for n in ledger.nodes}
         col_gaps: list[float] = []
         for c in range(n_cols - 1):
-            # Compare group ownership per row so horizontal row-band groups (e.g. stacked workflow stages)
-            # never hallucinate vertical inter-group column gutters between same-stage columns!
+            # Use true per-group bounding spans so empty ragged cells never hallucinate phantom +22/+13 pt gutters!
             has_distinct_both = False
             has_distinct_one = False
             for rr in range(n_rows):
-                gl_r = {n.group for n in ledger.nodes if grid_pos[n.id] == (rr, c) and n.group}
-                gr_r = {n.group for n in ledger.nodes if grid_pos[n.id] == (rr, c + 1) and n.group}
-                if gl_r != gr_r:
-                    if gl_r and gr_r:
-                        has_distinct_both = True
-                    elif gl_r or gr_r:
-                        has_distinct_one = True
+                left_closes = any(r1 <= rr <= r2 and c2 == c for r1, r2, _c1, c2 in grp_box_spans.values())
+                right_opens = any(r1 <= rr <= r2 and c1 == c + 1 for r1, r2, c1, _c2 in grp_box_spans.values())
+                if left_closes and right_opens:
+                    has_distinct_both = True
+                elif (left_closes and (rr, c + 1) in occ_rc) or (right_opens and (rr, c) in occ_rc):
+                    has_distinct_one = True
             if has_distinct_both:
-                extra = 30.0 * h_scale  # Both sides are in distinct groups on the same row
+                extra = 30.0 * h_scale  # Two group boxes literally meet between col c and c+1 on row rr
             elif has_distinct_one:
-                extra = 22.0 * h_scale  # One side is grouped on the same row
+                extra = 22.0 * h_scale  # One group box meets an occupied node across col c / c+1 on row rr
             else:
                 extra = 0.0
             # Structure stacks route vertical carrier arrows along the right side of col c
@@ -1182,7 +1203,8 @@ def layout_figure(
                         gw_half = measure_text_pt(g.label, group_font, bold=True) * 0.56 + 10.0
                         if gw_half > min_w_for_word:
                             min_w_for_word = max(min_w_for_word, min(124.0, gw_half))
-                col_min_word.append(max(58.0 if is_narrow else 72.0, min_w_for_word))
+                base_cw_floor = 58.0 if is_narrow else (62.0 if _h_compact_level >= 2 else 72.0)
+                col_min_word.append(max(base_cw_floor, min_w_for_word))
                 col_demand.append(max(min_w_for_word, min(186.0, max_lbl * 0.62 + 22.0)))
 
         # If total single-word floor exceeds available width, widen canvas cleanly rather than splitting words
@@ -1255,10 +1277,15 @@ def layout_figure(
             # Allow lone-node single-row stage banners (grouped single-row banners or long workflow steps)
             # to breathe horizontally instead of wrapping into 4-5 tall skinny lines, while keeping
             # ungrouped mechanism cascades strictly aligned inside their column gutters!
+            other_multirow_spans_r = any(
+                gid != node.group and r1 <= r <= r2 and r2 > r1
+                for gid, (r1, r2) in g_row_spans_pre.items()
+            )
             can_lone_expand = (
                 kind != "structure"
                 and n_cols >= 2
                 and row_node_counts.get(r, 0) == 1
+                and not other_multirow_spans_r
                 and len(node.label.strip()) >= 24
                 and (
                     (bool(node.group) and g_row_spans_pre.get(node.group, (r, r)) == (r, r))
@@ -1771,10 +1798,12 @@ def layout_figure(
     ):
         eff_scale_w = base_width_mm / max(1.0, result.width_mm)
         cur_printed_f = result.metrics.min_font_pt * eff_scale_w
+        cur_printed_s = result.metrics.min_stroke_pt * eff_scale_w
         f_target = float(target_min_font_pt or 6.0)
-        if cur_printed_f < f_target + 0.05:
+        if cur_printed_f < f_target + 0.05 or cur_printed_s < 0.50:
             best_w = result
             best_pf = cur_printed_f
+            best_ps = cur_printed_s
             for hlvl in (1, 2):
                 cand = layout_figure(
                     ledger,
@@ -1788,6 +1817,7 @@ def layout_figure(
                 )
                 c_scale_w = base_width_mm / max(1.0, cand.width_mm)
                 c_pf = cand.metrics.min_font_pt * c_scale_w
+                c_ps = cand.metrics.min_stroke_pt * c_scale_w
                 c_clean = (
                     cand.metrics.node_overlaps <= best_w.metrics.node_overlaps
                     and cand.metrics.group_overlaps <= best_w.metrics.group_overlaps
@@ -1795,11 +1825,17 @@ def layout_figure(
                     and cand.metrics.label_node_overlaps <= best_w.metrics.label_node_overlaps
                     and cand.metrics.edges_through_nodes <= best_w.metrics.edges_through_nodes
                     and cand.metrics.bounds_violations <= best_w.metrics.bounds_violations
+                    and cand.metrics.text_overflows <= best_w.metrics.text_overflows
+                    and cand.metrics.edges_through_group_headers <= best_w.metrics.edges_through_group_headers
+                    and cand.metrics.squished_arrowheads <= best_w.metrics.squished_arrowheads
                 )
-                if c_clean and c_pf > best_pf + 0.05:
+                improves_font = c_pf > best_pf + 0.05
+                improves_stroke = best_ps < 0.50 and c_ps > best_ps + 0.01 and c_pf >= best_pf - 0.02
+                if c_clean and (improves_font or improves_stroke):
                     best_w = cand
                     best_pf = c_pf
-                    if best_pf >= f_target + 0.05 and best_w.width_mm <= base_width_mm * 1.06:
+                    best_ps = c_ps
+                    if best_pf >= f_target + 0.05 and best_ps >= 0.50 and best_w.width_mm <= base_width_mm * 1.06:
                         break
             result = best_w
 
@@ -1816,7 +1852,8 @@ def layout_figure(
             best = result
             best_h = eff_h_mm
             min_f_floor = max(5.2, float(target_min_font_pt or 6.0) - 0.15)
-            for lvl, h_lvl in ((1, _h_compact_level), (2, _h_compact_level), (2, max(1, _h_compact_level))):
+            # Deduplicate (compact_level, h_compact_level) pairs to eliminate redundant layout passes
+            for lvl, h_lvl in dict.fromkeys(((1, _h_compact_level), (2, _h_compact_level), (2, max(1, _h_compact_level)))):
                 cand = layout_figure(
                     ledger,
                     locked_positions=None,
@@ -1836,6 +1873,9 @@ def layout_figure(
                     and cand.metrics.label_node_overlaps <= best.metrics.label_node_overlaps
                     and cand.metrics.edges_through_nodes <= best.metrics.edges_through_nodes
                     and cand.metrics.bounds_violations <= best.metrics.bounds_violations
+                    and cand.metrics.text_overflows <= best.metrics.text_overflows
+                    and cand.metrics.edges_through_group_headers <= best.metrics.edges_through_group_headers
+                    and cand.metrics.squished_arrowheads <= best.metrics.squished_arrowheads
                     and cand.metrics.min_font_pt * c_scale >= min_f_floor
                 )
                 if c_clean and c_h < best_h:
@@ -1843,6 +1883,71 @@ def layout_figure(
                     best_h = c_h
                     if best_h <= target_max_height_mm - 1.0:
                         break
+            # Gated last-resort 2-row workflow snake fold for tall single-column 5..8-stage workflows
+            root_grps = [g for g in ledger.groups if not g.parent]
+            if (
+                best_h > target_max_height_mm - 1.0
+                and ledger.figure.kind == "workflow"
+                and not ledger.panels
+                and 5 <= len(root_grps) <= 8
+                and all(not g.parent for g in ledger.groups)
+            ):
+                g_mems = {g.id: [n for n in ledger.nodes if n.group == g.id] for g in root_grps}
+                all_grouped = all(bool(n.group) for n in ledger.nodes)
+                max_per_g = max((len(v) for v in g_mems.values()), default=0)
+                node_col_map = {pn.spec.id: pn.col for pn in best.nodes}
+                is_single_col_stack = (
+                    all_grouped
+                    and 1 <= max_per_g <= 4
+                    and bool(node_col_map)
+                    and len(set(node_col_map.values())) == 1
+                )
+                if is_single_col_stack:
+                    from copy import deepcopy
+                    from .ledger import GridHint
+
+                    sn_ledger = deepcopy(ledger)
+                    sn_roots = [g for g in sn_ledger.groups if not g.parent]
+                    top_k = math.ceil(len(sn_roots) / 2)
+                    top_max_r = max((len([n for n in sn_ledger.nodes if n.group == g.id]) for g in sn_roots[:top_k]), default=1)
+                    for gi, sg in enumerate(sn_roots):
+                        mems_s = [n for n in sn_ledger.nodes if n.group == sg.id]
+                        if gi < top_k:
+                            col_i = gi + 1
+                            r_base = 1
+                        else:
+                            col_i = (gi - top_k) + 1
+                            r_base = top_max_r + 1
+                        r_end = r_base + max(0, len(mems_s) - 1)
+                        sg.at = GridHint(row_start=r_base, row_end=r_end, col_start=col_i, col_end=col_i)
+                        for mi, mn in enumerate(mems_s):
+                            mn.at = GridHint(row_start=r_base + mi, row_end=r_base + mi, col_start=col_i, col_end=col_i)
+                    cand_sn = layout_figure(
+                        sn_ledger,
+                        locked_positions=None,
+                        locked_canvas_w=locked_canvas_w,
+                        locked_schematic_y2=locked_schematic_y2,
+                        target_max_height_mm=None,
+                        target_min_font_pt=target_min_font_pt,
+                        _compact_level=1,
+                        _h_compact_level=1,
+                    )
+                    sn_scale = base_width_mm / max(1.0, cand_sn.width_mm)
+                    sn_h = cand_sn.height_mm * sn_scale
+                    sn_clean = (
+                        cand_sn.metrics.node_overlaps == 0
+                        and cand_sn.metrics.group_overlaps == 0
+                        and cand_sn.metrics.label_overlaps == 0
+                        and cand_sn.metrics.label_node_overlaps == 0
+                        and cand_sn.metrics.edges_through_nodes == 0
+                        and cand_sn.metrics.bounds_violations == 0
+                        and cand_sn.metrics.text_overflows == 0
+                        and cand_sn.metrics.edges_through_group_headers == 0
+                        and cand_sn.metrics.min_font_pt * sn_scale >= min_f_floor
+                    )
+                    if sn_clean and sn_h < best_h * 0.88:
+                        cand_sn.ledger = ledger
+                        best = cand_sn
             return best
 
     return result
@@ -1890,6 +1995,34 @@ def _place_groups(
     hdr_extra = 6.0 if compact_level == 0 else (4.0 if compact_level == 1 else 3.0)
     header_h = group_font * (1.35 if compact_level == 0 else 1.22) + hdr_extra
 
+    _bio_ntypes = {
+        "protein", "kinase", "enzyme", "phosphatase", "receptor", "gene", "tf",
+        "cell", "phenotype", "clinical", "ligand", "drug", "metabolite", "antibody", "complex",
+    }
+    _non_bio_ntypes = {"catalyst", "electrode", "layer", "substrate", "material"}
+    _bio_kw_re = re.compile(
+        r"\b(?:cell|plasma|mitochondri\w*|nucleus|chromatin|cytoplasm|cytosol|lipid|phospholipid|"
+        r"protein|kinase|enzyme|receptor|gene|mrna|apoptosis|ferroptosis|mitophagy|autophagy|"
+        r"signaling|pathway|patient|tumor|cancer|lysosom\w*|endosom\w*|golgi|vesicle)\b|"
+        r"细胞|线粒体|细胞核|胞质|蛋白|激酶|受体|基因|自噬|凋亡|信号通路",
+        re.I,
+    )
+    _mat_kw_re = re.compile(
+        r"\b(?:mof|cof|mxene|zeolite|ceramic|perovskite|electrolyte|electrode|cathode|anode|"
+        r"catalyst|catalytic|osmotic|lamellar|nanosheet|nanochannel|pvdf|ptfe|solar|battery|"
+        r"halide|graphene|tcpp|nafion|electrocataly\w*)\b|"
+        r"层状膜|陶瓷膜|无机膜|渗透膜|纳米通道|多孔膜|电极|催化|电解质|电池|钙钛矿",
+        re.I,
+    )
+    all_lbl_blob = " ".join(
+        [ledger.figure.title] + [g.label for g in ledger.groups] + [n.label for n in ledger.nodes]
+    )
+    bio_score = sum(2 for n in ledger.nodes if (n.ntype or "").lower() in _bio_ntypes) + len(_bio_kw_re.findall(all_lbl_blob))
+    mat_score = sum(2 for n in ledger.nodes if (n.ntype or "").lower() in _non_bio_ntypes) + len(_mat_kw_re.findall(all_lbl_blob))
+    is_bio_ctx: Optional[bool] = (
+        True if (bio_score > 0 and bio_score >= mat_score) else (False if mat_score > 0 else None)
+    )
+
     for idx, g in enumerate(ordered):
         child_rects: list[Rect] = []
         has_child_ptm = False
@@ -1904,7 +2037,7 @@ def _place_groups(
         if not child_rects:
             continue
 
-        motif = infer_group_motif(getattr(g, "style", ""), g.label, ledger.figure.kind)
+        motif = infer_group_motif(getattr(g, "style", ""), g.label, ledger.figure.kind, is_bio_context=is_bio_ctx)
         is_mem = motif == "membrane"
         is_cat = motif == "catalyst"
         pad_x = (base_pad_x + 2.5) if is_mem else base_pad_x
@@ -1916,9 +2049,10 @@ def _place_groups(
         x2 = max(r.x2 for r in child_rects) + pad_x
         y2 = max(r.y2 for r in child_rects) + pad_bottom
 
-        # Ensure header label fits inside group width (account for workflow stage badge when present)
+        # Ensure header label fits inside group width (account for workflow stage badge when shown)
         gw = x2 - x1
-        hdr_pad_extra = 16.0 if motif == "workflow_stage" else 0.0
+        show_badge = (motif == "workflow_stage" and not has_explicit_stage_prefix(g.label))
+        hdr_pad_extra = 18.0 if show_badge else 0.0
         lbl_lines = wrap_plain_text(g.label, group_font, max(50.0, gw - 12.0 - hdr_pad_extra), bold=True)
         real_header_h = max(header_h, len(lbl_lines) * (group_font * 1.22) + hdr_extra)
         if real_header_h > header_h:
@@ -1963,8 +2097,11 @@ def _pick_sides(
             # Route carrier transport cleanly along the right edge of stacked slabs
             return ("right", "right")
         return ("bottom", "top") if dst_row > src_row else ("top", "bottom")
-    if kind == "workflow" and dst_row > src_row and dst_col < src_col:
-        # Workflow row-wrap: leave bottom of upper row, wrap cleanly around left into lower row's input face (P5)
+    if kind == "workflow" and dst_row > src_row and dst_col == 0 and (
+        (src_col - dst_col) >= 2
+        or (occupied_cells and src_col >= max((cc for rr, cc in occupied_cells if rr == src_row), default=src_col) and src_col > 0)
+    ):
+        # Workflow row-wrap: leave bottom of upper row's rightmost stage, wrap around left into lower row col 0 (P5)
         return ("bottom", "left")
 
     occ = occupied_cells or set()
@@ -2021,8 +2158,8 @@ def _resolve_shape_kind(node: Optional[NodeSpec]) -> str:
 
 def _anchor_on_side(rect: Rect, side: str, frac: float, shape: str = "rect") -> tuple[float, float]:
     """Compute exact point on the visible perimeter of `shape` along `side` at fraction `frac` (P23)."""
-    f = max(0.18, min(0.82, frac))
     sh = (shape or "rect").strip().lower()
+    f = max(0.14, min(0.86, frac)) if sh == "rect" else max(0.18, min(0.82, frac))
     u = abs(2.0 * f - 1.0)  # 0 at face midpoint, 1 at bounding-box corner
 
     if sh == "diamond":
@@ -2180,7 +2317,7 @@ def _route_edges(
     for g in placed_groups:
         hr = g.header_rect
         tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
-        extra_b = 14.0 if getattr(g, "motif", "") == "workflow_stage" else 0.0
+        extra_b = 18.0 if (getattr(g, "motif", "") == "workflow_stage" and not has_explicit_stage_prefix(g.spec.label)) else 0.0
         w_eff = min(hr.w - 4.0, tw + 18.0 + extra_b)
         group_hdr_cands[g.spec.id] = [
             ("start", Rect(max(hr.x, hr.x + 2.0), hr.y, w_eff, hr.h)),
@@ -2251,6 +2388,8 @@ def _route_edges(
                 frac = 0.5
             elif is_diam_b:
                 frac = 0.36 + 0.28 * (pos_i / (k - 1))
+            elif k >= 3 and _shape_of(nid_b) == "rect":
+                frac = 0.15 + 0.70 * (pos_i / (k - 1))
             else:
                 frac = 0.24 + 0.52 * (pos_i / (k - 1))
             port_frac[(eidx, end_kind)] = frac
@@ -2311,6 +2450,12 @@ def _route_edges(
                     f = (sx - dr.x) / dr.w
                     if 0.18 <= f <= 0.82:
                         port_frac[(idx, "dst")] = f
+                    elif s_sh not in ("diamond", "ellipse") and sr.w > 1.0:
+                        f_cl = max(0.20, min(0.80, f))
+                        f_src = ((dr.x + f_cl * dr.w) - sr.x) / sr.w
+                        if _can_shift_sibling_port(e.src, ss, idx, "src", f_src, sr.w):
+                            port_frac[(idx, "src")] = f_src
+                            port_frac[(idx, "dst")] = f_cl
             elif d_cnt > 1 and s_cnt == 1 and sr.w > 1.0:
                 if s_sh in ("diamond", "ellipse"):
                     f_dst = (sr.cx - dr.x) / max(1.0, dr.w)
@@ -2321,6 +2466,12 @@ def _route_edges(
                     f = (dx - sr.x) / sr.w
                     if 0.18 <= f <= 0.82:
                         port_frac[(idx, "src")] = f
+                    elif d_sh not in ("diamond", "ellipse") and dr.w > 1.0:
+                        f_cl = max(0.20, min(0.80, f))
+                        f_dst = ((sr.x + f_cl * sr.w) - dr.x) / dr.w
+                        if _can_shift_sibling_port(e.dst, ds, idx, "dst", f_dst, dr.w):
+                            port_frac[(idx, "dst")] = f_dst
+                            port_frac[(idx, "src")] = f_cl
 
     # Global bounding box of all nodes AND groups so outer bypass corridors clear group borders (P4)
     min_nx = min([n.rect.x for n in placed_nodes] + [g.rect.x for g in placed_groups], default=margin_x)
@@ -3458,7 +3609,10 @@ def _compute_metrics(
 
     strokes = [0.80]  # CNS editorial node border stroke
     if groups:
-        has_mem = any(getattr(g.spec, "style", "") in ("membrane", "bilayer") for g in groups)
+        has_mem = any(
+            getattr(g, "motif", "") == "membrane" or getattr(g.spec, "style", "") in ("membrane", "bilayer")
+            for g in groups
+        )
         strokes.append(0.62 if has_mem else 0.68)
     strokes.extend(pe.stroke_width for pe in edges)
     m.min_stroke_pt = min(strokes, default=0.0)

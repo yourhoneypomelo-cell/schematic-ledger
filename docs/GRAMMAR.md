@@ -1,55 +1,87 @@
-# Visual Grammar & CNS Editorial Aesthetic Standard
+# Visual Grammar & Copy-Paste Ledger Recipes
+
+## 5 Runnable Copy-Paste Recipes
+
+### 1. Mechanism + Perturbation + Hedged Inhibition
+```text
+figure kind=mechanism size=double font=Arial title="Signaling Pathway" scale=none
+group  g_mem "Plasma Membrane" style=membrane at=1-1,1-2 @A:p1.s1
+group  g_cyt "Cytoplasm" at=2-2,1-3 @A:p1.s2
+node   lig "Ligand X" type=ligand in=g_mem at=1,1 @A:p1.s1
+node   rec "Receptor Y" type=receptor shape=pill in=g_mem at=1,2 ptm="P" @A:p1.s1
+node   kin "Kinase Z" type=kinase in=g_cyt at=2,2 @A:p1.s2
+node   out "Phenotype" type=process in=g_cyt at=2,3 @A:p1.s3
+edge   lig -- rec verb="binds" basis=direct @A:p1.s1
+edge   rec -> kin verb="activates" basis=direct @A:p1.s2
+edge   kin -| out verb="elevated" basis=perturbation why="Kinase Z KO elevated Phenotype" @A:p1.s3
+edge   lig -| out verb="may suppress" basis=hedged @A:p1.s4
+caption "Direct, perturbation-inferred, and hedged relations. Schematic, not to scale." @A:p1.s1
+```
+
+### 2. Two-Row Bilingual Workflow (`>= 6` stages folded for `max_height_mm`)
+```text
+figure kind=workflow size=double width_mm=180 font=Arial title="分析流程 / Analysis Workflow" scale=none
+group  g1 "Step 1: 样本采集" at=1-1,1-1 @A:p1.s1
+group  g2 "Step 2: 数据质控" at=1-1,2-2 @A:p1.s2
+group  g3 "Step 3: 统计建模" at=2-2,1-1 @A:p1.s3
+group  g4 "Step 4: 通路富集" at=2-2,2-2 @A:p1.s4
+node   n1 "原始谱图 / Raw spectra" type=entity in=g1 at=1,1 @A:p1.s1
+node   n2 "去噪归一化 / QC" type=process in=g2 at=1,2 @A:p1.s2
+node   n3 "差异分析 / Modeling" type=process in=g3 at=2,1 @A:p1.s3
+node   n4 "富集输出 / Pathways" type=output in=g4 at=2,2 @A:p1.s4
+edge   n1 => n2 verb="processed" basis=direct @A:p1.s2
+edge   n2 => n3 verb="filtered" basis=direct @A:p1.s3
+edge   n3 => n4 verb="enriches" basis=direct @A:p1.s4
+caption "Two-row folded bilingual workflow. Schematic, not to scale." @A:p1.s1
+```
+
+### 3. Layered Device Structure (`scale=none` for `>10:1` thickness ratios)
+```text
+figure kind=structure size=single width_mm=89 font=Arial title="Device Stack" scale=none
+group  g_stack "Multilayer Stack" at=1-3,1-1 @A:p1.s1
+node   l1 "Top electrode (100 nm)" type=layer in=g_stack at=1,1 qty=100 unit="nm" @A:p1.s1
+node   l2 "Active layer (450 nm)" type=layer in=g_stack at=2,1 qty=450 unit="nm" @A:p1.s2
+node   l3 "Substrate (1.1 mm)" type=layer in=g_stack at=3,1 qty=1.1 unit="mm" @A:p1.s3
+edge   l2 => l1 verb="transfers" basis=direct @A:p1.s2
+edge   l2 => l3 verb="supported" basis=figure @A:p1.s3
+caption "Cross-section with explicit thicknesses. Schematic, not to scale." @A:p1.s1
+```
+
+### 4. 2D Multi-Panel Chart `a / (b | c)` (`scale=log` + duplicate error headers via column letters)
+```text
+data   B1 file="data/source.xlsx" sheet="Fig 2b" cols="A:C" key="A" value="B" err="C" unit="S m-1" map=fill legend="Conductance"
+data   B2 file="data/source.xlsx" sheet="Fig 2d" cols="A:E" key="A" value="B,D" err="C,E" unit="mV" map=fill legend="Potential"
+panel  b chart=line data=B1 x="A" y="B" err="C" scale=log at=1,1-1 unit="S m-1" xlabel="Concentration (M)" ylabel="Conductance (S m-1)" title="Log conductance" @B:r1-r6
+panel  c chart=bar data=B2 x="A" y="B,D" err="C,E" at=1,2-2 unit="mV" xlabel="Gradient" ylabel="Potential (mV)" title="Grouped potential" @Bs2:r1-r4
+```
+*Note: `at=1,1-1` and `at=1,2-2` place `b` and `c` side-by-side below Panel `a`; `scale=log` is Y-log (multi-decade numeric `line` X auto-switches to log-X); no twin `y2` axis.*
+
+### 5. Explicit `gap` Exceptions + Locked Schematic v2 Rename
+```text
+gap    conflict about=n_rate note="Main text states 12% vs table 18%" @A:p2.s4,B:r2
+gap    missing about=n_ctrl note="Baseline control panel unavailable in input" @W:/required_elements
+edit   rename kin "Kinase Z (active)" @W:/edit_request
+```
 
 ## Relation Operator Grammar
 
-Every scientific relationship in `schematic-ledger` maps to one restrained CNS / Nature-Portfolio visual encoding defined in `presets/grammar.json` and `presets/palettes.json`. Arrowheads are rendered as explicit sleek SVG primitives (`<polygon>`, `<line>`, `<circle>`) inside `<g id="rel-<id>">` — never as `<marker>` references — so relations stay editable across Illustrator, Inkscape, Chromium, PyMuPDF, and PowerPoint.
+Explicit SVG primitives (`<polygon>`, `<line>`, `<circle>`) live inside `<g id="rel-<id>">` — never `<marker>` references — so relations stay editable in Illustrator, Inkscape, Chromium, PyMuPDF, and PowerPoint.
 
-| Operator | Semantic Meaning | Stroke Style | Color (Hex) | Explicit Head Geometry |
+| Operator | Meaning | Stroke | Hex Color | Head Geometry |
 | --- | --- | --- | --- | --- |
-| `->` | Activation / promotion / stimulation | Solid (`1.15 pt`) | `#1F7A68` (editorial teal) | Sleek filled triangle pointing at target |
-| `-\|` | Inhibition / repression / demethylation | Solid (`1.15 pt`) | `#B83B35` (editorial crimson) | Crisp perpendicular T-bar flush to target |
-| `--` | Physical binding / complex / association | Solid (`1.10 pt`) | `#4B5563` (slate) | Filled circles at both endpoints |
-| `=>` | Conversion / workflow step / charge transfer | Solid (`1.20 pt`) | `#2B5C8F` (editorial navy) | Sleek filled flow triangle pointing at target |
-| `..>` | Proposed / indirect / hedged (polarity unspecified) | Dashed (`3.5,2.5`, `1.05 pt`) | `#64748B` (muted slate) | Hollow white triangle with colored border |
-| `-\|` (`basis=hedged`) | Proposed / hedged inhibition | Dashed (`3.5,2.5`) | `#B83B35` (editorial crimson) | Perpendicular T-bar flush to target |
-| `->` (`basis=hedged`) | Proposed / hedged activation | Dashed (`3.5,2.5`) | `#1F7A68` (editorial teal) | Filled triangle pointing at target |
-| `<->` | Mutual / reversible / equilibrium exchange | Solid (`1.15 pt`) | `#2E759E` (cerulean) | Filled triangles at both endpoints |
+| `->` | Activation / promotion | Solid (`1.15 pt`) | `#1F7A68` | Filled triangle |
+| `-\|` | Inhibition / repression | Solid (`1.15 pt`) | `#B83B35` | Flush perpendicular T-bar |
+| `--` | Physical binding / complex | Solid (`1.10 pt`) | `#4B5563` | Filled endpoint circles |
+| `=>` | Conversion / step / transfer | Solid (`1.20 pt`) | `#2B5C8F` | Filled flow triangle |
+| `..>` | Hedged (polarity unspecified) | Dashed (`3.5,2.5`) | `#64748B` | Hollow triangle |
+| `->` / `-\|` (`basis=hedged`) | Hedged polarity | Dashed (`3.5,2.5`) | `#1F7A68` / `#B83B35` | Same head, dashed shaft |
+| `<->` | Mutual / reversible exchange | Solid (`1.15 pt`) | `#2E759E` | Double filled triangles |
 
-## CNS Open-Canvas & Chart Editorial Standards
+## Editorial Styling, Icons & Motifs
 
-Calibrated against published *Nature*, *Science*, *Cell*, *Nature Reviews* (`NRMCB`, `NRDD`, `NRMater`, `NRChem`, `NatRevImm`, `NatRevCancer`), *Nature Catalysis*, *Nature Chemistry*, *Nature Energy*, *Nature Materials*, *Nature Cell Biology*, *Nature Methods*, *Nature Medicine*, and *Molecular Cell* figures:
-- **Open white canvas**: multi-panel figures (`a`, `b`, `c`, `d`) float directly on `#FFFFFF` separated by `14 pt` whitespace gutters with bold `10.5 pt` `#000000` lowercase panel letters — never boxed web-dashboard panel cards.
-- **Zero background gridlines & hairline L-axes**: charts use pure `#FFFFFF` plot interiors, crisp `0.65 pt` `#111827` L-shaped axes, `2.6 pt` (`0.60 pt`) outward major ticks, and `1.5 pt` (`0.45 pt`) logarithmic minor decade ticks (`2..9 × 10^k`) on `scale=log` plots.
-- **Authoritative typography & balanced scales**: `7.8 pt` bold `#111827` axis titles (`7.4 pt` in compact 2-column grids), `6.8 pt` tick/legend labels with true Unicode minus `−` (`\u2212`), uniform decimal precision on numeric X-axis ticks, automatic `100%` ceiling on percentage axes (`line`/`bar`/`hbar`/`scatter`), open-corner regression `R²` placement opposite the trendline, subtle translucent `±SD` confidence ribbons on multi-series line charts, and balanced `~2.55:1` centered plot width + soft under-curve wash on sparse single-series log panels.
-- **Borderless solid markers (`stroke="none"`)**: zero white stroke rings around scatter, line, or boxplot replicate dots; multi-series curves cycle solid geometric primitives (`●`, `■`, `◆`, `▲`) paired with borderless inline `—●—` / `—■—` / `—◆—` / `—▲—` legends.
-- **Hairline data strokes**: `1.15 pt` curves, `0.65 pt` error bars & whiskers (`2.4 pt` caps), `0.75 pt` translucent IQR boxes with `1.20 pt` median lines, and `0.55 pt` crisp bar outlines.
-
-## Containment, Vector Iconography, Sculpted Motifs & Routing
-
-Compartment membership, cellular localization, device stack layers, and multi-subunit complexes MUST be encoded as nested containers (`group <gid> "..."` + `in=<gid>`), NEVER as edges (`RL2`, `RL5`).
-- **24 Deterministic Pure-SVG Scientific Vector Icons (`figkit/icons.py`)**: nodes automatically receive a crisp left-aligned vector glyph matched by discipline and form (`molecule`, `catalyst`, `enzyme`, `receptor`, `dna`, `complex`, `drug`, `ferroptosis`, `cell`, `clinical`, `redox`, `tube`, `antibody`, `scissors`, `column`, `tag`, `spectrum`, `electrode`, `absorber`, `transport`, `nanosheet`, `metric`, `defect`, `gear`) with subtle vertical editorial `<linearGradient>` card fills, overridable via `icon=<name|none>`.
-- **Semantic Shapes, PTM Badges & Exact Perimeter Anchoring**: nodes support `shape=pill|capsule|hexagon|diamond|ellipse` and top-right post-translational modification badges (`ptm="P,Palm,Ub,Ac,Me"`). Connectors entering/leaving non-rectangular shapes terminate flush on the exact visible shape boundary (with sharp-vertex preference on diamonds) verified by `LY3` and `RL3`.
-- **6 Chart Types & 2D Multi-Panel Grids**: `panel` supports `chart=bar|line|hbar|scatter|heatmap|box`, multi-series quoted `y="c1,c2"` / `err="e1,e2"`, `scale=log` (with minor decade ticks), optional `fit=linear` OLS trendline on `scatter`, and arbitrary 2D grid composition via `at=r1-r2,c1-c2` (e.g., `a / (b | c)`).
-- **Sculpted Compartment Motifs**:
-  - `style=membrane` / `bilayer` renders an authentic repeating phospholipid bilayer ribbon (hydrophilic head beads + paired wavy hydrophobic tails aligned directly behind transmembrane proteins), with edge labels automatically routed clear of the head-bead band.
-  - Nuclear compartments (`Nucleus`, `Chromatin`) render as double-walled dashed nuclear-pore envelopes with a subtle corner DNA double-helix motif.
-  - Catalytic active-site compartments (`Active Site`, `Surface Sites`) render atop a 2-row staggered 3D-gradient metallic atomic-lattice substrate slab (`Cu`, `Ag`, `Ni`, `Pt`, `Au`, `Pd`).
-  - Workflow stage containers receive circled step-number badges (`1`, `2`, ...) and workflow cards carry subtle `2.4 pt` left color-accent bars.
-  - Device stack layers (`kind=structure`) stack flush (`0 pt` planar interfaces, `rx=0.0`) like *Nature Energy* solar-cell cross-sections while side cards keep `18 pt` separation.
-- **Direct Vertical Routing & Smooth Bezier Bends**: cross-group vertical relations drop cleanly via multi-alignment header-feasibility checks without perimeter loops or header crossings, and orthogonal bends soften via `r=6.5 pt` quadratic Bezier corners (`<path id="line-rel-...">`).
-- Compartments keep generous `>= 13 pt` inner padding (`+5.5 pt` extra top clearance when child nodes carry PTM badges; `+11 pt` bottom clearance for catalyst lattice slabs) so nodes never sit flush against borders.
-- Edge annotations use clean borderless white-haloed text in open spaces and switch to a hairline `0.55 pt` colored/dashed border only on hedged edges or dense multi-wire corridors.
-- For provided SVG edits (`allow_extra_edits=false`), `fig.py patch` preserves untouched author bytes strictly; for from-scratch / raster-rebuild pathways, enforce full CNS open-canvas hierarchy and spacing.
-
-## Typography & Scientific Notation
-
-- Chemical formulas — including parenthesized stoichiometry with italic variables (`M(OH)x`, `Fe(OH)3`, `Co(OH)2`, `(NH4)2SO4`) and ionic charges (`NO3-`, `NO2-`, `OH-`, `NH4+`, `Ca2+`, `Fe3+`, `SO42-`, `H+`, `e-`) — physical symbols (`Eg`), unit exponents (`cm-2`, `min-1`, `mL-1`), and explicit `_{...}`/`^{...}` tokens render with true relative-`dy` `<tspan>` subscripts and superscripts.
-- Inline ASCII arrows (`->`, `-->`, `<->`, `=>`) automatically normalize to solid typographic Unicode arrows (`→`, `↔`, `⇒`).
-- Biological gene/protein/site identifiers (`H3K4me3`, `MAPK1`, `TP53`, `PI3K`, `Cys123`, `Ser473`, `Lys48`, `Au/Pd`, `Pt/C`) stay unsplit on the baseline.
-- Universal Arial font stack (`Arial, Liberation Sans, Helvetica, DejaVu Sans, sans-serif`, automatically appending CJK sans-serif fallbacks when Chinese characters are present); minimum printed font stays `>= 5.0 pt` (`>= 6.0 pt` target).
-
-## Legend Placement Rules
-
-1. **Single-panel schematic**: open editorial grammar legend strip with a hairline top divider below the schematic and above the caption, listing only operators actually present.
-2. **Multi-panel figure (schematic Panel `a` + data Panel `b`)**: the schematic grammar legend sits cleanly below Panel `a`'s schematic above Panel `b`. Each data panel carries its own borderless series/category legend above its plot area.
-3. **Scale disclosure**: `scale=none` appends `"Schematic, not to scale."` to the caption; `scale=proportional` appends `"Proportional layer heights (clamped for label legibility)."`
+- **Open canvas & charts**: pure `#FFFFFF` background, `14 pt` gutters, bold `10.5 pt` lowercase panel letters (`a`, `b`, `c`). Hairline `0.65 pt` L-axes, outward ticks, borderless solid markers (`stroke="none"`), zero gridlines, true Unicode minus `−`. Supported `chart=bar|line|hbar|scatter|heatmap|box` (`fit=linear` OLS on `scatter`).
+- **Containment**: encode compartments, localization, stack layers, and complexes with `group` + `in=<gid>`, never as edges (`RL2`/`RL5`).
+- **24 Vector Icons (`icon=<name|none>`)**: auto-matched left-aligned SVG glyphs (`molecule`, `catalyst`, `enzyme`, `receptor`, `dna`, `complex`, `drug`, `ferroptosis`, `cell`, `clinical`, `redox`, `tube`, `antibody`, `scissors`, `column`, `tag`, `spectrum`, `electrode`, `absorber`, `transport`, `nanosheet`, `metric`, `defect`, `gear`).
+- **Semantic Shapes & PTMs**: `shape=pill|capsule|hexagon|diamond|ellipse`, `ptm="P,Palm,Ub,Ac,Me"`. Connectors anchor flush to the exact visible shape boundary (diamond vertices preferred; checked by `LY3`/`RL3`).
+- **Compartment Motifs**: `style=membrane` renders a phospholipid bilayer only in biological context (inorganic/MOF/polymer membranes stay clean layered frames); nuclear envelopes use double dashed frames; catalytic sites add a metallic atomic lattice slab; workflow groups suppress duplicate circle badges when labels already start with `Step N`/`Stage N`/`Phase N`.
+- **Typography & Legends**: labels auto-wrap (never insert literal `\n`). Chemical formulas (`M(OH)x`, `HCO3-`, `MAPbI3`, `Ca2+`), units (`cm-2`, `W·m-2`), `_{sub}`/`^{sup}`, and ASCII arrows (`->`, `=>`) auto-format while biological IDs (`H3K4me3`, `CoV2`, `NaV1.5`, `K63`, `TP53`) stay baseline. Universal Arial font stack (`>= 5.0 pt` min, `>= 6.0 pt` target). Single-panel grammar legend sits above caption; multi-panel grammar legend sits inside Panel `a` above Panel `b`.

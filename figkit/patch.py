@@ -276,10 +276,15 @@ def _strip_stale_text_length(tag_str: str, new_text: Optional[str] = None, *, st
     return out
 
 
+def _vis_text_width(s: str) -> float:
+    """Visual advance weight where CJK ideographs count ~1.8x ASCII chars for stale textLength checks."""
+    return sum(1.8 if (0x2E80 <= ord(ch) <= 0x9FFF) else 1.0 for ch in (s or ""))
+
+
 def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
     """Replace inner text inside `<text>` (depth-balanced top-level `<tspan>` safe) preserving opening/closing tags."""
     old_vis = _visible_text_of_fragment(frag)
-    lengthened = len(" ".join(new_text.split())) > len(old_vis)
+    lengthened = _vis_text_width(" ".join(new_text.split())) > _vis_text_width(old_vis) + 0.01
     top_tspans = _find_top_level_tspans(frag)
     if top_tspans:
         n_ts = len(top_tspans)
@@ -336,8 +341,8 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
             outside_parts.append(frag[cur_o:inner_end])
             has_outside_txt = bool("".join(outside_parts).strip())
             if has_outside_txt:
-                first_ot = _strip_stale_text_length(open_tags[0], strip_tl=lengthened)
-                return _strip_stale_text_length(m_outer.group(1), new_text=new_text, strip_tl=lengthened) + first_ot + escape(new_text) + "</tspan>" + m_outer.group(3)
+                # Never wrap full replacement inside a subscript/superscript child <tspan> — keep parent <text> styling!
+                return _strip_stale_text_length(m_outer.group(1), new_text=new_text, strip_tl=lengthened) + escape(new_text) + m_outer.group(3)
 
         pieces: list[str] = []
         cursor = 0
@@ -346,8 +351,11 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
             if idx_m == 0:
                 prefix_chunk = _strip_stale_text_length(prefix_chunk, new_text=new_text, strip_tl=lengthened)
             pieces.append(prefix_chunk)
-            slot_txt = escape(line_slots[idx_m]) if idx_m < len(line_slots) else ""
-            pieces.append(_strip_stale_text_length(frag[st:oe], strip_tl=lengthened) + slot_txt + frag[cs:en])
+            raw_slot = line_slots[idx_m] if idx_m < len(line_slots) else ""
+            old_slot = _visible_text_of_fragment(frag[st:en])
+            slot_strip = lengthened or (_vis_text_width(raw_slot) > _vis_text_width(old_slot) + 0.01)
+            slot_txt = escape(raw_slot) if raw_slot else ""
+            pieces.append(_strip_stale_text_length(frag[st:oe], strip_tl=slot_strip) + slot_txt + frag[cs:en])
             cursor = en
         pieces.append(frag[cursor:])
         return "".join(pieces)
@@ -959,7 +967,11 @@ def apply_svg_patch(
                 if _tname.lower() == "text" and "<tspan" in new_rest:
                     def _upd_tspan_open(tm: re.Match[str], _pk: str = pk_n, _pv: str = p_v) -> str:
                         ts_tag = tm.group(0)
-                        if re.search(rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=', ts_tag, flags=re.I):
+                        if re.search(
+                            rf'(?:[;"\'\s]){re.escape(_pk)}\s*:|(?<=\s){re.escape(_pk)}=|(?<=\s)class=["\']',
+                            ts_tag,
+                            flags=re.I,
+                        ):
                             return _update_style_in_open_tag(ts_tag, _pk, _pv)
                         return ts_tag
                     new_rest = re.sub(r"<tspan\b[^>]*>", _upd_tspan_open, new_rest, flags=re.S | re.I)
@@ -972,7 +984,8 @@ def apply_svg_patch(
                 "line_no": op.line_no, "op": "style", "id": op.target_id,
                 "before": "; ".join(before_vals),
                 "after": "; ".join(f"{pk}:{pv}" for pk, pv in pairs),
-                "reason": op.params.get("reason") or op.params.get("why", ""), "sources": op.sources,
+                "reason": op.params.get("reason") or op.params.get("why") or (f"grounded via {op.sources[0]}" if op.sources else "style update"),
+                "sources": op.sources,
             })
 
         elif op.op == "attr":
@@ -993,15 +1006,23 @@ def apply_svg_patch(
             })
 
         elif op.op == "move":
-            dx = float(op.params.get("dx", "0"))
-            dy = float(op.params.get("dy", "0"))
+            try:
+                dx = float(op.params.get("dx", "0"))
+                dy = float(op.params.get("dy", "0"))
+            except (TypeError, ValueError):
+                refused.append({
+                    "line_no": op.line_no, "op": "move", "id": op.target_id,
+                    "reason": f"invalid numeric dx/dy: dx={op.params.get('dx')!r}, dy={op.params.get('dy')!r}",
+                })
+                continue
             new_frag = _shift_xy_in_fragment(frag, dx, dy)
             current = prefix + new_frag + suffix
             applied.append({
                 "line_no": op.line_no, "op": "move", "id": op.target_id,
                 "before": str(text_pos_before.get(op.target_id, "")),
                 "after": f"dx={dx}, dy={dy}",
-                "reason": op.params.get("reason", ""), "sources": op.sources,
+                "reason": op.params.get("reason") or (f"grounded via {op.sources[0]}" if op.sources else "move element"),
+                "sources": op.sources,
             })
             # Check for connectors originally terminating near this moved element
             if op.target_id in text_pos_before and (abs(dx) > 1.0 or abs(dy) > 1.0):
@@ -1057,7 +1078,7 @@ def apply_svg_patch(
         {
             "id": "VE2", "target": "protected element IDs byte-identical to original",
             "method": "span_byte_comparison", "expected": "0 protected IDs modified",
-            "observed": "ok" if not prot_violations else f"modified={prot_violations}",
+            "observed": f"{len(protected)} protected ID(s) byte-identical, 0 modified" if not prot_violations else f"modified={prot_violations}",
             "verdict": "pass" if not prot_violations else "fail",
         },
         {
@@ -1106,11 +1127,22 @@ def build_patched_content_map(
             ec["png_ink_present"] = bool(png_nonblank)
         return ec
 
+    def _trunc_sent(txt: str, lim: int = 600) -> str:
+        s = " ".join(str(txt or "").split())
+        if len(s) <= lim:
+            return s
+        cut = s[:lim].rsplit(" ", 1)[0]
+        if len(cut) < lim * 0.65:
+            cut = s[:lim]
+        return cut.rstrip(" ,;:") + "..."
+
     entries: list[dict[str, Any]] = []
+    seen_text_ids: set[str] = set()
     for t in inv["texts"]:
         tid = t["id"]
         if not tid:
             continue
+        seen_text_ids.add(tid)
         if tid in edited_by_id:
             srcs: list[str] = []
             for a in edited_by_id[tid]:
@@ -1121,7 +1153,7 @@ def build_patched_content_map(
                 "id": tid, "kind": "text", "label": t["text"],
                 "source_id": sid, "sources": list(dict.fromkeys(srcs)) if srcs else [sid],
                 "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched from S:#{tid}",
-                "sentence": u.text[:220] if u else f"Patched element #{tid}",
+                "sentence": _trunc_sent(u.text, 600) if u else f"Patched element #{tid}",
                 "version": "v2-patched",
                 "export_check": _ec_for(tid),
             })
@@ -1134,6 +1166,29 @@ def build_patched_content_map(
                 "version": "v1-original",
                 "export_check": _ec_for(tid),
             })
+    # Also record edited non-text vector elements (<path>, <rect>, <circle>, <g>, etc.)
+    for eid, acts in edited_by_id.items():
+        if eid in seen_text_ids:
+            continue
+        srcs_s: list[str] = []
+        afters: list[str] = []
+        for a in acts:
+            srcs_s.extend(a.get("sources") or [])
+            if a.get("after"):
+                afters.append(f"{a.get('op', 'edit')}: {a['after']}")
+        sid = srcs_s[0] if srcs_s else f"S:#{eid}"
+        u = unit_map.get(sid)
+        entries.append({
+            "id": eid,
+            "kind": "shape",
+            "label": "; ".join(afters)[:120] if afters else f"#{eid}",
+            "source_id": sid,
+            "sources": list(dict.fromkeys(srcs_s)) if srcs_s else [sid],
+            "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched SVG element #{eid}",
+            "sentence": _trunc_sent(u.text, 600) if u else f"Patched non-text SVG element #{eid}",
+            "version": "v2-patched",
+            "export_check": _ec_for(eid),
+        })
     return entries
 
 
@@ -1194,14 +1249,22 @@ def _parse_svg_css_classes(root: Any) -> dict[str, dict[str, str]]:
         if el.tag.split("}", 1)[-1].lower() != "style":
             continue
         css_txt = "".join(el.itertext())
-        for m in re.finditer(r"\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}", css_txt):
-            cls = m.group(1).strip()
+        for m in re.finditer(r"([^{}]+)\{([^}]*)\}", css_txt):
+            sel_block = m.group(1)
             body = m.group(2)
-            d = rules.setdefault(cls, {})
+            decls: list[tuple[str, str]] = []
             for decl in body.split(";"):
                 if ":" in decl:
                     k, v = decl.split(":", 1)
-                    d[k.strip().lower()] = v.strip()
+                    decls.append((k.strip().lower(), v.strip()))
+            if not decls:
+                continue
+            for sel in sel_block.split(","):
+                for cm in re.finditer(r"\.([A-Za-z0-9_-]+)", sel):
+                    cls = cm.group(1).strip()
+                    d = rules.setdefault(cls, {})
+                    for k, v in decls:
+                        d[k] = v
     return rules
 
 

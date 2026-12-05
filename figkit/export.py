@@ -227,13 +227,17 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
     svg_body = _normalize_legacy_svg_css_for_render(svg_body)
     # For third-party SVGs with numeric width/height and no viewBox (e.g. Inkscape), add viewBox in HTML wrapper only
     m_svg_open = re.search(r"<svg\b[^>]*>", svg_body, flags=re.S)
-    if m_svg_open and "viewBox" not in m_svg_open.group(0) and "viewbox" not in m_svg_open.group(0).lower():
+    if m_svg_open and "viewbox" not in m_svg_open.group(0).lower():
         tag_s = m_svg_open.group(0)
-        mw = re.search(r'\bwidth="([0-9.]+)(?:px)?"', tag_s)
-        mh = re.search(r'\bheight="([0-9.]+)(?:px)?"', tag_s)
+        mw = re.search(r"""\bwidth\s*=\s*["']\s*([0-9.]+)\s*(px|pt|mm|cm|in)?\s*["']""", tag_s, flags=re.I)
+        mh = re.search(r"""\bheight\s*=\s*["']\s*([0-9.]+)\s*(px|pt|mm|cm|in)?\s*["']""", tag_s, flags=re.I)
         if mw and mh:
-            vb = f' viewBox="0 0 {mw.group(1)} {mh.group(1)}"'
-            svg_body = svg_body[: m_svg_open.end() - 1] + vb + svg_body[m_svg_open.end() - 1 :]
+            _unit_to_px = {"px": 1.0, "": 1.0, "pt": 96.0 / 72.0, "mm": 96.0 / 25.4, "cm": 96.0 / 2.54, "in": 96.0}
+            vw_u = float(mw.group(1)) * _unit_to_px.get((mw.group(2) or "").lower(), 1.0)
+            vh_u = float(mh.group(1)) * _unit_to_px.get((mh.group(2) or "").lower(), 1.0)
+            if vw_u > 0 and vh_u > 0:
+                vb = f' viewBox="0 0 {vw_u:g} {vh_u:g}"'
+                svg_body = svg_body[: m_svg_open.end() - 1] + vb + svg_body[m_svg_open.end() - 1 :]
     html = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<style>@page{{size:{w_in:.4f}in {h_in:.4f}in;margin:0;}}"
@@ -246,6 +250,14 @@ def _build_svg_html_wrapper(svg_path: Path, w_mm: float, h_mm: float, dpi: int) 
 
 
 _DOM_TEXT_BBOX_JS = r"""() => {
+    const visLen = (s) => {
+        let tot = 0;
+        for (const ch of (s || '')) {
+            const cp = ch.codePointAt(0) || 0;
+            tot += (cp >= 0x2E80 && cp <= 0x9FFF) ? 1.8 : 1.0;
+        }
+        return tot;
+    };
     const out = [];
     for (const el of document.querySelectorAll('svg text')) {
         const txt = (el.textContent || '').trim();
@@ -256,10 +268,19 @@ _DOM_TEXT_BBOX_JS = r"""() => {
         const hasTl = el.hasAttribute('textLength') || !!el.querySelector('[textLength]');
         const cls = (el.getAttribute('class') || '').toLowerCase();
         let angled = false;
-        const rm = (el.getAttribute('transform') || '').match(/rotate\(\s*([\-0-9.]+)/i);
-        if (rm) {
-            const deg = Math.abs(parseFloat(rm[1]) || 0) % 90;
-            if (deg > 8 && deg < 82) angled = true;
+        try {
+            const ctm = el.getCTM();
+            if (ctm) {
+                const deg = Math.abs(Math.atan2(ctm.b, ctm.a) * 180 / Math.PI) % 90;
+                if (deg > 8 && deg < 82) angled = true;
+            }
+        } catch (e) {}
+        if (!angled) {
+            const rm = (el.getAttribute('transform') || '').match(/rotate\(\s*([\-0-9.]+)/i);
+            if (rm) {
+                const deg = Math.abs(parseFloat(rm[1]) || 0) % 90;
+                if (deg > 8 && deg < 82) angled = true;
+            }
         }
         let bbW = 0, bbH = 0;
         try {
@@ -280,15 +301,17 @@ _DOM_TEXT_BBOX_JS = r"""() => {
             if (ys.size > 1) multiLine = true;
         }
         let tlRatio = null;
+        const vLen = visLen(txt);
         if (hasTl && fs > 0) {
-            if (!multiLine && txt.length >= 3 && (bbW > 0 || bbH > 0)) {
-                tlRatio = Math.max(bbW, bbH) / (txt.length * fs);
+            if (!multiLine && txt.length >= 3 && (bbW > 0 || bbH > 0) && vLen > 0) {
+                tlRatio = Math.max(bbW, bbH) / (vLen * fs);
             } else if (multiLine) {
                 for (const ts of tspans) {
                     const tlVal = parseFloat(ts.getAttribute('textLength') || '0');
                     const tTxt = (ts.textContent || '').trim();
-                    if (tlVal > 0 && tTxt.length >= 3) {
-                        const rTs = tlVal / (tTxt.length * fs);
+                    const tvLen = visLen(tTxt);
+                    if (tlVal > 0 && tTxt.length >= 3 && tvLen > 0) {
+                        const rTs = tlVal / (tvLen * fs);
                         if (tlRatio === null || rTs < tlRatio) tlRatio = rTs;
                     }
                 }
@@ -375,6 +398,48 @@ def _summarize_dom_boxes(
 
 
 _PLAYWRIGHT_FAILED_REASON: Optional[str] = None
+_EXT_HTTP_RE = re.compile(r"^https?://", re.I)
+
+
+def _is_fatal_playwright_err(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(
+        k in low
+        for k in (
+            "executable doesn't exist",
+            "no module named",
+            "failed to launch",
+            "sandbox",
+            "timeout",
+            "target closed",
+            "error while loading shared libraries",
+            "cannot open shared object",
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "sigsegv",
+            "sigtrap",
+        )
+    )
+
+
+def _attach_offline_route(page: Any) -> None:
+    """Abort external http(s) fetches inside embedded SVGs so offline containers never hang 45-90s."""
+    try:
+        page.route(_EXT_HTTP_RE, lambda route: route.abort())
+    except Exception:
+        pass
+
+
+def _playwright_pkg_version(pw_mod: Any) -> str:
+    try:
+        from importlib import metadata as _ilm
+
+        v = _ilm.version("playwright")
+        if v:
+            return str(v)
+    except Exception:
+        pass
+    return str(getattr(pw_mod, "__version__", "unknown") or "unknown")
 
 
 def _export_chromium(
@@ -398,7 +463,7 @@ def _export_chromium(
             import playwright  # type: ignore
             from playwright.sync_api import sync_playwright  # type: ignore
 
-            ver = getattr(playwright, "__version__", "unknown")
+            ver = _playwright_pkg_version(playwright)
             html, vw, vh, scale, w_in, h_in = _build_svg_html_wrapper(svg_path, w_mm, h_mm, dpi)
 
             png_ok = False
@@ -408,7 +473,8 @@ def _export_chromium(
                 browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
                 try:
                     page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
-                    page.set_content(html, wait_until="load", timeout=45000)
+                    _attach_offline_route(page)
+                    page.set_content(html, wait_until="domcontentloaded", timeout=45000)
                     if collect_dom:
                         try:
                             boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
@@ -438,23 +504,7 @@ def _export_chromium(
             if attempt == 0 and "timeout" in str(exc).lower():
                 continue
             break
-    if any(
-        k in last_err.lower()
-        for k in (
-            "executable doesn't exist",
-            "no module named",
-            "failed to launch",
-            "sandbox",
-            "timeout",
-            "target closed",
-            "error while loading shared libraries",
-            "cannot open shared object",
-            "target page, context or browser has been closed",
-            "browser has been closed",
-            "sigsegv",
-            "sigtrap",
-        )
-    ):
+    if _is_fatal_playwright_err(last_err):
         _PLAYWRIGHT_FAILED_REASON = last_err
     return False, False, "", last_err, None
 
@@ -488,7 +538,8 @@ def _export_chromium_pair_png(
             browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=45000)
             try:
                 page_b = browser.new_page(viewport={"width": vw_b, "height": vh_b}, device_scale_factor=scale_b)
-                page_b.set_content(html_b, wait_until="load", timeout=45000)
+                _attach_offline_route(page_b)
+                page_b.set_content(html_b, wait_until="domcontentloaded", timeout=45000)
                 if collect_before_dom:
                     try:
                         b_dom = _summarize_dom_boxes(page_b.evaluate(_DOM_TEXT_BBOX_JS), vw_b, vh_b, edited_ids=edited_ids)
@@ -503,7 +554,8 @@ def _export_chromium_pair_png(
                 if after_svg is not None and after_png is not None:
                     html_a, vw_a, vh_a, scale_a, _, _ = _build_svg_html_wrapper(after_svg, w_mm_a, h_mm_a, dpi)
                     page_a = browser.new_page(viewport={"width": vw_a, "height": vh_a}, device_scale_factor=scale_a)
-                    page_a.set_content(html_a, wait_until="load", timeout=45000)
+                    _attach_offline_route(page_a)
+                    page_a.set_content(html_a, wait_until="domcontentloaded", timeout=45000)
                     after_png.parent.mkdir(parents=True, exist_ok=True)
                     page_a.screenshot(path=str(after_png), full_page=False, timeout=45000)
                     inject_png_phys(after_png, dpi)
@@ -513,7 +565,7 @@ def _export_chromium_pair_png(
                 browser.close()
         return b_ok, a_ok, b_dom
     except Exception as exc:
-        if any(k in str(exc).lower() for k in ("executable doesn't exist", "no module named", "failed to launch", "sandbox", "timeout")):
+        if _is_fatal_playwright_err(str(exc)):
             _PLAYWRIGHT_FAILED_REASON = f"chromium_error: {exc}"
         return False, False, None
 
@@ -527,6 +579,7 @@ def audit_rendered_svg_dom(
     edited_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Inspect rendered Chromium DOM text bounding boxes for collisions and canvas clipping (VE5)."""
+    global _PLAYWRIGHT_FAILED_REASON
     disabled_env = {tok.strip().lower() for tok in os.environ.get("FIG_DISABLE_ROUTES", "").split(",") if tok.strip()}
     if "chromium" in disabled_env:
         return {"ran": False, "error": "chromium_disabled", "clipped": [], "overlaps": [], "edited_issues": []}
@@ -543,11 +596,14 @@ def audit_rendered_svg_dom(
             browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=30000)
             try:
                 page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
-                page.set_content(html, wait_until="load", timeout=30000)
+                _attach_offline_route(page)
+                page.set_content(html, wait_until="domcontentloaded", timeout=30000)
                 boxes = page.evaluate(_DOM_TEXT_BBOX_JS)
             finally:
                 browser.close()
     except Exception as exc:
+        if _is_fatal_playwright_err(str(exc)):
+            _PLAYWRIGHT_FAILED_REASON = f"chromium_error: {exc}"
         return {"ran": False, "error": str(exc), "clipped": [], "overlaps": [], "edited_issues": []}
 
     return _summarize_dom_boxes(boxes, vw, vh, edited_ids=edited_ids)
@@ -735,23 +791,38 @@ def _export_pymupdf(
             src_pdf = fitz.open("pdf", pdf_bytes)
             src_w_mm = src_pdf[0].rect.width / (72.0 / MM_PER_INCH)
             if w_mm > 10.0 and h_mm > 10.0 and abs(src_w_mm - w_mm) > 2.0:
-                out_pdf = fitz.open()
                 w_pt = w_mm * (72.0 / MM_PER_INCH)
                 h_pt = h_mm * (72.0 / MM_PER_INCH)
+                out_pdf = fitz.open()
                 new_page = out_pdf.new_page(width=w_pt, height=h_pt)
                 new_page.show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
+                saved_sub = False
                 try:
                     out_pdf.subset_fonts()
+                    out_pdf.save(str(pdf_path), garbage=4, deflate=True)
+                    saved_sub = pdf_path.is_file() and pdf_path.stat().st_size > 0
                 except Exception:
-                    pass
-                out_pdf.save(str(pdf_path), garbage=4, deflate=True)
-                out_pdf.close()
+                    saved_sub = False
+                finally:
+                    out_pdf.close()
+                if not saved_sub:
+                    fb_pdf = fitz.open()
+                    fb_page = fb_pdf.new_page(width=w_pt, height=h_pt)
+                    fb_page.show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
+                    fb_pdf.save(str(pdf_path), deflate=True)
+                    fb_pdf.close()
             else:
+                saved_sub = False
                 try:
                     src_pdf.subset_fonts()
+                    src_pdf.save(str(pdf_path), garbage=4, deflate=True)
+                    saved_sub = pdf_path.is_file() and pdf_path.stat().st_size > 0
                 except Exception:
-                    pass
-                src_pdf.save(str(pdf_path), garbage=4, deflate=True)
+                    saved_sub = False
+                if not saved_sub:
+                    raw_pdf = fitz.open("pdf", pdf_bytes)
+                    raw_pdf.save(str(pdf_path), deflate=True)
+                    raw_pdf.close()
             src_pdf.close()
             pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
         doc.close()
@@ -838,9 +909,10 @@ def mpl_font_stack(requested: str = "Arial") -> list[str]:
         "Liberation Sans",
         "Helvetica",
         "DejaVu Sans",
-        "Noto Sans CJK SC",
         "WenQuanYi Zen Hei",
         "Microsoft YaHei",
+        "PingFang SC",
+        "Noto Sans CJK SC",
         "SimHei",
     ]
     if req_f.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
@@ -882,7 +954,7 @@ def _export_matplotlib(
             )
         )
         if _has_cjk_layout:
-            for cjk_f in ("Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Microsoft YaHei", "SimHei"):
+            for cjk_f in ("WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "SimHei"):
                 if cjk_f not in font_list_mpl:
                     font_list_mpl.append(cjk_f)
         plt.rcParams["font.sans-serif"] = font_list_mpl
@@ -902,7 +974,7 @@ def _export_matplotlib(
 
         # 1. Groups (sculpted phospholipid bilayers, nuclear-pore envelopes, catalytic lattice slabs, workflow stages)
         from . import MEMBRANE_STYLE
-        from .icons import catalyst_palette_for_group
+        from .icons import catalyst_palette_for_group, has_explicit_stage_prefix
         grp_node_cys: dict[str, list[float]] = {}
         for pn in layout.nodes:
             if pn.spec.group:
@@ -979,7 +1051,7 @@ def _export_matplotlib(
                     facecolor=g.header_bg, alpha=0.32, edgecolor="none", zorder=2,
                 ))
                 ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
-                if g_motif == "workflow_stage":
+                if g_motif == "workflow_stage" and not has_explicit_stage_prefix(g.spec.label):
                     wf_stage_num += 1
                     approx_w = max((len(ln) for ln in g.label_lines), default=4) * g.font_size * 0.62
                     if ha == "left":
@@ -1908,6 +1980,7 @@ def export_verified_before_after(
     layout_before: Optional[FigureLayout] = None,
     layout_after: Optional[FigureLayout] = None,
     bound_panels: Optional[list[Any]] = None,
+    bound_panels_after: Optional[list[Any]] = None,
     dpi: int = 150,
     target_width_mm: Optional[float] = None,
     before_stem: str = "before_preview",
@@ -1984,7 +2057,7 @@ def export_verified_before_after(
             after_svg,
             versions_dir,
             layout=layout_after,
-            bound_panels=bound_panels,
+            bound_panels=bound_panels_after if bound_panels_after is not None else bound_panels,
             formats=["png"],
             dpi=dpi,
             target_width_mm=target_width_mm,

@@ -1065,7 +1065,8 @@ def build_compliance_checks(
         new_dups = [d for d in dup_list if d not in orig_dups]
         if svg_info["unique_ids"]:
             ed2_verdict = "pass"
-            ed2_obs = "unique"
+            n_ids = int(svg_info.get("total_ids") or svg_info.get("id_count") or 0)
+            ed2_obs = f"{n_ids} unique IDs (0 duplicates)" if n_ids > 0 else "0 duplicate IDs"
         elif orig_dups and not new_dups:
             ed2_verdict = "warn"
             ed2_obs = f"0 new duplicates (pre-existing untouched author duplicates={dup_list[:5]})"
@@ -1118,7 +1119,7 @@ def build_compliance_checks(
         miss_ink = png_info.get("missing_ink_ids") or []
         corrupt_blk = bool(png_info.get("corrupt_black"))
         ex2_ok = (not png_info.get("blank")) and (not corrupt_blk) and (len(miss_ink) == 0)
-        n_box_ink = len(png_info.get("box_ink") or {})
+        n_box_ink = len(png_info.get("label_ink") or png_info.get("box_ink") or {})
         blk_f = float(png_info.get("black_frac", 0.0) or 0.0)
         ex2_ok_obs = (
             f"{n_box_ink} label boxes inked (black_frac={blk_f:.1%})"
@@ -1228,7 +1229,7 @@ def build_compliance_checks(
     checks.append({
         "id": "EX7", "target": f"requested formats exist ({','.join(req_fmts)})", "target_source": target_source,
         "method": "output_file_check", "expected": ", ".join(req_fmts),
-        "observed": "all present" if not missing_fmts else f"missing={missing_fmts}",
+        "observed": f"{len(req_fmts)}/{len(req_fmts)} formats present ({', '.join(req_fmts)})" if not missing_fmts else f"missing={missing_fmts}",
         "verdict": "pass" if not missing_fmts else "fail",
     })
 

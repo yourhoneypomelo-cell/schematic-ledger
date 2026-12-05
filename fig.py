@@ -29,6 +29,7 @@ from figkit.contract import (  # noqa: E402
     compute_status,
     load_case_contract,
     mirror_contract_deliverables,
+    prepare_contract_result,
     write_result_json,
 )
 from figkit.data import (  # noqa: E402
@@ -734,6 +735,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             row_key=str(er_resolved["row_key"]) if er_resolved.get("row_key") is not None else None,
             col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
             new_value=er_resolved.get("new_value"),
+            new_error=er_resolved.get("new_error"),
+            edits=er_resolved.get("edits"),
             error_reason=str(er_resolved.get("error") or ""),
             base_layout=layout,
         )
@@ -753,6 +756,9 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "column": dt5_raw.get("column"),
                 "before_value": dt5_raw.get("before_value"),
                 "after_value": dt5_raw.get("after_value"),
+                "before_error": dt5_raw.get("before_error"),
+                "after_error": dt5_raw.get("after_error"),
+                "edits": dt5_raw.get("edits") or [],
                 "protected_rows": er_resolved.get("protected_rows") or [],
                 "verdict": dt5_raw.get("verdict"),
                 "observed": dt5_raw.get("observed"),
@@ -983,6 +989,22 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "observed": ve5_obs,
                 "verdict": ve5_gen_v,
             })
+            arr_g = gen_dom.get("arrow_audit") if isinstance(gen_dom.get("arrow_audit"), dict) else {}
+            if arr_g.get("ran") and int(arr_g.get("connector_count") or 0) > 0:
+                det_g = arr_g.get("detached_gen") or []
+                det_sample = ", ".join(f"{d.get('id')}({d.get('d_start')}/{d.get('d_end')}px)" for d in det_g[:3])
+                ve_checks.append({
+                    "id": "VE6",
+                    "target": "rendered generated connector endpoints land within 16 px of node shapes (getScreenCTM)",
+                    "target_source": "visual_audit",
+                    "method": "chromium_screenctm_arrow_audit",
+                    "expected": "0 detached generated connectors (>16 px)",
+                    "observed": (
+                        f"connectors={arr_g.get('connector_count', 0)} detached={len(det_g)}"
+                        + (f" [{det_sample}]" if det_sample else "")
+                    ),
+                    "verdict": "warn" if det_g else "pass",
+                })
 
     # Preserve any missing_material and case_mode recorded during `scan`
     scan_missing: list[dict[str, Any]] = []
@@ -994,6 +1016,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+            elif isinstance(prev_exc, list):
+                scan_missing = [m for m in prev_exc if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
             prev_rr = prev_res.get("run_record")
             if isinstance(prev_rr, dict):
                 prev_case_mode = str(prev_rr.get("case_mode") or "")
@@ -1477,6 +1501,33 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "observed": obs_ve5,
                 "verdict": verdict_ve5,
             })
+            arr_now = dom_aud.get("arrow_audit") if isinstance(dom_aud.get("arrow_audit"), dict) else {}
+            arr_orig = orig_dom_aud.get("arrow_audit") if (orig_dom_aud.get("ran") and isinstance(orig_dom_aud.get("arrow_audit"), dict)) else {}
+            if arr_now.get("ran") and int(arr_now.get("connector_count") or 0) > 0:
+                orig_by_id = {str(c.get("id") or ""): c for c in (arr_orig.get("connectors") or []) if isinstance(c, dict) and c.get("id")}
+                newly_det: list[str] = []
+                for c in (arr_now.get("connectors") or []):
+                    cid = str(c.get("id") or "")
+                    if not cid or cid not in orig_by_id:
+                        continue
+                    ob = orig_by_id[cid]
+                    for dk, ep_lbl in (("d_start", "start"), ("d_end", "end")):
+                        d0 = ob.get(dk)
+                        d1 = c.get(dk)
+                        if d0 is not None and d1 is not None and float(d0) <= 14.0 and float(d1) > float(d0) + 10.0 and float(d1) > 18.0:
+                            newly_det.append(f"{cid}.{ep_lbl}({d0}->{d1}px)")
+                ve5_checks.append({
+                    "id": "VE6",
+                    "target": "patched SVG introduces 0 newly detached connector endpoints (differential getScreenCTM)",
+                    "target_source": "visual_audit",
+                    "method": "chromium_screenctm_arrow_audit",
+                    "expected": "0 newly detached connector endpoints",
+                    "observed": (
+                        f"connectors={arr_now.get('connector_count', 0)} newly_detached={len(newly_det)}"
+                        + (f" [{', '.join(newly_det[:3])}]" if newly_det else "")
+                    ),
+                    "verdict": "warn" if newly_det else "pass",
+                })
     req_font_p = str(wo_exp.get("font") or "").strip()
     if not req_font_p:
         svg_fams = re.findall(r"""font-family\s*[:=]\s*['"]?([A-Za-z][A-Za-z0-9 _-]{1,40})""", pres.patched_svg_text, flags=re.I)
@@ -1528,6 +1579,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             prev_exc_p = json.loads(prev_res_p.read_text(encoding="utf-8")).get("exceptions")
             if isinstance(prev_exc_p, dict) and isinstance(prev_exc_p.get("missing_material"), list):
                 scan_missing_p = [m for m in prev_exc_p["missing_material"] if isinstance(m, dict) and m.get("source")]
+            elif isinstance(prev_exc_p, list):
+                scan_missing_p = [m for m in prev_exc_p if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
         except Exception:
             pass
     exceptions = build_exceptions(scan_missing_material=scan_missing_p, run_failures=run_failures, contract_notes=contract.notes)
@@ -1959,6 +2012,8 @@ def _prepare_custom_svg_audit(
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+            elif isinstance(prev_exc, list):
+                scan_missing = [m for m in prev_exc if isinstance(m, dict) and m.get("class") == "missing_material" and m.get("source")]
         except Exception:
             pass
 
@@ -2511,12 +2566,18 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             comp_rep_disk = json.loads(comp_rep_path.read_text(encoding="utf-8"))
         except Exception:
             comp_rep_disk = {}
+    raw_res_chks = res_obj.get("compliance_checks")
+    res_chks_list = (
+        [v for v in raw_res_chks.values() if isinstance(v, dict)]
+        if isinstance(raw_res_chks, dict)
+        else ([c for c in raw_res_chks if isinstance(c, dict)] if isinstance(raw_res_chks, list) else [])
+    )
     base_checks = (
         comp_rep_disk.get("checks")
-        if isinstance(comp_rep_disk.get("checks"), list) and len(comp_rep_disk["checks"]) >= len(res_obj.get("compliance_checks") or [])
-        else (res_obj.get("compliance_checks") or [])
+        if isinstance(comp_rep_disk.get("checks"), list) and len(comp_rep_disk["checks"]) >= len(res_chks_list)
+        else res_chks_list
     )
-    existing_checks = [c for c in base_checks if c.get("id") not in ("CT1", "CT2", "CT3")]
+    existing_checks = [c for c in base_checks if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
     merged_checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for c in existing_checks:
@@ -2572,11 +2633,19 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
 
     # Recompute honest status from live checks (allowing clean restoration to "complete" when all issues & missing_material cleared)
     missing_req_fmts = [f for f in req_formats if f not in live_paths]
-    exc_obj = res_obj.get("exceptions") if isinstance(res_obj.get("exceptions"), dict) else {}
-    has_missing_mat = bool(exc_obj.get("missing_material"))
+    raw_exc_c = res_obj.get("exceptions")
+    if isinstance(raw_exc_c, dict):
+        has_missing_mat = bool(raw_exc_c.get("missing_material"))
+        run_fail_list_c = raw_exc_c.get("run_failure") or []
+    elif isinstance(raw_exc_c, list):
+        has_missing_mat = any(isinstance(m, dict) and m.get("class") == "missing_material" for m in raw_exc_c)
+        run_fail_list_c = [m for m in raw_exc_c if isinstance(m, dict) and m.get("class") == "run_failure"]
+    else:
+        has_missing_mat = False
+        run_fail_list_c = []
     has_export_fail = any(
         isinstance(rf, dict) and rf.get("kind") == "export_failed"
-        for rf in (exc_obj.get("run_failure") or [])
+        for rf in run_fail_list_c
     )
     pre_ct_fails = sum(1 for c in merged_checks if c.get("verdict") == "fail")
     if not svg_p.is_file() or svg_p.stat().st_size == 0:
@@ -2586,8 +2655,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     else:
         res_obj["status"] = "complete"
 
-    # Evaluate contract checks (CT1-CT3) AFTER live merge & deliverable mirroring
-    ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
+    # Evaluate contract checks (CT1-CT3) on the schema-coerced preview AFTER live merge & deliverable mirroring
+    coerced_preview = prepare_contract_result(res_obj, contract, out_dir)
+    ct_checks = evaluate_contract_checks(coerced_preview, contract, out_dir)
     merged_checks.extend(ct_checks)
     res_obj["compliance_checks"] = merged_checks
     fails_n = sum(1 for c in merged_checks if c.get("verdict") == "fail")

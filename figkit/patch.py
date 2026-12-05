@@ -2248,38 +2248,72 @@ def verify_workorder_edits_on_svg(
                                 unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
                             elif res_er["error"]:
                                 unmet.append(f"data edit_request: {res_er['error']}")
-                            elif res_er["row_key"]:
-                                rk = str(res_er["row_key"])
-                                cn = str(res_er["col_name"] or "")
-                                nv = res_er["new_value"]
-                                target_ltr = str(res_er.get("panel_letter") or bps[0].panel.letter)
-                                bp_tgt = next((b for b in bps if b.panel.letter == target_ltr), bps[0])
-                                ltr = bp_tgt.panel.letter
-                                is_log_p = (getattr(bp_tgt.panel.spec, "scale", None) or "linear").lower() == "log"
+                            elif res_er.get("edits") or res_er["row_key"]:
+                                er_items = list(res_er.get("edits") or [res_er])
                                 v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
                                 v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
-                                g1 = extract_geometry_values(v1_svg_t, panel_letter=ltr)
-                                g2 = extract_geometry_values(v2_svg_t, panel_letter=ltr)
-                                e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=ltr)
-                                e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=ltr)
-                                tk = (ltr, rk, cn)
-                                v2_obs = g2.get(tk)
-                                vals_all = [abs(v) for v in list(g1.values()) + list(g2.values()) if isinstance(v, (int, float))]
-                                span_mag = (max(vals_all) - min(vals_all)) if len(vals_all) >= 2 else (max(vals_all) if vals_all else 1.0)
-                                def _tol_for(v_ref: float) -> float:
-                                    return max(1e-15, 0.045 * abs(v_ref)) if is_log_p else max(0.05, 0.015 * span_mag)
-                                if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > _tol_for(float(nv))):
-                                    unmet.append(f"data edit {rk}.{cn}: expected {_fmt_val_msg(float(nv))} in v2_data_update.svg, observed {_fmt_val_msg(v2_obs) if v2_obs is not None else None}")
-                                for ok_k, ov1 in g1.items():
-                                    if ok_k == tk:
-                                        continue
-                                    ov2 = g2.get(ok_k)
-                                    t_other = _tol_for(ov1)
-                                    if ov2 is None or abs(ov2 - ov1) > t_other:
-                                        unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({_fmt_val_msg(ov1)} -> {_fmt_val_msg(ov2) if ov2 is not None else None})")
-                                    if ok_k in e1 and ok_k in e2:
-                                        if abs(e2[ok_k][0] - e1[ok_k][0]) > t_other or abs(e2[ok_k][1] - e1[ok_k][1]) > t_other:
-                                            unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
+                                by_panel: dict[str, list[dict[str, Any]]] = {}
+                                for ei in er_items:
+                                    pl_e = str(ei.get("panel_letter") or bps[0].panel.letter)
+                                    by_panel.setdefault(pl_e, []).append(ei)
+                                for target_ltr, pl_items in by_panel.items():
+                                    bp_tgt = next((b for b in bps if b.panel.letter == target_ltr), bps[0])
+                                    ltr = bp_tgt.panel.letter
+                                    is_log_p = (getattr(bp_tgt.panel.spec, "scale", None) or "linear").lower() == "log"
+                                    g1 = extract_geometry_values(v1_svg_t, panel_letter=ltr)
+                                    g2 = extract_geometry_values(v2_svg_t, panel_letter=ltr)
+                                    e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=ltr)
+                                    e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=ltr)
+                                    vals_all = [abs(v) for v in list(g1.values()) + list(g2.values()) if isinstance(v, (int, float))]
+                                    span_mag = (max(vals_all) - min(vals_all)) if len(vals_all) >= 2 else (max(vals_all) if vals_all else 1.0)
+                                    def _tol_for(v_ref: float, _log: bool = is_log_p, _sp: float = span_mag) -> float:
+                                        return max(1e-15, 0.045 * abs(v_ref)) if _log else max(0.05, 0.015 * _sp)
+                                    # Extract v2 panel y_min / y_max directly from saved SVG for exact clamped error-bar bounds
+                                    v2_ymin: Optional[float] = None
+                                    v2_ymax: Optional[float] = None
+                                    try:
+                                        v2_root_el = ET.fromstring(v2_svg_t)
+                                        p2_el = next((e for e in v2_root_el.iter() if e.attrib.get("id") == f"panel-{ltr}"), None)
+                                        if p2_el is not None:
+                                            if p2_el.attrib.get("data-y-min"):
+                                                v2_ymin = float(p2_el.attrib["data-y-min"])
+                                            if p2_el.attrib.get("data-y-max"):
+                                                v2_ymax = float(p2_el.attrib["data-y-max"])
+                                    except Exception:
+                                        pass
+                                    target_tks: set[tuple[str, str, str]] = set()
+                                    for ei in pl_items:
+                                        rk = str(ei.get("row_key") or "")
+                                        cn = str(ei.get("col_name") or ei.get("column") or "")
+                                        nv = ei.get("new_value")
+                                        ne = ei.get("new_error")
+                                        tk = (ltr, rk, cn)
+                                        target_tks.add(tk)
+                                        v2_obs = g2.get(tk)
+                                        if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > _tol_for(float(nv))):
+                                            unmet.append(f"data edit {rk}.{cn}: expected {_fmt_val_msg(float(nv))} in v2_data_update.svg, observed {_fmt_val_msg(v2_obs) if v2_obs is not None else None}")
+                                        if ne is not None and abs(float(ne)) > 0:
+                                            v_center = float(nv) if nv is not None else v2_obs
+                                            if tk not in e2:
+                                                unmet.append(f"data edit {rk}.{cn}: expected error-bar SD={abs(float(ne)):.3g} missing in v2_data_update.svg")
+                                            elif v_center is not None:
+                                                ev_mag = abs(float(ne))
+                                                exp_hi = min(float(v2_ymax), v_center + ev_mag) if v2_ymax is not None else (v_center + ev_mag)
+                                                exp_lo = max(float(v2_ymin), v_center - ev_mag) if v2_ymin is not None else (v_center - ev_mag)
+                                                if abs(e2[tk][0] - exp_hi) > _tol_for(exp_hi) or abs(e2[tk][1] - exp_lo) > _tol_for(exp_lo):
+                                                    unmet.append(
+                                                        f"data edit {rk}.{cn} error-bar endpoints=({_fmt_val_msg(e2[tk][1])},{_fmt_val_msg(e2[tk][0])}) != expected=({_fmt_val_msg(exp_lo)},{_fmt_val_msg(exp_hi)})"
+                                                    )
+                                    for ok_k, ov1 in g1.items():
+                                        if ok_k in target_tks:
+                                            continue
+                                        ov2 = g2.get(ok_k)
+                                        t_other = _tol_for(ov1)
+                                        if ov2 is None or abs(ov2 - ov1) > t_other:
+                                            unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({_fmt_val_msg(ov1)} -> {_fmt_val_msg(ov2) if ov2 is not None else None})")
+                                        if ok_k in e1 and ok_k in e2:
+                                            if abs(e2[ok_k][0] - e1[ok_k][0]) > t_other or abs(e2[ok_k][1] - e1[ok_k][1]) > t_other:
+                                                unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
                 except Exception as exc:
                     handled_as_data_edit = True
                     unmet.append(f"data edit_request verification error: {exc}")

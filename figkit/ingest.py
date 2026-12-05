@@ -274,6 +274,173 @@ def probe_environment() -> dict[str, Any]:
 # Source extractors (PDF, text/HTML, CSV/TSV, JSON workorder, SVG)
 # ---------------------------------------------------------------------------
 
+_SUBSCRIPT_NUM_RE = re.compile(r"^[1-9]\d?$")
+_CHEM_TRAIL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9()+\-−]{0,12}$")
+
+
+def _extract_pymupdf_page_text(page: Any) -> str:
+    """Extract PyMuPDF page text with span-geometry chemical subscript joining and triggered 2-column reading order.
+
+    Preserves native block order on well-ordered PDFs (0 sentence-ID drift) while repairing genuinely
+    row-interleaved 2-column PDFs and line-broken subscripts (e.g. CO\\n2 -> CO2, H\\n2\\nO -> H2O).
+    """
+    try:
+        _fitz_mod = sys.modules.get("fitz")
+        _dict_flags = getattr(_fitz_mod, "TEXTFLAGS_TEXT", 195) if _fitz_mod is not None else 195
+        try:
+            pdict = page.get_text("dict", flags=_dict_flags)
+        except TypeError:
+            pdict = page.get_text("dict")
+        pw = float(pdict.get("width") or (page.rect.width if page.rect else 0.0))
+    except Exception:
+        return page.get_text("text") or ""
+
+    raw_blocks = pdict.get("blocks") or []
+    t_blocks: list[tuple[float, float, float, float, str]] = []
+
+    for blk in raw_blocks:
+        if blk.get("type") != 0:
+            continue
+        bb = blk.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+        lines_out: list[str] = []
+        # Flatten spans per line while recording bbox/size to join lowered lone subscript digits cleanly
+        line_items: list[tuple[str, float, float, float, float, float, float]] = []
+        for ln in blk.get("lines") or []:
+            spans = [sp for sp in (ln.get("spans") or []) if str(sp.get("text") or "")]
+            if not spans:
+                continue
+            buf = ""
+            prev_sp: Optional[dict[str, Any]] = None
+            for sp in spans:
+                stxt = str(sp.get("text") or "")
+                s_sz = float(sp.get("size") or 0.0)
+                s_bb = sp.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+                if prev_sp is not None:
+                    p_sz = float(prev_sp.get("size") or 0.0)
+                    p_bb = prev_sp.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+                    st_strip = stxt.strip()
+                    is_sub_num = (
+                        bool(_SUBSCRIPT_NUM_RE.match(st_strip))
+                        and p_sz > 0.0
+                        and s_sz < p_sz * 0.92
+                        and abs(float(s_bb[0]) - float(p_bb[2])) <= 6.0
+                        and (float(p_bb[1]) - 2.0) <= float(s_bb[1]) <= (float(p_bb[3]) + 4.0)
+                        and bool(buf)
+                        and buf[-1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz)"
+                    )
+                    if is_sub_num:
+                        buf = buf.rstrip() + st_strip + (" " if stxt != stxt.rstrip() else "")
+                        prev_sp = sp
+                        continue
+                buf += stxt
+                prev_sp = sp
+            lbb = ln.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+            sz_max = max((float(sp.get("size") or 0.0) for sp in spans), default=0.0)
+            sz_min = min((float(sp.get("size") or 0.0) for sp in spans if str(sp.get("text") or "").strip()), default=sz_max)
+            line_items.append((buf, float(lbb[0]), float(lbb[1]), float(lbb[2]), float(lbb[3]), sz_max, sz_min))
+
+        # Join cross-line chemical/gene subscripts when PyMuPDF placed the lone subscript digit on its own line
+        i_l = 0
+        while i_l < len(line_items):
+            ltxt, lx0, ly0, lx1, ly1, lsz_max, _ = line_items[i_l]
+            cur_txt = ltxt
+            cur_x1, cur_y0, cur_y1, cur_sz = lx1, ly0, ly1, lsz_max
+            while (i_l + 1) < len(line_items):
+                ntxt, nx0, ny0, nx1, ny1, nsz_max, _ = line_items[i_l + 1]
+                ns = ntxt.strip()
+                if (
+                    _SUBSCRIPT_NUM_RE.match(ns)
+                    and cur_sz > 0.0
+                    and nsz_max < cur_sz * 0.92
+                    and abs(nx0 - cur_x1) <= 6.0
+                    and (cur_y0 - 2.0) <= ny0 <= (cur_y1 + 4.0)
+                    and cur_txt.rstrip()
+                    and cur_txt.rstrip()[-1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz)"
+                ):
+                    cur_txt = cur_txt.rstrip() + ns
+                    cur_x1 = nx1
+                    i_l += 1
+                    # Also re-attach immediate trailing element/ion span on the next line (e.g. H2 + O -> H2O)
+                    if (i_l + 1) < len(line_items):
+                        ttxt, tx0, ty0, tx1, ty1, tsz_max, _ = line_items[i_l + 1]
+                        ts = ttxt.strip()
+                        if (
+                            ts
+                            and ts[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZ()+-−"
+                            and _CHEM_TRAIL_RE.match(ts)
+                            and abs(tx0 - cur_x1) <= 2.2
+                            and abs(ty0 - cur_y0) <= max(4.0, 0.45 * cur_sz)
+                        ):
+                            cur_txt = cur_txt + ts
+                            cur_x1 = tx1
+                            i_l += 1
+                    continue
+                break
+            lines_out.append(cur_txt)
+            i_l += 1
+
+        btxt = "\n".join(lines_out).strip()
+        if btxt:
+            t_blocks.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]), btxt))
+
+    if not t_blocks:
+        return page.get_text("text") or ""
+
+    # Trigger spanning-zone L->R column reorder ONLY when genuine row-interleaving is detected
+    def _col_side(b: tuple[float, float, float, float, str]) -> int:
+        if pw <= 100.0:
+            return 0
+        x0, _, x1, _, txt = b
+        w = x1 - x0
+        if len(txt) < 40 or w < 0.22 * pw or w > 0.56 * pw:
+            return 0
+        if x1 <= 0.56 * pw:
+            return -1
+        if x0 >= 0.44 * pw:
+            return 1
+        return 0
+
+    sides = [_col_side(b) for b in t_blocks]
+    n_left = sum(1 for s in sides if s == -1)
+    n_right = sum(1 for s in sides if s == 1)
+    switches = 0
+    prev_side = 0
+    prev_y = 0.0
+    for b, sd in zip(t_blocks, sides):
+        if sd == 0:
+            continue
+        if prev_side and sd != prev_side and abs(b[1] - prev_y) <= 24.0:
+            switches += 1
+        prev_side = sd
+        prev_y = b[1]
+
+    if n_left >= 3 and n_right >= 3 and switches >= 3:
+        # Partition into spanning-block zones and order Left column then Right column within each zone
+        ordered: list[tuple[float, float, float, float, str]] = []
+        zone: list[tuple[float, float, float, float, str]] = []
+        mid_x = 0.50 * pw
+        for b in sorted(t_blocks, key=lambda r: (round(r[1], 1), round(r[0], 1))):
+            is_span = (b[2] - b[0]) > 0.58 * pw or (b[0] < 0.42 * pw and b[2] > 0.58 * pw)
+            if is_span:
+                if zone:
+                    left_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) < mid_x], key=lambda r: (r[1], r[0]))
+                    right_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) >= mid_x], key=lambda r: (r[1], r[0]))
+                    ordered.extend(left_z)
+                    ordered.extend(right_z)
+                    zone = []
+                ordered.append(b)
+            else:
+                zone.append(b)
+        if zone:
+            left_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) < mid_x], key=lambda r: (r[1], r[0]))
+            right_z = sorted([z for z in zone if ((z[0] + z[2]) * 0.5) >= mid_x], key=lambda r: (r[1], r[0]))
+            ordered.extend(left_z)
+            ordered.extend(right_z)
+        return "\n".join(b[4] for b in ordered)
+
+    return "\n".join(b[4] for b in t_blocks)
+
+
 def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tuple[int, str]], str, list[int]]:
     """Return ([(page_no, text), ...], extractor_name, unread_pages)."""
     pages: list[tuple[int, str]] = []
@@ -286,7 +453,7 @@ def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tupl
 
             doc = fitz.open(str(pdf_path))
             for idx, page in enumerate(doc, 1):
-                pages.append((idx, page.get_text("text") or ""))
+                pages.append((idx, _extract_pymupdf_page_text(page)))
             doc.close()
             extractor = "pymupdf"
         except Exception:
@@ -1957,8 +2124,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         t_all = contract.task_text.strip().splitlines()
         full_lines.extend(t_all[:120])
         compact_lines.extend(["", "## Task (`task.md`)"])
-        t_lim = 12 if has_req_elems else 40
-        t_cap_b = 1000 if has_req_elems else 1800
+        t_lim = 24 if has_req_elems else 48
+        t_cap_b = 1800 if has_req_elems else 2600
         t_bytes = 0
         t_shown = 0
         for tln in t_all[:t_lim]:

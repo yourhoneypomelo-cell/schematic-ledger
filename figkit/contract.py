@@ -188,7 +188,123 @@ def compute_status(
     return "complete"
 
 
-def _ensure_contract_fields(payload: dict[str, Any], contract: CaseContract, out_dir: Path) -> dict[str, Any]:
+def _coerce_to_field_spec(val: Any, spec: dict[str, Any], key: str, out_dir: Path) -> Any:
+    """Coerce a payload value to match a declared JSON-Schema `type`/`enum` when `contract.shape == 'schema'`."""
+    if not isinstance(spec, dict):
+        return val
+    raw_t = spec.get("type")
+    types = [str(t).lower() for t in raw_t] if isinstance(raw_t, list) else ([str(raw_t).lower()] if raw_t else [])
+    enum_vals = spec.get("enum") if isinstance(spec.get("enum"), list) else None
+
+    def _apply_enum(v: Any) -> Any:
+        if enum_vals and isinstance(v, str) and v not in enum_vals:
+            low_map = {str(e).lower(): e for e in enum_vals if isinstance(e, str)}
+            if v.lower() in low_map:
+                return low_map[v.lower()]
+        return v
+
+    if not types:
+        return _apply_enum(val)
+
+    def _matches(v: Any, t: str) -> bool:
+        if t == "null":
+            return v is None
+        if t == "string" or t == "path":
+            return isinstance(v, str)
+        if t == "array":
+            return isinstance(v, list)
+        if t == "object":
+            return isinstance(v, dict)
+        if t == "boolean":
+            return isinstance(v, bool)
+        if t == "integer":
+            return isinstance(v, int) and not isinstance(v, bool)
+        if t == "number":
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        return True
+
+    if any(_matches(val, t) for t in types):
+        return _apply_enum(val)
+
+    primary = next((t for t in types if t != "null"), types[0])
+    if primary in ("string", "path"):
+        if val is None:
+            fname = str(spec.get("value") or "")
+            return str(out_dir / fname) if (primary == "path" and fname) else ""
+        if isinstance(val, dict):
+            if val.get("path"):
+                return _apply_enum(str(val["path"]))
+            for cand_k in ("svg", "png", "pdf", "value", "status", "summary"):
+                if val.get(cand_k) is not None:
+                    return _apply_enum(str(val[cand_k]))
+            return json.dumps(val, ensure_ascii=False)
+        if isinstance(val, list):
+            parts = [str(x.get("path") if isinstance(x, dict) and x.get("path") else x) for x in val[:6]]
+            return _apply_enum("; ".join(parts))
+        return _apply_enum(str(val))
+    if primary == "array":
+        if val is None:
+            return []
+        if isinstance(val, dict):
+            if key == "exceptions":
+                flat: list[dict[str, Any]] = []
+                for cls_k, items in val.items():
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict):
+                                flat.append({"class": cls_k, **it})
+                            else:
+                                flat.append({"class": cls_k, "note": str(it)})
+                return flat
+            if val.get("saved_files") and isinstance(val["saved_files"], list):
+                return [str(sf.get("path") or sf) for sf in val["saved_files"]]
+            if val.get("path"):
+                return [str(val["path"])]
+            return [val]
+        return [val]
+    if primary == "object":
+        if val is None:
+            return {}
+        if isinstance(val, str):
+            return {"path": val} if key in ("editable_source", "export_artifact") else {"value": val}
+        if isinstance(val, list):
+            if all(isinstance(x, dict) and x.get("id") for x in val):
+                out_d: dict[str, Any] = {}
+                for idx_x, x in enumerate(val):
+                    bk = str(x["id"])
+                    ku = bk
+                    if ku in out_d:
+                        c_i = idx_x
+                        ku = f"{bk}_{c_i}"
+                        while ku in out_d:
+                            c_i += 1
+                            ku = f"{bk}_{c_i}"
+                    out_d[ku] = x
+                return out_d
+            return {"items": val}
+        return {"value": val}
+    if primary == "boolean":
+        return bool(val)
+    if primary == "integer":
+        try:
+            return int(float(val))
+        except Exception:
+            return 0
+    if primary == "number":
+        try:
+            return float(val)
+        except Exception:
+            return 0.0
+    return _apply_enum(val)
+
+
+def _ensure_contract_fields(
+    payload: dict[str, Any],
+    contract: CaseContract,
+    out_dir: Path,
+    *,
+    coerce_schema: bool = True,
+) -> dict[str, Any]:
     """Ensure every field demanded by contract exists with appropriate shape while putting summary first."""
     ordered: dict[str, Any] = {}
     # Put summary first (<= 10 lines) per AC12
@@ -202,18 +318,26 @@ def _ensure_contract_fields(payload: dict[str, Any], contract: CaseContract, out
     ordered["summary"] = summary
     ordered["case_id"] = payload.get("case_id") or contract.case_id
     ordered["status"] = payload.get("status", "partial")
+    if coerce_schema and contract.shape == "schema":
+        for _core_k in ("case_id", "status", "summary"):
+            if _core_k in contract.field_specs:
+                ordered[_core_k] = _coerce_to_field_spec(ordered[_core_k], contract.field_specs[_core_k], _core_k, out_dir)
 
     # Fill all remaining contract fields in order
     for key in contract.required_fields:
         if key in ordered:
             continue
+        spec = contract.field_specs.get(key, {})
         if key in payload:
             val = payload[key]
+            if coerce_schema and contract.shape == "schema" and isinstance(spec, dict) and (spec.get("type") or spec.get("enum")):
+                val = _coerce_to_field_spec(val, spec, key, out_dir)
         else:
-            spec = contract.field_specs.get(key, {})
             if spec.get("type") == "path":
                 fname = str(spec.get("value") or f"{key}.txt")
                 val = str(out_dir / fname)
+            elif coerce_schema and contract.shape == "schema" and isinstance(spec, dict) and spec.get("type"):
+                val = _coerce_to_field_spec(None, spec, key, out_dir)
             elif key in ("editable_source", "export_artifact"):
                 val = {"path": ""}
             elif key in ("content_map", "compliance_checks"):
@@ -229,6 +353,63 @@ def _ensure_contract_fields(payload: dict[str, Any], contract: CaseContract, out
         if k not in ordered:
             ordered[k] = v
     return ordered
+
+
+def apply_schema_coercion(
+    payload: dict[str, Any],
+    contract: CaseContract,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Coerce contract fields to declared JSON-Schema types without losing non-contract keys."""
+    if contract.shape != "schema":
+        return payload
+    out = dict(payload)
+    for key in list(contract.required_fields) + [k for k in ("case_id", "status", "summary") if k in contract.field_specs]:
+        spec = contract.field_specs.get(key)
+        if not isinstance(spec, dict) or not (spec.get("type") or spec.get("enum")):
+            continue
+        if key in out:
+            out[key] = _coerce_to_field_spec(out[key], spec, key, out_dir)
+        else:
+            out[key] = _coerce_to_field_spec(None, spec, key, out_dir)
+    return out
+
+
+def prepare_contract_result(
+    payload: dict[str, Any],
+    contract: CaseContract,
+    out_dir: Path,
+    max_bytes: int = MAX_RESULT_BYTES,
+) -> dict[str, Any]:
+    """Ensure required fields, enforce <= max_bytes on canonical lists, then apply JSON-Schema coercion with dict-size guard."""
+    full_obj = _ensure_contract_fields(payload, contract, out_dir, coerce_schema=False)
+    bounded = _trim_to_size_cap(full_obj, max_bytes=max_bytes)
+    if contract.shape == "schema":
+        bounded = apply_schema_coercion(bounded, contract, out_dir)
+        # Final dict-aware cap guard if list->dict coercion slightly expanded byte size over max_bytes
+        def _clen(obj: dict[str, Any]) -> int:
+            return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+        if _clen(bounded) > max_bytes:
+            for d_key, cap_n, sidecar in (("content_map", 28, "content_map.json"), ("compliance_checks", 24, "compliance_report.json")):
+                dv = bounded.get(d_key)
+                if isinstance(dv, dict) and len(dv) > cap_n:
+                    items = list(dv.items())
+                    if d_key == "compliance_checks":
+                        prio = _prioritize_checks([v for _, v in items if isinstance(v, dict)], cap_n)
+                        keep_ids = {str(c.get("id")) for c in prio}
+                        kept_items = [(k, v) for k, v in items if isinstance(v, dict) and str(v.get("id")) in keep_ids][:cap_n]
+                    else:
+                        kept_items = items[:cap_n]
+                    bounded[d_key] = dict(kept_items)
+                    bounded.setdefault("_truncated", {})[d_key] = {
+                        "shown": len(kept_items),
+                        "total": len(items),
+                        "full_file": sidecar,
+                    }
+                    if _clen(bounded) <= max_bytes:
+                        break
+    return bounded
 
 
 def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list[tuple[str, str, Path]]:
@@ -602,9 +783,9 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2c: Drop inline "locator" / default "version": "v1" on content_map FIRST so ALL compliance_checks
-    # retain their complete 6-key schema ({id, target, method, expected, observed, verdict} + DT5 provenance).
-    # IMPORTANT: always keep `export_check` as a dict (never mutate dict -> str).
+    # Step 2c: Drop inline "locator" / default "version": "v1" / redundant sources==[source_id] on content_map FIRST
+    # and hoist modal `export_check` dict to `export_check_summary` (keeping non-modal exceptions as full dicts!)
+    # so ALL <= 60 content_map rows AND ALL 6-key compliance_checks fit losslessly inside 32 KB.
     cm_loc = trimmed.get("content_map")
     if isinstance(cm_loc, list):
         cm_slim = []
@@ -618,6 +799,9 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 if cit.get("version") == "v1":
                     cit.pop("version", None)
                     changed_loc = True
+                if isinstance(cit.get("sources"), list) and len(cit["sources"]) == 1 and cit["sources"][0] == cit.get("source_id"):
+                    cit.pop("sources", None)
+                    changed_loc = True
                 cm_slim.append(cit)
             else:
                 cm_slim.append(it)
@@ -626,18 +810,37 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if _ind1_len(trimmed) <= max_bytes:
                 return trimmed
 
-    # Step 2e: Stratify very large schematic content_map (> 28 rows) before dropping source_excerpts
-    cm_val = trimmed.get("content_map")
-    if isinstance(cm_val, list) and len(cm_val) > 28:
-        trimmed["content_map"] = _stratify_content_map(cm_val, 28)
-        trimmed.setdefault("_truncated", {})["content_map"] = {
-            "shown": len(trimmed["content_map"]),
-            "total": len(cm_val),
-            "full_file": "content_map.json",
-        }
-        if _ind1_len(trimmed) <= max_bytes:
-            return trimmed
+        # Hoist modal export_check dict (when >=60% of rows share identical export_check dict) BEFORE row slicing!
+        if len(cm_slim) >= 8:
+            ec_counts: dict[str, tuple[int, dict[str, Any]]] = {}
+            for it in cm_slim:
+                if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
+                    sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
+                    prev_n, prev_d = ec_counts.get(sig, (0, it["export_check"]))
+                    ec_counts[sig] = (prev_n + 1, prev_d)
+            if ec_counts:
+                modal_sig, (modal_n, modal_d) = max(ec_counts.items(), key=lambda kv: kv[1][0])
+                if modal_n >= max(6, int(0.60 * len(cm_slim))):
+                    cm_hoisted = []
+                    for it in cm_slim:
+                        if isinstance(it, dict) and isinstance(it.get("export_check"), dict):
+                            sig = json.dumps(it["export_check"], sort_keys=True, separators=(",", ":"))
+                            if sig == modal_sig:
+                                cit = dict(it)
+                                cit.pop("export_check", None)
+                                cm_hoisted.append(cit)
+                                continue
+                        cm_hoisted.append(it)
+                    trimmed["content_map"] = cm_hoisted
+                    trimmed["export_check_summary"] = {
+                        "default": modal_d,
+                        "total": len(cm_hoisted),
+                        "matched": modal_n,
+                    }
+                    if _ind1_len(trimmed) <= max_bytes:
+                        return trimmed
 
+    # Drop sidecar-backed source_excerpts BEFORE slicing <=60 content_map rows (preserves 60/60 lossless rows!)
     if "source_excerpts" in trimmed:
         se_map = trimmed.get("source_excerpts") or {}
         if isinstance(se_map, dict) and len(se_map) > 12:
@@ -656,20 +859,36 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if _ind1_len(trimmed) <= max_bytes:
             return trimmed
 
+    # Step 2e: Stratify only truly huge content_map (> 60 rows) when indent=1 still exceeds 32 KB
+    cm_val = trimmed.get("content_map")
+    if isinstance(cm_val, list) and len(cm_val) > 60:
+        trimmed["content_map"] = _stratify_content_map(cm_val, 60)
+        trimmed.setdefault("_truncated", {})["content_map"] = {
+            "shown": len(trimmed["content_map"]),
+            "total": len(cm_val),
+            "full_file": "content_map.json",
+        }
+        if _ind1_len(trimmed) <= max_bytes:
+            return trimmed
+
+    # Accept compact JSON BEFORE slicing <=60 rows of content_map!
+    if _compact_len(trimmed) <= max_bytes:
+        return trimmed
+
     # Step 3: Further tighten secondary list head counts while checking indent=1 budget
     trim_targets = (
         ("build_history", "build_history.json", 6),
         ("human_confirmation", "REPORT.md", 12),
         ("sources", "content_map.json", 16),
-        ("content_map", "content_map.json", 24),
+        ("content_map", "content_map.json", 36),
         ("change_records", "edit_record.json", 10),
     )
-    for key, ptr, _ in trim_targets:
+    for key, ptr, cap_n in trim_targets:
         val = trimmed.get(key)
-        if isinstance(val, list) and len(val) > 6:
+        if isinstance(val, list) and len(val) > (36 if key == "content_map" else 6):
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
             if key == "content_map":
-                trimmed[key] = _stratify_content_map(val, 12)
+                trimmed[key] = _stratify_content_map(val, cap_n)
             else:
                 trimmed[key] = val[:6]
             trimmed.setdefault("_truncated", {})[key] = {
@@ -677,7 +896,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 "total": total,
                 "full_file": ptr,
             }
-            if _ind1_len(trimmed) <= max_bytes:
+            if _ind1_len(trimmed) <= max_bytes or _compact_len(trimmed) <= max_bytes:
                 return trimmed
 
     # Step 4: Compact-JSON fallback BEFORE touching full-schema compliance_checks (preserves 100% of 6-key checks)
@@ -719,8 +938,7 @@ def write_result_json(
 ) -> Path:
     """Atomically write UTF-8 result.json conforming to contract and <= 32 KB cap."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    full_obj = _ensure_contract_fields(payload, contract, out_path.parent)
-    bounded = _trim_to_size_cap(full_obj, max_bytes=max_bytes)
+    bounded = prepare_contract_result(payload, contract, out_path.parent, max_bytes=max_bytes)
 
     raw_pretty = json.dumps(bounded, ensure_ascii=False, indent=2) + "\n"
     if len(raw_pretty.encode("utf-8")) <= max_bytes:

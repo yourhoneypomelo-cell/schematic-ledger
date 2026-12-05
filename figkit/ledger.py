@@ -835,12 +835,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
             pos, kv, sources = _extract_sources_and_kv(rest)
             cid = pos[0][0] if pos else f"calc-L{line_no}"
             op = kv.get("op", "ratio").lower()
-            if op not in ("diff", "ratio", "fold", "pct_change"):
+            if op not in ("diff", "ratio", "fold", "pct_change", "pct_decrease", "pct_points", "pp"):
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
                         code="INVALID_CALC_OP",
-                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change",
+                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change|pct_decrease|pct_points|pp",
                         source_file=source_name,
                         raw_line=raw,
                     )

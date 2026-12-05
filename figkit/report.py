@@ -562,13 +562,45 @@ def evaluate_contract_checks(
     out_dir: Path,
 ) -> list[dict[str, Any]]:
     """Audit result.json against case contract (CT1 fields, CT2 files exist, CT3 status consistency)."""
-    missing_fields = [k for k in contract.required_fields if k not in result_obj or result_obj[k] is None]
+    def _allows_null(key_n: str) -> bool:
+        if contract.shape != "schema":
+            return False
+        sp_k = contract.field_specs.get(key_n) or {}
+        rt_k = sp_k.get("type") if isinstance(sp_k, dict) else None
+        return isinstance(rt_k, list) and any(str(t).lower() == "null" for t in rt_k) or str(rt_k or "").lower() == "null"
+
+    missing_fields = [
+        k for k in contract.required_fields
+        if k not in result_obj or (result_obj[k] is None and not _allows_null(k))
+    ]
+    type_mismatches: list[str] = []
+    if contract.shape == "schema":
+        _t_ok = {
+            "string": lambda v: isinstance(v, str),
+            "path": lambda v: isinstance(v, str),
+            "array": lambda v: isinstance(v, list),
+            "object": lambda v: isinstance(v, dict),
+            "boolean": lambda v: isinstance(v, bool),
+            "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+            "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+            "null": lambda v: v is None,
+        }
+        for k in contract.required_fields:
+            if k in missing_fields:
+                continue
+            spec = contract.field_specs.get(k) or {}
+            raw_t = spec.get("type") if isinstance(spec, dict) else None
+            if raw_t:
+                tlist = [str(t).lower() for t in raw_t] if isinstance(raw_t, list) else [str(raw_t).lower()]
+                if not any(_t_ok.get(t, lambda _v: True)(result_obj[k]) for t in tlist):
+                    type_mismatches.append(f"{k}!={raw_t}")
     n_req_f = len(contract.required_fields)
+    ct1_errs = ([f"missing={missing_fields}"] if missing_fields else []) + ([f"type_mismatch={type_mismatches}"] if type_mismatches else [])
     ct1 = {
-        "id": "CT1", "target": "every contract field present in result.json",
+        "id": "CT1", "target": "every contract field present with valid schema type in result.json",
         "method": "contract_audit", "expected": ", ".join(contract.required_fields),
-        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not missing_fields else f"missing={missing_fields}",
-        "verdict": "pass" if not missing_fields else "fail",
+        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not ct1_errs else "; ".join(ct1_errs),
+        "verdict": "pass" if not ct1_errs else "fail",
     }
 
     # CT2: referenced output paths exist on disk and are non-empty (> 0 B)
@@ -579,6 +611,10 @@ def evaluate_contract_checks(
         checked_files += 1
         if not _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)):
             missing_files.append(str(es["path"]))
+    elif isinstance(es, str) and es.strip():
+        checked_files += 1
+        if not _file_nonempty(_resolve_out_file(es.strip(), out_dir)):
+            missing_files.append(es.strip())
     ea = result_obj.get("export_artifact")
     if isinstance(ea, dict):
         if ea.get("path"):
@@ -599,6 +635,17 @@ def evaluate_contract_checks(
                     checked_files += 1
                     if not _file_nonempty(_resolve_out_file(str(sf["path"]), out_dir)):
                         missing_files.append(str(sf["path"]))
+    elif isinstance(ea, str) and ea.strip():
+        checked_files += 1
+        if not _file_nonempty(_resolve_out_file(ea.strip(), out_dir)):
+            missing_files.append(ea.strip())
+    elif isinstance(ea, list):
+        for sf in ea:
+            p_s = str(sf.get("path") if isinstance(sf, dict) else sf).strip()
+            if p_s:
+                checked_files += 1
+                if not _file_nonempty(_resolve_out_file(p_s, out_dir)):
+                    missing_files.append(p_s)
     # Also verify any custom contract filenames declared via output_contract or workorder
     _wo_dict = contract.workorder if isinstance(contract.workorder, dict) else {}
     _has_edit_scope = bool(
@@ -621,11 +668,20 @@ def evaluate_contract_checks(
     }
 
     # CT3: status consistent with check verdicts, deliverables, and missing_material exceptions
-    checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
-    has_fig = bool(isinstance(es, dict) and es.get("path") and _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)))
-    exc_map = result_obj.get("exceptions") if isinstance(result_obj.get("exceptions"), dict) else {}
-    run_fails = exc_map.get("run_failure") or []
-    missing_mat_list = exc_map.get("missing_material") or []
+    raw_chks = result_obj.get("compliance_checks")
+    chk_iter = list(raw_chks.values()) if isinstance(raw_chks, dict) else (raw_chks if isinstance(raw_chks, list) else [])
+    checks_in = [c for c in chk_iter if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
+    es_path_str = str(es["path"]) if (isinstance(es, dict) and es.get("path")) else (es.strip() if isinstance(es, str) else "")
+    has_fig = bool(es_path_str and _file_nonempty(_resolve_out_file(es_path_str, out_dir)))
+    raw_exc = result_obj.get("exceptions")
+    if isinstance(raw_exc, dict):
+        run_fails = raw_exc.get("run_failure") or []
+        missing_mat_list = raw_exc.get("missing_material") or []
+    elif isinstance(raw_exc, list):
+        run_fails = [x for x in raw_exc if isinstance(x, dict) and x.get("class") == "run_failure"]
+        missing_mat_list = [x for x in raw_exc if isinstance(x, dict) and x.get("class") == "missing_material"]
+    else:
+        run_fails, missing_mat_list = [], []
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
         has_figure=has_fig,
@@ -636,7 +692,9 @@ def evaluate_contract_checks(
     if missing_mat_list and expected_status == "complete":
         expected_status = "partial"
     actual_status = str(result_obj.get("status", ""))
-    ct3_ok = (actual_status == expected_status) or (actual_status == "partial" and expected_status == "complete")
+    act_l = actual_status.lower()
+    exp_l = expected_status.lower()
+    ct3_ok = (act_l == exp_l) or (act_l == "partial" and exp_l == "complete")
     ct3 = {
         "id": "CT3", "target": "status consistent with measured verdicts",
         "method": "status_consistency_audit", "expected": expected_status,
@@ -753,7 +811,7 @@ def build_rework_record(
             changed_n = len(edit_record.get("changed_elements") or [])
             redrawn = bool(edit_record.get("redrawn", False))
         elif edit_record.get("mode") == "data_cell_propagation_proof":
-            changed_n = 1
+            changed_n = len(edit_record.get("edits") or []) or 1
             redrawn = False
         else:
             changed_n = total_elements

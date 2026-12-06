@@ -4,35 +4,65 @@
   "polarity_stems": {
     "positive": [
       "activat", "promot", "enhanc", "increas", "induc", "stimulat", "upregulat", "up-regulat",
-      "phosphorylat", "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
+      "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
       "potenti", "facilitat", "restor", "accelerat", "amplif", "stabiliz", "recruits", "recruit",
       "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to",
-      "激活", "促进", "增强", "上调", "诱导", "刺激", "磷酸化", "升高", "加重", "驱动", "提高", "增加", "放大"
+      "sensitiz", "enabl", "preserv", "sustain", "maintain", "establish",
+      "improv", "outperform", "result in", "broaden",
+      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大", "敏化",
+      "维持", "产生", "引发", "改善"
+    ],
+    "neutral_modification": [
+      "phosphorylat", "dephosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat", "glycosylat",
+      "palmitoylat", "depalmitoylat", "crotonylat", "lactylat", "succinylat", "cleav",
+      "磷酸化", "去磷酸化", "泛素化", "乙酰化", "甲基化", "糖基化", "棕榈酰化", "去棕榈酰化", "乳酸化", "琥珀酰化", "切割", "裂解"
+    ],
+    "neutral_relation": [
+      "reach", "exhibit", "caus", "keep", "allow", "permit", "provid", "support",
+      "target", "recogniz", "coordinat", "bridg", "tether", "contact",
+      "delay", "overcom", "avoid", "limit", "restrict", "mitigat",
+      "segregat", "revers", "protect", "influenc", "rise", "ameliorat", "rescue",
+      "engulf", "sequester", "exclud", "permeat", "regulat", "mediat",
+      "affect", "govern", "control", "correlat", "participat", "involv", "determin",
+      "限制", "延迟", "缓解", "避免", "支持", "允许", "保留", "配位", "识别", "接触",
+      "调控", "影响", "介导", "参与", "保护", "隔离", "逆转", "吞噬", "排斥", "渗透"
     ],
     "negative": [
       "inhibit", "suppress", "repress", "block", "silenc", "reduc", "decreas", "attenuat",
-      "abolish", "abrogat", "demethylat", "dephosphorylat", "downregulat", "down-regulat",
-      "degrad", "cleav", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
+      "abolish", "abrogat", "demethylat", "downregulat", "down-regulat",
+      "degrad", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗"
+      "scaveng", "detoxif", "sanitiz", "confers resistance", "conferring resistance", "resistance to", "resistant to",
+      "hinder", "imped", "weaken", "destabiliz", "compromis", "outcompet", "restrict",
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "降解", "负调控", "消除", "阻止", "拮抗", "清除", "淬灭", "耐受", "抵抗",
+      "阻碍", "削弱"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
       "co-ip", "dock", "heterodimer", "homodimer", "hybridiz", "chelates", "chelat",
-      "结合", "互作", "相互作用", "吸附", "捕获", "复合物", "共定位", "结合于"
+      "intercalat", "coordinat",
+      "结合", "互作", "相互作用", "吸附", "捕获", "复合物", "共定位", "结合于",
+      "嵌入"
     ],
     "conversion": [
       "convert", "transform", "transfer", "yield", "produc", "generat", "metaboliz", "cataboliz",
       "digest", "process", "subject", "concatenat", "fractionat", "enrich", "extract", "collect",
-      "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "synthesiz", "cleav", "architecture",
+      "coupl", "label", "flow", "serial", "catalyz", "oxidiz", "reduc", "electroreduc", "synthesiz", "cleav", "degrad", "architecture",
       "used", "transport", "shuttl", "translocat", "deliver", "feed",
-      "转化", "转换", "转移", "生成", "产生", "催化", "提取", "富集", "偶联", "流经", "输送", "标记", "串联"
+      "hydrogenat", "deoxygenat", "protonat", "deprotonat",
+      "dop", "substitut", "replac", "alloy", "sinter", "anneal", "mill", "dissolv", "precipitat", "deposit",
+      "migrat", "diffus", "conduct", "percolat", "hop", "assembl", "integrat", "split", "filter", "sort",
+      "rank", "scor", "align", "map", "predict", "assign", "screen", "validat", "identif", "quantif",
+      "evaluat", "analyz", "infer", "calculat", "comput", "normaliz", "cluster", "annotat", "construct",
+      "build", "reconstruct", "train", "test", "calibrat", "optimiz", "anchor", "link", "mix",
+      "转化", "转换", "转移", "生成", "产生", "催化", "还原", "电还原", "提取", "富集", "偶联", "流经", "输送", "标记", "串联", "加氢", "脱氧",
+      "掺杂", "取代", "替代", "退火", "烧结", "球磨", "迁移", "扩散", "传导", "筛选", "预测", "评估", "分析", "构建", "计算", "量化", "识别", "验证", "注释", "聚类", "对齐", "归一化", "优化", "锚定", "混合"
     ],
     "containment": [
       "part of", "located in", "localized in", "localizes to", "inside", "within", "contains",
       "comprises", "consists of", "member of", "subunit of", "belongs to", "resides in",
       "component of", "compartment", "in the nucleus", "in the cytoplasm", "embedded in",
-      "位于", "属于", "包含", "组成", "亚基", "存在于", "定位在", "内部"
+      "位于", "属于", "包含", "组成成分", "组成部分", "亚基", "存在于", "定位在", "内部"
     ]
   },
   "passive_patterns": [
@@ -54,17 +84,20 @@
     "由.{1,16}(?:激活|抑制|介导|诱导|驱动|调控)"
   ],
   "agent_modifier_patterns": [
-    "-(?:induced|mediated|activated|inhibited|driven|stimulated|dependent)\\b"
+    "-(?:induced|mediated|activated|inhibited|driven|stimulated|dependent)\\b",
+    "(?:诱导|介导|激活|抑制|驱动)的"
   ],
   "negation_cues": [
     "did not", "does not", "do not", "cannot", "can not", "could not", "failed to", "fails to",
     "no effect", "no significant effect", "little effect", "independent of", "unable to",
-    "without affecting", "neither", "never", "not required", "not regulate", "not inhibit",
-    "not activate", "not bind", "not interact", "not phosphorylate", "no change", "unchanged",
-    "未", "没有", "无明显影响", "无影响", "不依赖", "不能", "无法", "并未", "不影响", "不激活", "不抑制"
+    "without affecting", "neither", "never", "no longer", "not sufficient", "not required",
+    "not regulate", "not inhibit", "not activate", "not bind", "not interact", "not phosphorylate",
+    "no change", "unchanged",
+    "未观察到", "未发现", "未改变", "未影响", "未引起", "未诱导", "未激活", "未抑制", "未见", "未能", "未发生", "未显示",
+    "没有", "无明显影响", "无影响", "不依赖", "不能", "无法", "并未", "不影响", "不激活", "不抑制", "不再"
   ],
   "hedge_cues": [
-    "may ", "might ", "possibly", "potentially", "suggests", "suggesting", "suggested",
+    "may", "might", "possibly", "potentially", "suggests", "suggesting", "suggested",
     "putative", "proposed", "propose", "proposing", "hypothesized", "hypothesize", "hypothesizing",
     "infer", "inferred", "inferring", "premise", "likely", "appears to", "seem to", "seems to",
     "presumably", "speculat", "plausible",
@@ -72,15 +105,16 @@
   ],
   "perturbation_loss_cues": [
     "knockout", "knock-out", "knockdown", "knock-down", "deletion", "deleted", "deficiency",
-    "deficient", "loss of", "inhibitor", "antagonist",
-    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "null", "ablation", "ablated",
+    "deficient", "depletion", "depleted", "genetic silencing", "gene silencing",
+    "loss of", "inhibitor", "inhibition of", "inactivation", "impaired", "antagonist",
+    "dominant-negative", "dn-", "shrna", "sirna", "crispri", "crispr-cas9", "crispr/cas9", "crispr", "null", "dko", "tko", "ablation", "ablated",
     "blockade", "pharmacological inhibition", "genetic deletion", "absence of", "lack of",
-    "敲除", "敲低", "缺失", "缺陷", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
+    "敲除", "敲低", "缺失", "缺陷", "耗竭", "基因沉默", "失活", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
   ],
   "perturbation_gain_cues": [
     "overexpression", "overexpressed", "overexpressing", "agonist", "mimic", "mimics",
     "constitutively active", "ca-", "ectopic", "transgenic", "forced expression", "gain-of-function",
-    "phosphomimetic",
+    "phosphomimetic", "crispra", "crispr activation",
     "过表达", "激动剂", "持续激活", "异位表达", "模拟突变", "功能获得"
   ],
   "unit_tokens": [

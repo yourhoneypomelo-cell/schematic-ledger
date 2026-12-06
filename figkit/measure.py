@@ -235,6 +235,8 @@ def _box_has_ink(
     # Sample stride keeps large 300 DPI boxes fast while never missing >=2px glyph strokes
     step = 2 if (x2 - x1) * (y2 - y1) > 40000 else 1
     ink_count = 0
+    total_samples = 0
+    solid_black = 0
     row_stride = img_w * 3
     for y in range(y1, y2, step):
         row_off = y * row_stride
@@ -243,8 +245,14 @@ def _box_has_ink(
             r, g, b = rgb[idx], rgb[idx + 1], rgb[idx + 2]
             # Text ink in our palette (#0F172A, #1E293B, #334155, #4C1D95, etc.) has luma <= 145
             luma = (r * 299 + g * 587 + b * 114) // 1000
+            total_samples += 1
             if luma < 155:
                 ink_count += 1
+            if luma < 35:
+                solid_black += 1
+    # Reject solid-black box corruption (e.g. broken SVG gradient fallback painting node fill #000000)
+    if total_samples >= 16 and (solid_black / total_samples) > 0.72:
+        return False, ink_count
     return ink_count >= 4, ink_count
 
 
@@ -275,17 +283,24 @@ def measure_png(
         }
 
     w, h, rgb, decoder = _decode_png_rgb(png_path, pure_python=pure_python)
-    # Whole-canvas ink check (sample stride 4)
+    # Whole-canvas ink & over-black corruption check (sample stride 4)
     total_ink = 0
+    total_samples = 0
+    black_samples = 0
     row_stride = w * 3
     for y in range(0, h, 4):
         row_off = y * row_stride
         for x in range(0, w, 4):
             idx = row_off + x * 3
             luma = (rgb[idx] * 299 + rgb[idx + 1] * 587 + rgb[idx + 2] * 114) // 1000
+            total_samples += 1
             if luma < 175:
                 total_ink += 1
+            if luma < 15:
+                black_samples += 1
     is_blank = total_ink < 8
+    black_frac = black_samples / max(1, total_samples)
+    is_corrupt_black = black_frac > 0.50
 
     label_ink: dict[str, bool] = {}
     missing_ink_ids: list[str] = []
@@ -334,10 +349,132 @@ def measure_png(
         "expected_width_mm": w_mm,
         "expected_height_mm": h_mm,
         "blank": is_blank,
+        "black_frac": round(black_frac, 4),
+        "corrupt_black": is_corrupt_black,
         "total_ink_samples": total_ink,
         "label_ink": label_ink,
         "missing_ink_ids": missing_ink_ids,
         "decoder": decoder,
+    }
+
+
+def measure_before_after_png(ba_path: Path) -> dict[str, Any]:
+    """Validate BOTH left (BEFORE) and right (AFTER) panels of before_after.png (rejects blank or all-black halves)."""
+    if not ba_path.is_file() or ba_path.stat().st_size <= 100:
+        return {"ok": False, "reason": "before_after.png missing or empty", "left_black": 1.0, "right_black": 1.0}
+    meta = read_png_meta(ba_path)
+    if not meta.valid:
+        return {"ok": False, "reason": f"invalid PNG: {meta.error}", "left_black": 1.0, "right_black": 1.0}
+    try:
+        w, h, rgb, _ = _decode_png_rgb(ba_path)
+    except Exception as exc:
+        return {"ok": False, "reason": f"PNG decode error: {exc}", "left_black": 1.0, "right_black": 1.0}
+    if w < 40 or h < 40:
+        return {"ok": False, "reason": f"too small ({w}x{h})", "left_black": 0.0, "right_black": 0.0}
+
+    # Skip the dark 34px top header banner and central divider gutter when checking left/right content halves
+    y0 = min(44, h // 4)
+    mid = w // 2
+    row_stride = w * 3
+
+    def _scan_half(x1: int, x2: int) -> tuple[int, int, int]:
+        samples = ink = blk = 0
+        for y in range(y0, h, 3):
+            off = y * row_stride
+            for x in range(x1, x2, 3):
+                idx = off + x * 3
+                luma = (rgb[idx] * 299 + rgb[idx + 1] * 587 + rgb[idx + 2] * 114) // 1000
+                samples += 1
+                if luma < 175:
+                    ink += 1
+                if luma < 15:
+                    blk += 1
+        return samples, ink, blk
+
+    ls, li, lb = _scan_half(12, max(16, mid - 12))
+    rs, ri, rb = _scan_half(min(w - 16, mid + 12), max(w - 12, mid + 16))
+    l_black = lb / max(1, ls)
+    r_black = rb / max(1, rs)
+    reasons: list[str] = []
+    if li < 8:
+        reasons.append("BEFORE half is blank")
+    if ri < 8:
+        reasons.append("AFTER half is blank")
+    if l_black > 0.45:
+        reasons.append(f"BEFORE half is corrupt/all-black ({l_black:.1%})")
+    if r_black > 0.45:
+        reasons.append(f"AFTER half is corrupt/all-black ({r_black:.1%})")
+    return {
+        "ok": len(reasons) == 0,
+        "reason": "; ".join(reasons),
+        "left_black": round(l_black, 4),
+        "right_black": round(r_black, 4),
+        "width_px": w,
+        "height_px": h,
+    }
+
+
+def compare_before_after_halves(before_png: Path, after_png: Path) -> dict[str, Any]:
+    """Compare BEFORE and AFTER preview rasters across unedited regions to catch renderer distortion/darkening."""
+    if not before_png.is_file() or not after_png.is_file():
+        return {"ok": False, "reason": "missing before or after preview PNG", "changed_pixel_frac": 1.0, "lum_shift": 255.0}
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(before_png) as bim, Image.open(after_png) as aim:
+            b_rgb = bim.convert("RGB")
+            a_rgb = aim.convert("RGB")
+            tw = 240
+            th = max(24, int(round(tw * (a_rgb.height / max(1, a_rgb.width)))))
+            b_s = b_rgb.resize((tw, th), Image.BILINEAR)
+            a_s = a_rgb.resize((tw, th), Image.BILINEAR)
+            bp = list(b_s.getdata())
+            ap = list(a_s.getdata())
+    except Exception:
+        try:
+            bw, bh, brgb = decode_png_rgb_pure_python(before_png)
+            aw, ah, argb = decode_png_rgb_pure_python(after_png)
+            # Sample common 40x40 grid without Pillow
+            tw = th = 40
+            bp, ap = [], []
+            for gy in range(th):
+                by = min(bh - 1, int(gy * bh / th))
+                ay = min(ah - 1, int(gy * ah / th))
+                for gx in range(tw):
+                    bx = min(bw - 1, int(gx * bw / tw))
+                    ax = min(aw - 1, int(gx * aw / tw))
+                    bi = (by * bw + bx) * 3
+                    ai = (ay * aw + ax) * 3
+                    bp.append((brgb[bi], brgb[bi + 1], brgb[bi + 2]))
+                    ap.append((argb[ai], argb[ai + 1], argb[ai + 2]))
+        except Exception as exc:
+            return {"ok": False, "reason": f"preview decode failed: {exc}", "changed_pixel_frac": 1.0, "lum_shift": 255.0}
+
+    n = max(1, len(bp))
+    changed = 0
+    b_lum_sum = 0.0
+    a_lum_sum = 0.0
+    for (br, bg, bb), (ar, ag, ab) in zip(bp, ap):
+        b_lum_sum += (br * 299 + bg * 587 + bb * 114) / 1000.0
+        a_lum_sum += (ar * 299 + ag * 587 + ab * 114) / 1000.0
+        if max(abs(br - ar), abs(bg - ag), abs(bb - ab)) > 28:
+            changed += 1
+    changed_frac = changed / n
+    b_lum = b_lum_sum / n
+    a_lum = a_lum_sum / n
+    lum_shift = abs(b_lum - a_lum)
+    reasons: list[str] = []
+    if lum_shift > 70.0:
+        reasons.append(f"global brightness distortion between BEFORE ({b_lum:.1f}) and AFTER ({a_lum:.1f})")
+    if changed_frac > 0.78:
+        reasons.append(f"excessive global pixel diff ({changed_frac:.1%}) across unedited canvas")
+    return {
+        "ok": len(reasons) == 0,
+        "reason": "; ".join(reasons),
+        "changed_pixel_frac": round(changed_frac, 4),
+        "before_mean_lum": round(b_lum, 1),
+        "after_mean_lum": round(a_lum, 1),
+        "lum_shift": round(lum_shift, 1),
     }
 
 
@@ -378,19 +515,50 @@ def _measure_pdf_raw_bytes(pdf_path: Path) -> dict[str, Any]:
         for fn in font_names
     ]
 
-    # Collect literal strings inside uncompressed/Flate streams
+    def _extract_pdf_ops(stream_text: str) -> None:
+        # 1. Literal strings in (...) Tj
+        for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", stream_text):
+            s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").replace("\x00", "")
+            if s.strip():
+                extracted_chunks.append(s)
+        # 2. Array strings in [...] TJ (used by matplotlib pdf.fonttype=42 and Chromium Skia)
+        for m_arr in re.finditer(r"\[(.*?)\]\s*TJ", stream_text, flags=re.S):
+            arr_s = m_arr.group(1)
+            toks: list[str] = []
+            for m_lit in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>", arr_s):
+                if m_lit.group(1) is not None:
+                    toks.append(m_lit.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").replace("\x00", ""))
+                elif m_lit.group(2) is not None:
+                    hx = re.sub(r"\s+", "", m_lit.group(2))
+                    if len(hx) >= 2 and len(hx) % 2 == 0:
+                        try:
+                            b = bytes.fromhex(hx)
+                            toks.append(b.decode("utf-16-be", errors="ignore") if b"\x00" in b else b.decode("latin-1", errors="ignore"))
+                        except Exception:
+                            pass
+            joined = "".join(toks).replace("\x00", "").strip()
+            if joined:
+                extracted_chunks.append(joined)
+        # 3. Hex strings in <...> Tj
+        for m_hex in re.finditer(r"<([0-9A-Fa-f\s]+)>\s*Tj", stream_text):
+            hx = re.sub(r"\s+", "", m_hex.group(1))
+            if len(hx) >= 2 and len(hx) % 2 == 0:
+                try:
+                    b = bytes.fromhex(hx)
+                    s = (b.decode("utf-16-be", errors="ignore") if b"\x00" in b else b.decode("latin-1", errors="ignore")).replace("\x00", "")
+                    if s.strip():
+                        extracted_chunks.append(s)
+                except Exception:
+                    pass
+
+    # Collect literal/array/hex strings inside uncompressed & Flate streams
     extracted_chunks: list[str] = []
-    for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", text_latin):
-        s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-        extracted_chunks.append(s)
-    # Also scan decompressed streams for Tj
+    _extract_pdf_ops(text_latin)
     for m_st in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.S):
         blob = m_st.group(1)
         try:
             dec = zlib.decompress(blob).decode("latin-1", errors="ignore")
-            for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", dec):
-                s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-                extracted_chunks.append(s)
+            _extract_pdf_ops(dec)
         except Exception:
             pass
 
@@ -448,7 +616,9 @@ def measure_pdf(
                 if not embedded and xref > 0:
                     try:
                         obj_str = doc.xref_object(xref)
-                        if "/FontFile" in obj_str or "/DescendantFonts" in obj_str:
+                        if ftype == "Type3" and "/CharProcs" in obj_str:
+                            embedded = True
+                        elif "/FontFile" in obj_str or "/DescendantFonts" in obj_str:
                             # Inspect descendant/descriptor
                             m_desc = re.search(r"/FontDescriptor\s+(\d+)\s+0\s+R", obj_str)
                             if m_desc:
@@ -479,7 +649,28 @@ def measure_pdf(
     except Exception:
         info = None
 
-    # 2. Fallback: pdffonts + pdftotext + pypdf
+    def _parse_pdffonts(p_path: Path) -> list[dict[str, Any]]:
+        out_f: list[dict[str, Any]] = []
+        if not shutil.which("pdffonts"):
+            return out_f
+        try:
+            pr = subprocess.run(
+                ["pdffonts", str(p_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            for ln in pr.stdout.splitlines()[2:]:
+                # Parse from the right so multi-word types ('CID TrueType', 'CID Type 0C') never shift column indices
+                m_f = re.search(r"\s+(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*$", ln, flags=re.I)
+                if m_f:
+                    fname = ln.strip().split()[0] if ln.strip() else ""
+                    if fname:
+                        is_t3 = bool(re.search(r"\bType\s*3\b", ln, flags=re.I))
+                        out_f.append({"name": fname, "embedded": (m_f.group(1).lower() == "yes") or is_t3})
+        except Exception:
+            pass
+        return out_f
+
+    # 2. Fallback: pypdf + pdffonts
     if info is None:
         try:
             from pypdf import PdfReader  # type: ignore
@@ -489,17 +680,7 @@ def measure_pdf(
             w_mm = round(float(page.mediabox.width) / PT_PER_MM, 2)
             h_mm = round(float(page.mediabox.height) / PT_PER_MM, 2)
             text = page.extract_text() or ""
-            fonts = []
-            # Check pdffonts if installed
-            if shutil.which("pdffonts"):
-                pr = subprocess.run(
-                    ["pdffonts", str(pdf_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                )
-                for ln in pr.stdout.splitlines()[2:]:
-                    parts = ln.split()
-                    if len(parts) >= 5:
-                        fonts.append({"name": parts[0], "embedded": parts[3].lower() == "yes"})
+            fonts = _parse_pdffonts(pdf_path)
             if not fonts:
                 raw_info = _measure_pdf_raw_bytes(pdf_path)
                 fonts = raw_info.get("fonts", [])
@@ -512,7 +693,46 @@ def measure_pdf(
                 "inspector": "pypdf",
             }
         except Exception:
-            info = _measure_pdf_raw_bytes(pdf_path)
+            info = None
+
+    # 3. Fallback: poppler CLI tools (pdftotext + pdffonts + pdfinfo) independent of pypdf
+    if info is None and (shutil.which("pdftotext") or shutil.which("pdffonts")):
+        try:
+            raw_info = _measure_pdf_raw_bytes(pdf_path)
+            w_mm = raw_info.get("page_width_mm", 0.0)
+            h_mm = raw_info.get("page_height_mm", 0.0)
+            if shutil.which("pdfinfo"):
+                pi = subprocess.run(
+                    ["pdfinfo", str(pdf_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                m_sz = re.search(r"Page size:\s*([0-9.]+)\s*x\s*([0-9.]+)\s*pts", pi.stdout)
+                if m_sz:
+                    w_mm = round(float(m_sz.group(1)) / PT_PER_MM, 2)
+                    h_mm = round(float(m_sz.group(2)) / PT_PER_MM, 2)
+            text = ""
+            if shutil.which("pdftotext"):
+                pt = subprocess.run(
+                    ["pdftotext", str(pdf_path), "-"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                if pt.returncode == 0:
+                    text = pt.stdout or ""
+            fonts = _parse_pdffonts(pdf_path) or raw_info.get("fonts", [])
+            if raw_info.get("valid"):
+                info = {
+                    "valid": True,
+                    "page_width_mm": w_mm,
+                    "page_height_mm": h_mm,
+                    "fonts": fonts,
+                    "text": text or raw_info.get("text", ""),
+                    "inspector": "poppler-cli",
+                }
+        except Exception:
+            info = None
+
+    if info is None:
+        info = _measure_pdf_raw_bytes(pdf_path)
 
     text_norm = _normalize_search(info.get("text", ""))
     compact_pdf = re.sub(r"[\s\-_/]+", "", text_norm)
@@ -682,12 +902,15 @@ def build_compliance_checks(
     requested_color_mode: str = "RGB",
     target_dpi: int = 300,
     target_width_mm: Optional[float] = None,
+    target_max_height_mm: Optional[float] = None,
+    max_height_explicit: Optional[bool] = None,
     target_min_font_pt: float = 5.0,
     target_min_stroke_pt: float = 0.5,
     target_source: str = "default",
     format_paths: Optional[dict[str, Path]] = None,
     png_degraded: bool = False,
     pdf_degraded: bool = False,
+    orig_duplicate_ids: Optional[set[str]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Optional[bool]]]]:
     """Produce structured LY1-LY7, ED1-ED4, EX1-EX7 compliance checks and per-element export_check."""
     checks: list[dict[str, Any]] = []
@@ -697,18 +920,28 @@ def build_compliance_checks(
     # --- Layout checks LY1-LY7 ---
     if layout is not None:
         m = layout.metrics
+        ly1_hard_ok = (
+            m.node_overlaps == 0
+            and m.group_overlaps == 0
+            and m.label_overlaps == 0
+            and m.label_node_overlaps == 0
+        )
+        ly1_verdict = (
+            "pass"
+            if (ly1_hard_ok and m.label_other_edge_crossings == 0 and m.label_group_border_overlaps == 0)
+            else ("warn" if ly1_hard_ok else "fail")
+        )
         checks.append({
-            "id": "LY1", "target": "zero node, group, or edge-label overlap", "target_source": target_source,
-            "method": "layout_geometry", "expected": "0 overlaps",
+            "id": "LY1", "target": "zero node, group, or edge-label overlap or foreign-edge label crossing", "target_source": target_source,
+            "method": "layout_geometry", "expected": "0 overlaps, 0 label-to-other-edge crossings",
             "observed": (
                 f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, "
-                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}"
+                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}, "
+                f"label_other_edge_crossings={m.label_other_edge_crossings}, "
+                f"label_group_border_overlaps={m.label_group_border_overlaps}, "
+                f"label_max_drift_pt={m.label_max_drift_pt:.1f}"
             ),
-            "verdict": (
-                "pass"
-                if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0 and m.label_node_overlaps == 0)
-                else "fail"
-            ),
+            "verdict": ly1_verdict,
         })
         checks.append({
             "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,
@@ -722,11 +955,12 @@ def build_compliance_checks(
             "observed": f"edges_through_nodes={m.edges_through_nodes}",
             "verdict": "pass" if m.edges_through_nodes == 0 else "fail",
         })
+        ly4_verdict = "pass" if m.edge_crossings <= 2 else "warn"
         checks.append({
-            "id": "LY4", "target": "minimal edge crossings", "target_source": target_source,
-            "method": "segment_crossing_count", "expected": "<=2 crossings",
+            "id": "LY4", "target": "minimal edge crossings (advisory on dense mechanisms)", "target_source": target_source,
+            "method": "segment_crossing_count", "expected": "<=2 ideal (warn above 2)",
             "observed": f"edge_crossings={m.edge_crossings}",
-            "verdict": "pass" if m.edge_crossings <= 2 else "warn",
+            "verdict": ly4_verdict,
         })
         checks.append({
             "id": "LY5", "target": "all elements inside canvas bounds", "target_source": target_source,
@@ -775,10 +1009,16 @@ def build_compliance_checks(
             "observed": f"edges_through_group_headers={m.edges_through_group_headers}",
             "verdict": "pass" if m.edges_through_group_headers == 0 else "fail",
         })
+        sq_ids = list(getattr(m, "squished_arrowhead_ids", None) or [])
+        ly10_obs = (
+            f"squished_arrowheads={m.squished_arrowheads}"
+            if not sq_ids
+            else f"squished_arrowheads={m.squished_arrowheads} ({', '.join(sq_ids[:6])})"
+        )
         checks.append({
             "id": "LY10", "target": "zero squished arrowheads on bent orthogonal edges (>= 11.5 pt lead-in)", "target_source": target_source,
             "method": "layout_arrowhead_standoff_audit", "expected": "0 squished arrowheads",
-            "observed": f"squished_arrowheads={m.squished_arrowheads}",
+            "observed": ly10_obs,
             "verdict": "pass" if m.squished_arrowheads == 0 else "fail",
         })
         # SC1: Scale-ratio honesty check for structure/proportional figures
@@ -820,11 +1060,24 @@ def build_compliance_checks(
             "observed": f"{svg_info['live_text_count']} live <text> elements",
             "verdict": "pass" if svg_info["live_text_count"] >= 1 else "fail",
         })
+        dup_list = list(svg_info.get("duplicate_ids") or [])
+        orig_dups = set(orig_duplicate_ids or ())
+        new_dups = [d for d in dup_list if d not in orig_dups]
+        if svg_info["unique_ids"]:
+            ed2_verdict = "pass"
+            n_ids = int(svg_info.get("total_ids") or svg_info.get("id_count") or 0)
+            ed2_obs = f"{n_ids} unique IDs (0 duplicates)" if n_ids > 0 else "0 duplicate IDs"
+        elif orig_dups and not new_dups:
+            ed2_verdict = "warn"
+            ed2_obs = f"0 new duplicates (pre-existing untouched author duplicates={dup_list[:5]})"
+        else:
+            ed2_verdict = "fail"
+            ed2_obs = f"duplicates={new_dups[:5] if new_dups else dup_list[:5]}"
         checks.append({
             "id": "ED2", "target": "unique element IDs", "target_source": target_source,
             "method": "svg_xml_parse", "expected": "0 duplicate IDs",
-            "observed": "unique" if svg_info["unique_ids"] else f"duplicates={svg_info['duplicate_ids'][:5]}",
-            "verdict": "pass" if svg_info["unique_ids"] else "fail",
+            "observed": ed2_obs,
+            "verdict": ed2_verdict,
         })
         checks.append({
             "id": "ED3", "target": "semantic SVG layers", "target_source": target_source,
@@ -864,12 +1117,22 @@ def build_compliance_checks(
             "verdict": ("warn" if png_degraded else "pass") if ex1_ok else "fail",
         })
         miss_ink = png_info.get("missing_ink_ids") or []
-        ex2_ok = (not png_info.get("blank")) and (len(miss_ink) == 0)
+        corrupt_blk = bool(png_info.get("corrupt_black"))
+        ex2_ok = (not png_info.get("blank")) and (not corrupt_blk) and (len(miss_ink) == 0)
+        n_box_ink = len(png_info.get("label_ink") or png_info.get("box_ink") or {})
+        blk_f = float(png_info.get("black_frac", 0.0) or 0.0)
+        ex2_ok_obs = (
+            f"{n_box_ink} label boxes inked (black_frac={blk_f:.1%})"
+            if n_box_ink > 0
+            else f"non-blank canvas (black_frac={blk_f:.1%})"
+        )
         checks.append({
-            "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
-            "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
-            "observed": "ok" if ex2_ok else (
-                "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+            "id": "EX2", "target": "PNG ink present inside every label box and non-corrupt render", "target_source": target_source,
+            "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, non-black-corrupt, 0 empty label boxes",
+            "observed": ex2_ok_obs if ex2_ok else (
+                f"corrupt/all-black PNG (black_frac={png_info.get('black_frac', 1.0):.1%})" if corrupt_blk else (
+                    "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+                )
             ),
             "verdict": "pass" if ex2_ok else "fail",
         })
@@ -897,12 +1160,26 @@ def build_compliance_checks(
                 size_ok = size_ok and abs(ph - h_mm_ref) <= max(5.0, h_mm_ref * 0.08)
         elif w_mm_ref and h_mm_ref:
             size_ok = size_ok and abs(pw - w_mm_ref) <= max(4.0, w_mm_ref * 0.06) and abs(ph - h_mm_ref) <= max(4.0, h_mm_ref * 0.06)
+        ex3_verdict = "pass" if size_ok else "fail"
+        ex3_obs = f"{pw:.1f}x{ph:.1f} mm"
+        max_h_lim = float(target_max_height_mm) if (target_max_height_mm and target_max_height_mm > 20.0) else (247.0 if (target_width_mm and target_width_mm >= 140.0) else None)
+        if max_h_lim is not None and ph > max_h_lim:
+            is_explicit_h = (max_height_explicit is None) or bool(max_height_explicit)
+            # Hard-fail EX3 when an explicit workorder max_height_mm is exceeded by > 2 mm;
+            # journal-preset defaults (max_height_explicit=False) warn on tall multi-stage layouts.
+            if target_max_height_mm and is_explicit_h and ph > max_h_lim + 2.0:
+                ex3_obs += f" (exceeds workorder max_height {max_h_lim:.0f} mm)"
+                ex3_verdict = "fail"
+            else:
+                ex3_obs += f" (exceeds preset advisory max_height {max_h_lim:.0f} mm)"
+                if ex3_verdict == "pass":
+                    ex3_verdict = "warn"
         checks.append({
-            "id": "EX3", "target": "PDF page dimensions match workorder/figure width", "target_source": target_source,
+            "id": "EX3", "target": "PDF page dimensions match workorder/journal width & max height", "target_source": target_source,
             "method": f"pdf_mediabox({pdf_info.get('inspector')})",
             "expected": f"{w_mm_ref:.1f}x{h_mm_ref:.1f} mm" if (w_mm_ref and h_mm_ref) else ">10x10 mm",
-            "observed": f"{pw:.1f}x{ph:.1f} mm",
-            "verdict": "pass" if size_ok else "fail",
+            "observed": ex3_obs,
+            "verdict": ex3_verdict,
         })
         unemb = pdf_info.get("unembedded_fonts") or []
         fonts_present = len(pdf_info.get("fonts") or []) > 0
@@ -952,7 +1229,7 @@ def build_compliance_checks(
     checks.append({
         "id": "EX7", "target": f"requested formats exist ({','.join(req_fmts)})", "target_source": target_source,
         "method": "output_file_check", "expected": ", ".join(req_fmts),
-        "observed": "all present" if not missing_fmts else f"missing={missing_fmts}",
+        "observed": f"{len(req_fmts)}/{len(req_fmts)} formats present ({', '.join(req_fmts)})" if not missing_fmts else f"missing={missing_fmts}",
         "verdict": "pass" if not missing_fmts else "fail",
     })
 

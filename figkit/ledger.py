@@ -78,6 +78,7 @@ class GroupSpec:
     parent: Optional[str] = None
     at: Optional[GridHint] = None
     gtype: str = "compartment"
+    style: str = ""
     color: Optional[str] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -98,6 +99,9 @@ class NodeSpec:
     aka: str = ""
     color: Optional[str] = None
     subtitle: str = ""
+    shape: str = ""
+    ptm: str = ""
+    icon: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -138,6 +142,8 @@ class DataSpec:
     unit: str = ""
     map_target: str = "fill"
     legend: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -170,6 +176,10 @@ class PanelSpec:
     err: str = ""
     unit: str = ""
     title: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
+    scale: str = "linear"
+    fit: str = ""
     at: Optional[GridHint] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -247,6 +257,7 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
     Returns (tokens, error_message) where each token is (text, was_quoted).
     """
     tokens: list[tuple[str, bool]] = []
+    _CLOSE_Q = {'"': '"', "'": "'", "“": "”", "‘": "’"}
     i = 0
     n = len(line)
     while i < n:
@@ -254,19 +265,29 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
             i += 1
         if i >= n:
             break
-        if line[i] == "#":
+        # Only treat '#' as comment if followed by whitespace, '#', or EOL (never eat #2B5C8F hex colors!)
+        if line[i] == "#" and (i + 1 >= n or line[i + 1] in (" ", "\t", "#")):
             break
-        if line[i] == '"':
+        if line[i] in _CLOSE_Q:
+            end_q = _CLOSE_Q[line[i]]
             i += 1
             buf: list[str] = []
             closed = False
             while i < n:
                 ch = line[i]
-                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
-                    buf.append(line[i + 1])
+                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\", "n", "t", "r"):
+                    esc_c = line[i + 1]
+                    if esc_c == "n":
+                        buf.append("\n")
+                    elif esc_c == "t":
+                        buf.append(" ")
+                    elif esc_c == "r":
+                        pass
+                    else:
+                        buf.append(esc_c)
                     i += 2
                     continue
-                if ch == '"':
+                if ch == end_q:
                     closed = True
                     i += 1
                     break
@@ -281,17 +302,25 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
         buf = []
         while i < n and line[i] not in (" ", "\t"):
             ch = line[i]
-            if ch == '"':
-                # Attached quoted value right after '=' e.g. verb="binds to"
+            if ch in _CLOSE_Q and (ch in ('"', "“") or (buf and buf[-1] == "=")):
+                end_q = _CLOSE_Q[ch]
                 i += 1
                 closed = False
                 while i < n:
                     qch = line[i]
-                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
-                        buf.append(line[i + 1])
+                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "'", "\\", "n", "t", "r"):
+                        esc_c = line[i + 1]
+                        if esc_c == "n":
+                            buf.append("\n")
+                        elif esc_c == "t":
+                            buf.append(" ")
+                        elif esc_c == "r":
+                            pass
+                        else:
+                            buf.append(esc_c)
                         i += 2
                         continue
-                    if qch == '"':
+                    if qch == end_q:
                         closed = True
                         i += 1
                         break
@@ -314,13 +343,13 @@ def parse_grid_hint(val: str) -> Optional[GridHint]:
         r2 = int(m.group(2)) if m.group(2) is not None else r1
         c1 = int(m.group(3))
         c2 = int(m.group(4)) if m.group(4) is not None else c1
-        if r2 < r1 or c2 < c1:
+        if r1 < 1 or c1 < 1 or r2 < r1 or c2 < c1:
             return None
         return GridHint(row_start=r1, row_end=r2, col_start=c1, col_end=c2)
     mb = _AT_BOX_RE.match(s)
     if mb:
         r1, c1, r2, c2 = (int(mb.group(i)) for i in range(1, 5))
-        if r2 < r1 or c2 < c1:
+        if r1 < 1 or c1 < 1 or r2 < r1 or c2 < c1:
             return None
         return GridHint(row_start=r1, row_end=r2, col_start=c1, col_end=c2)
     return None
@@ -365,17 +394,21 @@ def _extract_sources_and_kv(
 def parse_ledger_text(text: str, source_name: str = "ledger.txt") -> Ledger:
     """Parse ledger text into a Ledger dataclass without throwing on bad lines."""
     ledger = Ledger(source_files=[source_name])
-    _parse_into_ledger(ledger, text, source_name)
+    _parse_into_ledger(ledger, text.lstrip("\ufeff"), source_name)
     _validate_cross_references(ledger)
     return ledger
 
 
 def parse_ledger_files(paths: Iterable[Path]) -> Ledger:
-    """Parse one or more ledger files in sorted order into a combined Ledger."""
-    sorted_paths = sorted((Path(p) for p in paths), key=lambda p: p.name)
-    ledger = Ledger(source_files=[str(p) for p in sorted_paths])
-    for p in sorted_paths:
-        content = p.read_text(encoding="utf-8", errors="replace")
+    """Parse one or more ledger files into a combined Ledger (natural-sorting numbered `ledger_*.txt` files)."""
+    raw_paths = [Path(p) for p in paths]
+    if len(raw_paths) > 1 and all(p.name.lower().startswith("ledger") for p in raw_paths):
+        ordered_paths = sorted(raw_paths, key=lambda p: re.sub(r"(\d+)", lambda m: m.group(1).zfill(6), p.name.lower()))
+    else:
+        ordered_paths = raw_paths
+    ledger = Ledger(source_files=[str(p) for p in ordered_paths])
+    for p in ordered_paths:
+        content = p.read_text(encoding="utf-8-sig", errors="replace")
         _parse_into_ledger(ledger, content, p.name)
     _validate_cross_references(ledger)
     return ledger
@@ -386,11 +419,24 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
     seen_groups = {g.id for g in ledger.groups}
     seen_data = {d.id for d in ledger.data}
     seen_panels = {p.id for p in ledger.panels}
+    seen_nodes_local: set[str] = set()
+    seen_groups_local: set[str] = set()
+    seen_data_local: set[str] = set()
+    seen_panels_local: set[str] = set()
     edge_counter = len(ledger.edges)
 
     for line_no, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            m_bf = re.match(r"^#\s*---\s*figkit-file:\s*(.+?)\s*---\s*$", stripped)
+            if m_bf:
+                source_name = m_bf.group(1).strip() or source_name
+                seen_nodes_local.clear()
+                seen_groups_local.clear()
+                seen_data_local.clear()
+                seen_panels_local.clear()
             continue
 
         if stripped.startswith("UNVERIFIED"):
@@ -492,7 +538,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            if gid in seen_groups or gid in seen_nodes:
+            if gid in seen_groups_local or gid in seen_nodes:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -516,23 +562,30 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"at", "in", "type", "color"}
-            seen_groups.add(gid)
-            ledger.groups.append(
-                GroupSpec(
-                    id=gid,
-                    label=label,
-                    parent=kv.get("in") or None,
-                    at=at_hint,
-                    gtype=kv.get("type", "compartment"),
-                    color=kv.get("color") or None,
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            known = {"at", "in", "type", "style", "color"}
+            gspec = GroupSpec(
+                id=gid,
+                label=label,
+                parent=kv.get("in") or None,
+                at=at_hint,
+                gtype=kv.get("type", "compartment"),
+                style=kv.get("style", "").lower(),
+                color=kv.get("color") or None,
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_groups_local.add(gid)
+            if gid in seen_groups:
+                for gi, prev_g in enumerate(ledger.groups):
+                    if prev_g.id == gid:
+                        ledger.groups[gi] = gspec
+                        break
+            else:
+                seen_groups.add(gid)
+                ledger.groups.append(gspec)
 
         elif cmd == "node":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -559,7 +612,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            if nid in seen_nodes or nid in seen_groups:
+            if nid in seen_nodes_local or nid in seen_groups:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -597,27 +650,36 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle"}
-            seen_nodes.add(nid)
-            ledger.nodes.append(
-                NodeSpec(
-                    id=nid,
-                    label=label,
-                    ntype=kv.get("type", "default").lower(),
-                    group=kv.get("in") or None,
-                    at=at_hint,
-                    qty=qty_val,
-                    unit=kv.get("unit", ""),
-                    aka=kv.get("aka", ""),
-                    color=kv.get("color") or None,
-                    subtitle=kv.get("subtitle", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle", "shape", "ptm", "icon"}
+            nspec = NodeSpec(
+                id=nid,
+                label=label,
+                ntype=kv.get("type", "default").lower(),
+                group=kv.get("in") or None,
+                at=at_hint,
+                qty=qty_val,
+                unit=kv.get("unit", ""),
+                aka=kv.get("aka", ""),
+                color=kv.get("color") or None,
+                subtitle=kv.get("subtitle", ""),
+                shape=kv.get("shape", "").lower(),
+                ptm=kv.get("ptm", ""),
+                icon=kv.get("icon", "").lower(),
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_nodes_local.add(nid)
+            if nid in seen_nodes:
+                for ni, prev_n in enumerate(ledger.nodes):
+                    if prev_n.id == nid:
+                        ledger.nodes[ni] = nspec
+                        break
+            else:
+                seen_nodes.add(nid)
+                ledger.nodes.append(nspec)
 
         elif cmd == "edge":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -656,29 +718,62 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 basis = "direct"
-            edge_counter += 1
-            eid = kv.get("id") or f"e{edge_counter}"
+            explicit_eid = kv.get("id", "").strip()
             known = {"id", "verb", "basis", "cond", "why", "show", "ok", "label"}
-            ledger.edges.append(
-                EdgeSpec(
-                    id=eid,
-                    src=src,
-                    op=op,
-                    dst=dst,
-                    verb=kv.get("verb", ""),
-                    basis=basis,
-                    cond=kv.get("cond", ""),
-                    why=kv.get("why", ""),
-                    show=kv.get("show", "verb").lower(),
-                    ok=kv.get("ok", "").lower(),
-                    label=kv.get("label", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
+            # Cross-file edge override when explicit id= or exact (src, op, dst) already exists from an earlier file
+            replaced_edge = False
+            for ei, prev_e in enumerate(ledger.edges):
+                if prev_e.source_file == source_name:
+                    continue
+                cur_cond_l = kv.get("cond", "").strip().lower()
+                prev_cond_l = (prev_e.cond or "").strip().lower()
+                cur_verb_l = kv.get("verb", "").strip().lower()
+                prev_verb_l = (prev_e.verb or "").strip().lower()
+                matched_prev = (
+                    (explicit_eid and prev_e.id == explicit_eid)
+                    or (
+                        not explicit_eid
+                        and prev_e.src == src
+                        and prev_e.op == op
+                        and prev_e.dst == dst
+                        and prev_cond_l == cur_cond_l
+                        and (not prev_verb_l or not cur_verb_l or prev_verb_l == cur_verb_l or not cur_cond_l)
+                    )
                 )
-            )
+                if matched_prev:
+                    ledger.edges[ei] = EdgeSpec(
+                        id=explicit_eid or prev_e.id, src=src, op=op, dst=dst,
+                        verb=kv.get("verb", ""), basis=basis, cond=kv.get("cond", ""),
+                        why=kv.get("why", ""), show=kv.get("show", "verb").lower(),
+                        ok=kv.get("ok", "").lower(), label=kv.get("label", ""),
+                        sources=sources, line_no=line_no, source_file=source_name, raw_line=raw,
+                        extra={k: v for k, v in kv.items() if k not in known},
+                    )
+                    replaced_edge = True
+                    break
+            if not replaced_edge:
+                edge_counter += 1
+                eid = explicit_eid or f"e{edge_counter}"
+                ledger.edges.append(
+                    EdgeSpec(
+                        id=eid,
+                        src=src,
+                        op=op,
+                        dst=dst,
+                        verb=kv.get("verb", ""),
+                        basis=basis,
+                        cond=kv.get("cond", ""),
+                        why=kv.get("why", ""),
+                        show=kv.get("show", "verb").lower(),
+                        ok=kv.get("ok", "").lower(),
+                        label=kv.get("label", ""),
+                        sources=sources,
+                        line_no=line_no,
+                        source_file=source_name,
+                        raw_line=raw,
+                        extra={k: v for k, v in kv.items() if k not in known},
+                    )
+                )
 
         elif cmd == "data":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -694,7 +789,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             did = pos[0][0]
-            if did in seen_data:
+            if did in seen_data_local:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -705,28 +800,36 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            seen_data.add(did)
-            known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend"}
-            ledger.data.append(
-                DataSpec(
-                    id=did,
-                    file=kv.get("file", ""),
-                    sheet=kv.get("sheet", ""),
-                    cols=kv.get("cols", kv.get("range", "")),
-                    block=kv.get("block", ""),
-                    key=kv.get("key", ""),
-                    value=kv.get("value", ""),
-                    err=kv.get("err", ""),
-                    unit=kv.get("unit", ""),
-                    map_target=kv.get("map", "fill"),
-                    legend=kv.get("legend", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
-                )
+            known = {"file", "sheet", "cols", "range", "block", "key", "value", "err", "unit", "map", "legend", "xlabel", "ylabel"}
+            dspec = DataSpec(
+                id=did,
+                file=kv.get("file", ""),
+                sheet=kv.get("sheet", ""),
+                cols=kv.get("cols", kv.get("range", "")),
+                block=kv.get("block", ""),
+                key=kv.get("key", ""),
+                value=kv.get("value", ""),
+                err=kv.get("err", ""),
+                unit=kv.get("unit", ""),
+                map_target=kv.get("map", "fill"),
+                legend=kv.get("legend", ""),
+                xlabel=kv.get("xlabel", ""),
+                ylabel=kv.get("ylabel", ""),
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_data_local.add(did)
+            if did in seen_data:
+                for di, prev_d in enumerate(ledger.data):
+                    if prev_d.id == did:
+                        ledger.data[di] = dspec
+                        break
+            else:
+                seen_data.add(did)
+                ledger.data.append(dspec)
 
         elif cmd == "calc":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -747,7 +850,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
             b_ref = kv.get("b", "")
             val_raw = kv.get("value", "")
             try:
-                val_f = float(val_raw.replace(",", "").rstrip("%x"))
+                val_f = float(val_raw.replace(",", "").replace("−", "-").replace("–", "-").rstrip("%xX×"))
             except ValueError:
                 ledger.errors.append(
                     LedgerError(
@@ -770,20 +873,26 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            ledger.calcs.append(
-                CalcSpec(
-                    id=cid,
-                    op=op,
-                    a=a_ref,
-                    b=b_ref,
-                    value=val_f,
-                    unit=kv.get("unit", ""),
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                )
+            cspec = CalcSpec(
+                id=cid,
+                op=op,
+                a=a_ref,
+                b=b_ref,
+                value=val_f,
+                unit=kv.get("unit", ""),
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
             )
+            replaced_c = False
+            for ci, prev_c in enumerate(ledger.calcs):
+                if prev_c.id == cid and prev_c.source_file != source_name:
+                    ledger.calcs[ci] = cspec
+                    replaced_c = True
+                    break
+            if not replaced_c:
+                ledger.calcs.append(cspec)
 
         elif cmd == "panel":
             pos, kv, sources = _extract_sources_and_kv(rest)
@@ -799,7 +908,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             pid = pos[0][0]
-            if pid in seen_panels:
+            if pid in seen_panels_local:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
@@ -811,26 +920,60 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 )
                 continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
-            seen_panels.add(pid)
-            known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
-            ledger.panels.append(
-                PanelSpec(
-                    id=pid,
-                    chart=kv.get("chart", "bar").lower(),
-                    data_id=kv.get("data", ""),
-                    x=kv.get("x", ""),
-                    y=kv.get("y", ""),
-                    err=kv.get("err", ""),
-                    unit=kv.get("unit", ""),
-                    title=kv.get("title", ""),
-                    at=at_hint,
-                    sources=sources,
-                    line_no=line_no,
-                    source_file=source_name,
-                    raw_line=raw,
-                    extra={k: v for k, v in kv.items() if k not in known},
+            if "at" in kv and at_hint is None:
+                ledger.errors.append(
+                    LedgerError(
+                        line_no=line_no,
+                        code="INVALID_AT",
+                        message=f"panel {pid!r} invalid at={kv['at']!r}; expected 1-based row,col or r1-r2,c1-c2",
+                        source_file=source_name,
+                        raw_line=raw,
+                    )
                 )
+            from . import VALID_CHARTS
+            valid_charts = VALID_CHARTS
+            chart_v = kv.get("chart", "bar").lower()
+            if chart_v not in valid_charts:
+                ledger.errors.append(
+                    LedgerError(
+                        line_no=line_no,
+                        code="INVALID_CHART",
+                        message=f"panel {pid!r} unknown chart={chart_v!r}; expected one of {valid_charts}",
+                        source_file=source_name,
+                        raw_line=raw,
+                    )
+                )
+                continue
+            known = {"chart", "data", "x", "y", "err", "unit", "title", "xlabel", "ylabel", "scale", "fit", "at"}
+            pspec = PanelSpec(
+                id=pid,
+                chart=chart_v,
+                data_id=kv.get("data", ""),
+                x=kv.get("x", ""),
+                y=kv.get("y", ""),
+                err=kv.get("err", ""),
+                unit=kv.get("unit", ""),
+                title=kv.get("title", ""),
+                xlabel=kv.get("xlabel", ""),
+                ylabel=kv.get("ylabel", ""),
+                scale=kv.get("scale", "linear").lower(),
+                fit=kv.get("fit", "").lower(),
+                at=at_hint,
+                sources=sources,
+                line_no=line_no,
+                source_file=source_name,
+                raw_line=raw,
+                extra={k: v for k, v in kv.items() if k not in known},
             )
+            seen_panels_local.add(pid)
+            if pid in seen_panels:
+                for pi, prev_p in enumerate(ledger.panels):
+                    if prev_p.id == pid:
+                        ledger.panels[pi] = pspec
+                        break
+            else:
+                seen_panels.add(pid)
+                ledger.panels.append(pspec)
 
         elif cmd == "caption":
             pos, _, sources = _extract_sources_and_kv(rest)
@@ -845,6 +988,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
+            # Replace starter placeholder caption or an earlier file's draft caption instead of duplicating.
+            if ledger.captions and (
+                ledger.captions[-1].source_file != source_name
+                or "replace with source-verified" in ledger.captions[-1].text.lower()
+            ):
+                ledger.captions.clear()
             ledger.captions.append(
                 CaptionSpec(
                     text=pos[0][0],
@@ -1003,36 +1152,47 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
             "reason": ed.params.get("why", ed.params.get("reason", "work order edit")),
             "applied": False,
         }
+        def _merge_src(target_obj: Any) -> None:
+            for sid in ed.sources:
+                if sid and sid not in target_obj.sources:
+                    target_obj.sources.append(sid)
+
         if ed.action == "rename":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].label
                 nmap[ed.target].label = ed.value
+                _merge_src(nmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].label
                 gmap[ed.target].label = ed.value
+                _merge_src(gmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "recolor":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].color
                 nmap[ed.target].color = ed.value
+                _merge_src(nmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].color
                 gmap[ed.target].color = ed.value
+                _merge_src(gmap[ed.target])
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "retype" and ed.target in nmap:
             rec["before"] = nmap[ed.target].ntype
             nmap[ed.target].ntype = ed.value
+            _merge_src(nmap[ed.target])
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "reverb" and ed.target in emap:
             rec["before"] = emap[ed.target].verb
             emap[ed.target].verb = ed.value
+            _merge_src(emap[ed.target])
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "remove":
@@ -1074,7 +1234,7 @@ def write_starter(
         "",
         "# Groups (compartments / stages): group <id> \"<label>\" at=r1-r2,c1-c2 @<id>",
         "# Nodes: node <id> \"<label>\" type=<kind> [in=<group>] at=r,c @<id>",
-        "# Edges: edge <src> ->|-||--|=|..>|<-> <dst> verb=\"<word>\" basis=direct|perturbation|hedged|figure|workorder cond=\"...\" why=\"...\" @<id>",
+        "# Edges: edge <src> ->|-||--|=>|..>|<-> <dst> verb=\"<word>\" basis=direct|perturbation|hedged|figure|workorder cond=\"...\" why=\"...\" @<id>",
         "# Gaps:  gap missing|conflict|undecidable about=<id> note=\"...\" @<id>",
         "",
     ]

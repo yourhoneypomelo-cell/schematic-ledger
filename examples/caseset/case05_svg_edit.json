@@ -4,7 +4,7 @@
   "figure_kind": "svg_edit",
   "description": "Byte-preserving in-place edit of a provided third-party SVG with protected IDs (synthetic).",
   "materials": {
-    "material.txt": "Receptor RTK is identified specifically as EGFR in the signaling cascade.\nDownstream effector OldX is corrected to mTOR and highlighted in crimson (#B91C1C) alongside PI3K and Akt.\nLabel p53 and Apoptotic Axis are protected and must remain byte-identical.",
+    "material.txt": "Receptor RTK is identified specifically as EGFR in the signaling cascade.\nDownstream effector OldX is corrected to mTOR and highlighted in crimson (#B91C1C) alongside PI3K and Akt.\nLabel p53 and connectors conn_1, conn_2, conn_3 are protected and must remain byte-identical.",
     "provided/pathway.svg": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"320\" viewBox=\"0 0 640 320\">\n  <rect id=\"bg0\" x=\"0\" y=\"0\" width=\"640\" height=\"320\" fill=\"#ffffff\"/>\n  <g id=\"layer-pathway\">\n    <text id=\"txt_rtk\" x=\"120\" y=\"80\" style=\"font-size:18px;font-family:Arial;fill:#000000\"><tspan x=\"120\" y=\"80\">RTK</tspan></text>\n    <text id=\"txt_pi3k\" x=\"260\" y=\"80\" style=\"font-size:18px;font-family:Arial;fill:#000000\"><tspan x=\"260\" y=\"80\">PI3K</tspan></text>\n    <text id=\"txt_akt\" x=\"390\" y=\"80\" style=\"font-size:18px;font-family:Arial;fill:#000000\"><tspan x=\"390\" y=\"80\">Akt</tspan></text>\n    <text id=\"txt_mtor\" x=\"520\" y=\"80\" style=\"font-size:18px;font-family:Arial;fill:#000000\"><tspan x=\"520\" y=\"80\">OldX</tspan></text>\n    <text id=\"txt_p53\" x=\"260\" y=\"220\" style=\"font-size:18px;font-family:Arial;fill:#000000\"><tspan x=\"260\" y=\"220\">p53</tspan></text>\n    <path id=\"conn_1\" d=\"M 170,74 L 245,74\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/>\n    <path id=\"conn_2\" d=\"M 310,74 L 375,74\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/>\n    <path id=\"conn_3\" d=\"M 430,74 L 505,74\" stroke=\"#000000\" stroke-width=\"2\" fill=\"none\"/>\n  </g>\n</svg>\n"
   },
   "workorder": {
@@ -26,8 +26,8 @@
     "protect txt_p53 conn_1 conn_2 conn_3 @W:/protected_ids",
     "set     txt_rtk  old=\"RTK\"  new=\"EGFR (RTK)\" reason=\"Specify EGFR\" @W:/required_edits/0,A:p1.s1",
     "set     txt_mtor old=\"OldX\" new=\"mTOR\"       reason=\"Correct effector\" @W:/required_edits/1,A:p1.s2",
-    "style   txt_pi3k prop=fill value=\"#B91C1C\"   reason=\"Highlight axis\" @W:/required_edits/2,A:p1.s2",
-    "style   txt_akt  prop=fill value=\"#B91C1C\"   reason=\"Highlight axis\" @W:/required_edits/3,A:p1.s2",
-    "style   txt_mtor prop=fill value=\"#B91C1C\"   reason=\"Highlight axis\" @W:/required_edits/4,A:p1.s2"
+    "style   txt_pi3k fill=#B91C1C reason=\"Highlight axis\" @W:/required_edits/2,A:p1.s2",
+    "style   txt_akt  fill=#B91C1C reason=\"Highlight axis\" @W:/required_edits/3,A:p1.s2",
+    "style   txt_mtor fill=#B91C1C reason=\"Highlight axis\" @W:/required_edits/4,A:p1.s2"
   ]
 }

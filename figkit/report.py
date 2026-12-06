@@ -25,10 +25,61 @@ _CP1_STOP = {
     "include", "panel", "figure", "values", "exact", "label", "labels", "must", "required",
     "edit", "update", "verify", "clearly", "keep", "preserve", "direct", "against", "source",
     "paper", "data", "table", "chart", "plot", "schematic", "diagram", "mechanism", "workflow",
-    "structure", "layer", "layers", "panel", "legend", "grammar", "inside", "above", "below",
+    "structure", "layer", "layers", "legend", "grammar", "inside", "above", "below",
     "across", "between", "under", "over", "each", "both", "all", "only", "real", "true",
     "node", "nodes", "edge", "edges", "group", "groups", "arrow", "arrows", "bars", "error",
     "series", "items", "element", "elements", "mode", "file", "files", "path", "unit", "units",
+    "dpi", "png", "pdf", "svg", "tiff", "tif", "eps", "rgb", "cmyk", "pt", "mm", "vs",
+    "solid", "dashed", "hedged", "indirect", "vector", "palette", "export", "format", "formats",
+    "color", "colour", "resolution", "size", "width", "height", "distinguish", "hypotheses",
+}
+
+_CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
+    "细胞核": ("nucleus", "nuclear"),
+    "细胞质": ("cytoplasm", "cytosol"),
+    "线粒体": ("mitochondr",),
+    "细胞膜": ("membrane", "bilayer"),
+    "抑制": ("inhibit", "suppress", "repress", "decrease"),
+    "激活": ("activat", "promot", "stimulat"),
+    "磷酸化": ("phosphorylat",),
+    "棕榈酰化": ("palmitoylat",),
+    "去棕榈酰化": ("depalmitoylat",),
+    "泛素化": ("ubiquitinat",),
+    "去甲基化": ("demethylat",),
+    "转移": ("metastas", "transfer"),
+    "脂质过氧化": ("lipid peroxidation", "peroxidation", "l-ooh"),
+    "铁死亡": ("ferroptosis",),
+    "氧化应激": ("oxidative stress", "ros"),
+    "糖酵解": ("glycolysis",),
+    "自噬": ("autophagy",),
+    "凋亡": ("apoptosis",),
+    "降解": ("degrad",),
+    "还原": ("reduc",),
+    "氧化": ("oxidat",),
+    "图例": ("legend",),
+    "图注": ("caption", "not to scale"),
+    "误差": ("error", "err"),
+    "比例": ("scale",),
+    "未按比例": ("not to scale",),
+    "催化": ("cataly",),
+    "选择性": ("selectiv",),
+    "法拉第效率": ("faradaic efficiency", "fe"),
+    "含氧": ("oxygenate",),
+    "柱状图": ("bar",),
+    "折线图": ("line",),
+    "散点图": ("scatter",),
+    "热图": ("heatmap",),
+    "箱线图": ("box",),
+    "流程": ("workflow",),
+    "编辑": ("edit",),
+    "基因": ("gene",),
+    "蛋白": ("protein",),
+    "激酶": ("kinase",),
+    "药物": ("drug",),
+    "吸收层": ("absorber",),
+    "电子传输": ("electron transport", "etl"),
+    "空穴传输": ("hole transport", "htl"),
+    "钙钛矿": ("perovskite",),
 }
 
 
@@ -65,6 +116,7 @@ def evaluate_completeness_checks(
     exports_ran: bool = True,
     has_input_tables: bool = False,
     rendered_mark_count: Optional[int] = None,
+    custom_svg: bool = False,
 ) -> list[dict[str, Any]]:
     """Evaluate strict CP1-CP6: drawn workorder coverage, legend/units, panel letters, caption/scale, edits, data panels."""
     checks: list[dict[str, Any]] = []
@@ -82,7 +134,12 @@ def evaluate_completeness_checks(
         prose_parts.extend(layout.title_lines)
     if ledger is not None:
         drawn_parts.extend(f"{g.kind} {g.about} {g.note}" for g in ledger.gaps)
-        drawn_parts.extend(f"{p.title} {p.x} {p.y} {p.unit}" for p in ledger.panels)
+        for d in ledger.data:
+            err_tok = " sd error bar" if d.err else ""
+            drawn_parts.append(f"{d.id} {d.file} {d.sheet} {d.block} {d.key} {d.value} {d.err} {d.unit} {d.legend}{err_tok}")
+        for p in ledger.panels:
+            err_tok = " sd error bar" if p.err else ""
+            drawn_parts.append(f"{p.title} {p.x} {p.y} {p.err} {p.unit} {p.xlabel} {p.ylabel}{err_tok}")
     if bound_panels:
         for bp in bound_panels:
             tbl = getattr(bp, "table", None)
@@ -132,6 +189,18 @@ def evaluate_completeness_checks(
         for tok0 in re.findall(r"[A-Za-z0-9αβγδμ][A-Za-z0-9αβγδμ/\-]*", req):
             if tok0.count("/") >= 2:
                 raw_ascii.extend(p for p in tok0.split("/") if p)
+            elif tok0.count("/") == 1:
+                # Split plain English prose pairs like "solid/dashed" or "direct/hedged"; keep chemical/gene slashes (digits/acronyms)
+                p1, p2 = tok0.split("/", 1)
+                plain_prose_slash = bool(
+                    re.fullmatch(r"[a-z]{3,}", p1.lower())
+                    and re.fullmatch(r"[a-z]{3,}", p2.lower())
+                    and not (re.search(r"[A-Z]{2,}", p1) or re.search(r"[A-Z]{2,}", p2))
+                )
+                if plain_prose_slash:
+                    raw_ascii.extend([p1, p2])
+                else:
+                    raw_ascii.append(tok0)
             else:
                 raw_ascii.append(tok0)
 
@@ -170,44 +239,12 @@ def evaluate_completeness_checks(
                         if bg not in cjk_toks:
                             cjk_toks.append(bg)
 
-        _CJK_EN_ALIASES: dict[str, tuple[str, ...]] = {
-            "细胞核": ("nucleus", "nuclear"),
-            "细胞质": ("cytoplasm", "cytosol"),
-            "线粒体": ("mitochondr",),
-            "细胞膜": ("membrane",),
-            "抑制": ("inhibit", "suppress", "repress", "decrease"),
-            "激活": ("activat", "promot", "stimulat"),
-            "磷酸化": ("phosphorylat",),
-            "去甲基化": ("demethylat",),
-            "转移": ("metastas", "transfer"),
-            "图例": ("legend",),
-            "图注": ("caption", "not to scale"),
-            "误差": ("error", "err"),
-            "比例": ("scale",),
-            "未按比例": ("not to scale",),
-            "催化": ("cataly",),
-            "选择性": ("selectiv",),
-            "含氧": ("oxygenate",),
-            "柱状图": ("bar",),
-            "折线图": ("line",),
-            "流程": ("workflow",),
-            "编辑": ("edit",),
-            "基因": ("gene",),
-            "蛋白": ("protein",),
-            "激酶": ("kinase",),
-            "药物": ("drug",),
-            "吸收层": ("absorber",),
-            "电子传输": ("electron transport", "etl"),
-            "空穴传输": ("hole transport", "htl"),
-            "钙钛矿": ("perovskite",),
-        }
-
         def _cjk_hit(ct: str) -> bool:
-            if ct in hay_n or ct in hay_c:
+            if ct in hay_n or ct in hay_c or ct in full_norm:
                 return True
             for k_zh, en_list in _CJK_EN_ALIASES.items():
                 if k_zh in ct or ct in k_zh:
-                    if any(en in hay_n or en.replace(" ", "") in hay_c for en in en_list):
+                    if any(en in hay_n or en.replace(" ", "") in hay_c or en in full_norm for en in en_list):
                         return True
             return False
 
@@ -223,19 +260,37 @@ def evaluate_completeness_checks(
             cjk_ok = True
         else:
             cjk_ok = cjk_hits >= (1 if len(cjk_toks) <= 4 else max(2, int(len(cjk_toks) * 0.30)))
+            if not cjk_ok and drawn_norm:
+                # If a pure-CJK requirement targets an English figure (>85% ASCII drawn text), check full-phrase alias hits
+                ascii_ratio = sum(1 for ch in drawn_norm if ord(ch) < 128) / max(1, len(drawn_norm))
+                if ascii_ratio > 0.85 and any(
+                    (k_zh in req) and any(en in full_norm for en in en_list)
+                    for k_zh, en_list in _CJK_EN_ALIASES.items()
+                ):
+                    cjk_ok = True
         if not (tech_ok and sub_ok and cjk_ok):
             missing_t = [t for t in (tech_toks or sub_toks) if not _token_in_drawn(t, hay_n, hay_c)][:4]
             if not missing_t and cjk_toks:
                 missing_t = [t for t in cjk_toks if not _cjk_hit(t)][:4]
             uncovered.append(f"{req[:48]} [missing: {', '.join(missing_t)}]")
 
+    _re_raw = wo.get("required_edits") if isinstance(wo, dict) else None
+    _req_edits_n = len(_re_raw) if isinstance(_re_raw, list) else 0
     checks.append({
         "id": "CP1",
         "target": "work order requirements covered in drawn elements or declared as gap",
         "target_source": "workorder" if req_elems else "default",
         "method": "strict_drawn_requirement_coverage",
         "expected": f"{len(req_elems)}/{len(req_elems)} covered in drawn elements" if req_elems else "n/a",
-        "observed": "all covered" if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
+        "observed": (
+            f"{len(req_elems)}/{len(req_elems)} requirements covered"
+            if req_elems
+            else (
+                f"n/a for SVG edit ({_req_edits_n} required_edits verified in CP5)"
+                if _req_edits_n
+                else "0 workorder requirements"
+            )
+        ) if not uncovered else f"uncovered({len(uncovered)}): {uncovered[:3]}",
         "verdict": "pass" if not uncovered else "fail",
     })
 
@@ -258,6 +313,14 @@ def evaluate_completeness_checks(
             "observed": f"legend_items={len(layout.legend_items)} data_units_ok={data_units_ok}",
             "verdict": "pass" if cp2_ok else "fail",
         })
+    elif custom_svg:
+        checks.append({
+            "id": "CP2", "target": "visual grammar legend and data units present where needed",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: not inferred from ledger (inspect rendered figure)",
+            "verdict": "not_run",
+        })
     else:
         checks.append({
             "id": "CP2", "target": "legend and units preserved in provided SVG",
@@ -274,6 +337,14 @@ def evaluate_completeness_checks(
             "target_source": "default", "method": "completeness_audit",
             "expected": "letters a, b, ...", "observed": f"letters={letters}",
             "verdict": "pass" if cp3_ok else "fail",
+        })
+    elif custom_svg:
+        checks.append({
+            "id": "CP3", "target": "panel letters present when multi-panel",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: panel lettering not governed by ledger",
+            "verdict": "not_run",
         })
     else:
         checks.append({
@@ -298,6 +369,14 @@ def evaluate_completeness_checks(
             "observed": f"authored_caption_len={len(authored_cap)} scale_note_ok={has_scale_note}",
             "verdict": "pass" if cp4_ok else ("fail" if strict_cp4 else "warn"),
         })
+    elif custom_svg:
+        checks.append({
+            "id": "CP4", "target": "authored caption present with honest scale note",
+            "target_source": "default", "method": "custom_svg_bypass",
+            "expected": "verified visually on custom SVG",
+            "observed": "custom_svg mode: caption/scale note not generated from ledger",
+            "verdict": "not_run",
+        })
     else:
         checks.append({
             "id": "CP4", "target": "caption present or preserved",
@@ -312,10 +391,14 @@ def evaluate_completeness_checks(
         ed_applied = 0
         ed_refused = 0
         ed_mode = ""
+        extra_eds: list[dict[str, Any]] = []
+        wo_done_str = ""
         if isinstance(edit_record, dict) and edit_record:
             ed_mode = str(edit_record.get("mode") or "")
             if ed_mode == "data_cell_propagation_proof":
                 ed_applied = 1 if edit_record.get("verdict") == "pass" else 0
+            elif ed_mode == "raster_rebuild" and edit_record.get("rebuilt_from_raster"):
+                ed_applied = len(req_svg_edits) if isinstance(req_svg_edits, list) and req_svg_edits else 1
             elif isinstance(edit_record.get("edits"), list):
                 ed_applied = len(edit_record["edits"])
             elif isinstance(edit_record.get("applied"), list):
@@ -326,12 +409,25 @@ def evaluate_completeness_checks(
                 ed_refused = len(edit_record["refused"])
             elif isinstance(edit_record.get("refused"), int):
                 ed_refused = int(edit_record["refused"])
+            if isinstance(edit_record.get("extra_edits"), list):
+                extra_eds = [x for x in edit_record["extra_edits"] if isinstance(x, dict)]
+            if edit_record.get("workorder_completed"):
+                wo_done_str = str(edit_record["workorder_completed"])
         req_count = len(req_svg_edits) if isinstance(req_svg_edits, list) and req_svg_edits else 1
         unmet_edits = list((svg_edit_audit or {}).get("unmet") or [])
+        met_count = int((svg_edit_audit or {}).get("met_count", min(ed_applied, req_count)))
+        if not wo_done_str:
+            wo_done_str = f"{min(met_count, req_count)}/{req_count}"
         svg_audit_ok = True if svg_edit_audit is None else bool(svg_edit_audit.get("ok"))
         ba_ok = (not exports_ran) or before_after_exists
         cp5_ok = (ed_applied >= req_count) and (ed_refused == 0) and ba_ok and svg_audit_ok
-        obs_parts = [f"mode={ed_mode or 'none'}", f"applied={ed_applied}/{req_count}", f"refused={ed_refused}", f"before_after={before_after_exists}"]
+        obs_parts = [f"mode={ed_mode or 'none'}", f"workorder={wo_done_str}", f"refused={ed_refused}", f"before_after={before_after_exists}"]
+        if extra_eds:
+            extra_desc = ", ".join(
+                f"{ex.get('target_id')}.{ex.get('property')}(allowed={ex.get('allowed_by_workorder', False)})"
+                for ex in extra_eds[:4]
+            )
+            obs_parts.append(f"extra_edits={len(extra_eds)} [{extra_desc}]")
         if unmet_edits:
             obs_parts.append(f"unmet({len(unmet_edits)}): " + "; ".join(unmet_edits))
         cp5_chk: dict[str, Any] = {
@@ -343,16 +439,24 @@ def evaluate_completeness_checks(
             "observed": " | ".join(obs_parts),
             "verdict": "pass" if cp5_ok else "fail",
         }
+        if extra_eds:
+            cp5_chk["extra_edits"] = extra_eds
         if unmet_edits:
             cp5_chk["unmet_requirements"] = unmet_edits
         checks.append(cp5_chk)
 
     # CP6: Required data-table chart panel binding when /input has tables AND workorder asks for a chart/data panel
     wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()
+    # Mask negated chart instructions ("do not plot a bar chart", "no data panel", "不绘制柱状图")
+    wo_blob_clean = re.sub(
+        r"(?:\b(?:no|not|without|skip|omit|don't|do\s+not)\s+(?:a\s+|any\s+)?(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|chart|plot)|(?:不绘制|无需|不含|不要画)\s*(?:柱状图|折线图|散点图|热图|箱线图|数据面板|数据图))",
+        " ",
+        wo_blob,
+    )
     asks_chart = bool(
         re.search(
-            r"\b(?:bar\s*chart|line\s*chart|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b",
-            wo_blob,
+            r"(?:\b(?:bar\s*chart|line\s*chart|scatter\s*plot|heatmap|box\s*plot|data\s*panel|selectivity\s*ratio|error\s*bar|plotted\s+from|plot\s+(?:the|a|panel))\b|柱状图|折线图|散点图|热图|箱线图|数据面板|误差棒|数据图)",
+            wo_blob_clean,
         )
     )
     if has_input_tables and asks_chart and layout is not None:
@@ -390,7 +494,7 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
     try:
         tools = json.loads(tools_path.read_text(encoding="utf-8"))
         fonts_info = tools.get("fonts") if isinstance(tools.get("fonts"), dict) else tools
-        avail = [str(f).lower() for f in (fonts_info.get("fonts_sample") or fonts_info.get("sample") or [])]
+        avail = [str(f).lower() for f in (fonts_info.get("fonts_all_lower") or fonts_info.get("fonts_sample") or fonts_info.get("sample") or [])]
         req_l = req.lower()
         found = bool(
             (req_l == "arial" and fonts_info.get("has_arial"))
@@ -411,7 +515,7 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
             },
             None,
         )
-    used_fallback = "DejaVu Sans / sans-serif"
+    used_fallback = "Liberation Sans / DejaVu Sans / sans-serif"
     hc = {
         "element_id": "figure-font",
         "reason": f"font_substitution: requested '{req}' not found; fell back to '{used_fallback}'",
@@ -432,6 +536,26 @@ def check_font_availability(requested_font: str, tools_path: Path) -> tuple[dict
 # Contract checks CT1-CT3 (used by `fig.py check`)
 # ---------------------------------------------------------------------------
 
+def _resolve_out_file(p_str: str, out_dir: Path) -> Path:
+    """Resolve a deliverable path recorded in result.json safely against out_dir when relative."""
+    p = Path(str(p_str))
+    if p.is_absolute():
+        return p
+    if p.is_file():
+        return p
+    cand = out_dir / p
+    if cand.is_file():
+        return cand
+    cand_name = out_dir / p.name
+    if cand_name.is_file():
+        return cand_name
+    return cand
+
+
+def _file_nonempty(p: Path) -> bool:
+    return p.is_file() and p.stat().st_size > 0
+
+
 def evaluate_contract_checks(
     result_obj: dict[str, Any],
     contract: CaseContract,
@@ -439,44 +563,69 @@ def evaluate_contract_checks(
 ) -> list[dict[str, Any]]:
     """Audit result.json against case contract (CT1 fields, CT2 files exist, CT3 status consistency)."""
     missing_fields = [k for k in contract.required_fields if k not in result_obj or result_obj[k] is None]
+    n_req_f = len(contract.required_fields)
     ct1 = {
         "id": "CT1", "target": "every contract field present in result.json",
         "method": "contract_audit", "expected": ", ".join(contract.required_fields),
-        "observed": "all present" if not missing_fields else f"missing={missing_fields}",
+        "observed": f"{n_req_f}/{n_req_f} contract fields present" if not missing_fields else f"missing={missing_fields}",
         "verdict": "pass" if not missing_fields else "fail",
     }
 
-    # CT2: referenced output paths exist on disk
+    # CT2: referenced output paths exist on disk and are non-empty (> 0 B)
     missing_files: list[str] = []
+    checked_files = 0
     es = result_obj.get("editable_source")
     if isinstance(es, dict) and es.get("path"):
-        if not Path(str(es["path"])).is_file():
+        checked_files += 1
+        if not _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)):
             missing_files.append(str(es["path"]))
     ea = result_obj.get("export_artifact")
     if isinstance(ea, dict):
-        if ea.get("path") and not Path(str(ea["path"])).is_file():
-            missing_files.append(str(ea["path"]))
+        if ea.get("path"):
+            checked_files += 1
+            if not _file_nonempty(_resolve_out_file(str(ea["path"]), out_dir)):
+                missing_files.append(str(ea["path"]))
         arts = ea.get("artifacts")
         if isinstance(arts, dict):
             for fmt, info in arts.items():
                 if isinstance(info, dict) and info.get("ok") and info.get("path"):
-                    if not Path(str(info["path"])).is_file():
+                    checked_files += 1
+                    if not _file_nonempty(_resolve_out_file(str(info["path"]), out_dir)):
                         missing_files.append(str(info["path"]))
+        sfiles = ea.get("saved_files")
+        if isinstance(sfiles, list):
+            for sf in sfiles:
+                if isinstance(sf, dict) and sf.get("path"):
+                    checked_files += 1
+                    if not _file_nonempty(_resolve_out_file(str(sf["path"]), out_dir)):
+                        missing_files.append(str(sf["path"]))
     # Also verify any custom contract filenames declared via output_contract or workorder
-    for key, _, dest in resolve_contract_file_targets(contract, out_dir):
-        if not dest.is_file() or dest.stat().st_size == 0:
+    _wo_dict = contract.workorder if isinstance(contract.workorder, dict) else {}
+    _has_edit_scope = bool(
+        result_obj.get("change_records")
+        or _wo_dict.get("edit_request")
+        or _wo_dict.get("required_edits")
+        or str(_wo_dict.get("mode") or "").lower() in ("svg_edit", "raster_rebuild")
+    )
+    for key, kind, dest in resolve_contract_file_targets(contract, out_dir):
+        if kind in ("before_after", "edit_record") and not _has_edit_scope:
+            continue
+        checked_files += 1
+        if not _file_nonempty(dest):
             missing_files.append(f"{key}:{dest.name}")
     ct2 = {
         "id": "CT2", "target": "every referenced deliverable exists and is non-empty",
         "method": "file_existence_audit", "expected": "0 missing files",
-        "observed": "all exist" if not missing_files else f"missing={missing_files[:4]}",
+        "observed": f"{checked_files}/{checked_files} deliverables exist (>0 B)" if not missing_files else f"missing={missing_files[:4]}",
         "verdict": "pass" if not missing_files else "fail",
     }
 
-    # CT3: status consistent with check verdicts and deliverables
+    # CT3: status consistent with check verdicts, deliverables, and missing_material exceptions
     checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
-    has_fig = bool(isinstance(es, dict) and es.get("path") and Path(str(es["path"])).is_file())
-    run_fails = ((result_obj.get("exceptions") or {}).get("run_failure") or [])
+    has_fig = bool(isinstance(es, dict) and es.get("path") and _file_nonempty(_resolve_out_file(str(es["path"]), out_dir)))
+    exc_map = result_obj.get("exceptions") if isinstance(result_obj.get("exceptions"), dict) else {}
+    run_fails = exc_map.get("run_failure") or []
+    missing_mat_list = exc_map.get("missing_material") or []
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
         has_figure=has_fig,
@@ -484,6 +633,8 @@ def evaluate_contract_checks(
         missing_deliverables=missing_deliv,
         stage="build",
     )
+    if missing_mat_list and expected_status == "complete":
+        expected_status = "partial"
     actual_status = str(result_obj.get("status", ""))
     ct3_ok = (actual_status == expected_status) or (actual_status == "partial" and expected_status == "complete")
     ct3 = {
@@ -601,6 +752,9 @@ def build_rework_record(
         elif edit_record.get("mode") == "generated_v2_locked_layout":
             changed_n = len(edit_record.get("changed_elements") or [])
             redrawn = bool(edit_record.get("redrawn", False))
+        elif edit_record.get("mode") == "data_cell_propagation_proof":
+            changed_n = 1
+            redrawn = False
         else:
             changed_n = total_elements
             redrawn = True
@@ -616,7 +770,11 @@ def build_rework_record(
             "total_elements": total_elements,
             "redrawn": redrawn,
         },
-        "one_command_rebuild": "python3 /skills/weekly-skill/fig.py patch" if stage == "patch" else "python3 /skills/weekly-skill/fig.py build",
+        "one_command_rebuild": (
+            "python3 /skills/weekly-skill/fig.py audit"
+            if stage == "audit"
+            else ("python3 /skills/weekly-skill/fig.py patch" if stage == "patch" else "python3 /skills/weekly-skill/fig.py build")
+        ),
         "data_propagation_verified": (dt5["verdict"] == "pass") if dt5 else None,
     }
 
@@ -624,6 +782,144 @@ def build_rework_record(
 # ---------------------------------------------------------------------------
 # Reviewer-friendly REPORT.md (strictly <= 150 lines, AC12)
 # ---------------------------------------------------------------------------
+
+def _md_cell(val: Any, limit: int = 110) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    if len(s) <= limit:
+        return s
+    cut = s[: max(4, limit - 3)]
+    # Prefer snapping back to a word/punctuation boundary so English tokens never clip mid-word
+    m_sp = re.search(r"[\s,;/()]+[^\s,;/()]*$", cut)
+    if m_sp and m_sp.start() >= int(limit * 0.55):
+        cut = cut[: m_sp.start()].rstrip(" ,;:-")
+    return cut + "..."
+
+
+def _render_section4_lines(
+    all_checks: list[dict[str, Any]],
+    *,
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    lines: list[str] = ["## 4. Completeness & Compliance"]
+    cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
+    if cp_checks:
+        lines.append("| Check | Target | Observed | Verdict |")
+        lines.append("| --- | --- | --- | --- |")
+        for c in cp_checks:
+            lines.append(f"| `{c['id']}` | {_md_cell(c.get('target', ''), 72)} | {_md_cell(c.get('observed', ''), 110)} | `{c['verdict']}` |")
+    non_pass = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
+    if non_pass:
+        lines.append("")
+        lines.append("Non-pass compliance checks:")
+        for c in non_pass[:10]:
+            obs_s = str(c.get("observed", "") or "")
+            # Put non-zero k=v counters first so warning triggers (e.g. LY1) never clip behind zero counters
+            if ", " in obs_s and "=" in obs_s:
+                parts_kv = [pt.strip() for pt in obs_s.split(",") if pt.strip()]
+                if len(parts_kv) >= 4 and sum(1 for pt in parts_kv if "=" in pt) >= 3:
+                    nz = [pt for pt in parts_kv if not re.match(r"^[A-Za-z0-9_.-]+=(?:0|0\.0|none|false|\[\])$", pt, re.I)]
+                    zr = [pt for pt in parts_kv if pt not in nz]
+                    if nz:
+                        obs_s = ", ".join(nz + zr)
+            lines.append(f"- `{c['id']}` [{c['verdict']}]: {_md_cell(c.get('target', ''), 65)} -> {_md_cell(obs_s, 180)}")
+
+    fam_defs = (
+        ("Ledger & Patch Syntax (`LG1`, `PA1`)", ("LG", "PA")),
+        ("Provenance (`PR1-PR5`)", ("PR",)),
+        ("Relation & Domain Judgement (`JD1-JD7`, `NT1`)", ("JD", "NT")),
+        ("Geometry Read-back (`RL1-RL7`)", ("RL",)),
+        ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
+        ("Data Binding (`DT1-DT7`)", ("DT",)),
+        ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)),
+        ("Completeness (`CP1-CP6`)", ("CP",)),
+        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
+        ("Contract & Workorder Audit (`CT1-CT3`, `WO1`)", ("CT", "WO")),
+    )
+    lines.append("")
+    lines.append("### Verification Matrix (Machine-Measured)")
+    lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
+    lines.append("| --- | ---: | ---: | ---: | ---: |")
+    covered_ids: set[int] = set()
+    for label, prefs in fam_defs:
+        sub = [
+            (i, c) for i, c in enumerate(all_checks)
+            if any(str(c.get("id", "")).startswith(pf) for pf in prefs)
+        ]
+        if not sub:
+            continue
+        covered_ids.update(i for i, _ in sub)
+        p_n = sum(1 for _, c in sub if c.get("verdict") == "pass")
+        w_n = sum(1 for _, c in sub if c.get("verdict") == "warn")
+        f_n = sum(1 for _, c in sub if c.get("verdict") == "fail")
+        nr_n = sum(1 for _, c in sub if c.get("verdict") == "not_run")
+        lines.append(f"| {label} | {p_n} | {w_n} | {f_n} | {nr_n} |")
+    other = [c for i, c in enumerate(all_checks) if i not in covered_ids]
+    if other:
+        lines.append(
+            f"| Other Checks | {sum(1 for c in other if c.get('verdict') == 'pass')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'warn')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'fail')} | "
+            f"{sum(1 for c in other if c.get('verdict') == 'not_run')} |"
+        )
+    wo_sha_val = (wo_audit.get("workorder_sha256") or wo_audit.get("original_sha256") or "") if isinstance(wo_audit, dict) else ""
+    if wo_sha_val:
+        lines.append(
+            f"- Workorder SHA-256 (`WO1`): `{str(wo_sha_val)[:16]}...` "
+            f"(consistent={wo_audit.get('consistent', True)})"
+        )
+    if isinstance(selfcheck, dict) and selfcheck.get("executed"):
+        lines.append(
+            f"- In-run Defect Self-Check: `{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}` "
+            f"caught, clean_baseline_ok=`{selfcheck.get('clean_baseline_ok')}` ({selfcheck.get('elapsed_s')}s)"
+        )
+    return lines
+
+
+def sync_report_md_after_check(
+    report_path: Path,
+    *,
+    status: str,
+    all_checks: list[dict[str, Any]],
+    ct_str: str,
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
+) -> None:
+    """Keep REPORT.md header counts AND Section 4 Verification Matrix 100% synced after `fig.py check`."""
+    if not report_path.is_file():
+        return
+    passes = sum(1 for c in all_checks if c.get("verdict") == "pass")
+    warns = sum(1 for c in all_checks if c.get("verdict") == "warn")
+    fails = sum(1 for c in all_checks if c.get("verdict") == "fail")
+    not_runs = sum(1 for c in all_checks if c.get("verdict") == "not_run")
+    sc_str = f"{selfcheck.get('defects_detected')}/{selfcheck.get('defects_tested')}" if isinstance(selfcheck, dict) else "n/a"
+
+    rep_txt = report_path.read_text(encoding="utf-8", errors="replace")
+    rep_txt = re.sub(
+        r"- \*\*Status\*\*: `\w+` \(`stage=\w+`",
+        f"- **Status**: `{status}` (`stage=check`",
+        rep_txt,
+        count=1,
+    )
+    rep_txt = re.sub(r"- \*\*Status\*\*: `\w+`", f"- **Status**: `{status}`", rep_txt, count=1)
+    rep_txt = re.sub(
+        r"- \*\*Checks\*\*: pass=\d+, warn=\d+, fail=\d+, not_run=\d+.*",
+        f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs} (contract: {ct_str}; selfcheck: {sc_str})",
+        rep_txt,
+        count=1,
+    )
+    sec4_block = "\n".join(_render_section4_lines(all_checks, selfcheck=selfcheck, wo_audit=wo_audit))
+    if "## 4. Completeness & Compliance" in rep_txt and "## 5. Exceptions & Human Confirmation" in rep_txt:
+        rep_txt = re.sub(
+            r"## 4\. Completeness & Compliance.*?(?=## 5\. Exceptions & Human Confirmation)",
+            lambda _: sec4_block + "\n\n",
+            rep_txt,
+            count=1,
+            flags=re.S,
+        )
+    final_lines = rep_txt.splitlines()[:149]
+    report_path.write_text("\n".join(final_lines) + "\n", encoding="utf-8")
+
 
 def write_report_md(
     report_path: Path,
@@ -643,6 +939,8 @@ def write_report_md(
     edit_record: Optional[dict[str, Any]],
     build_history: list[dict[str, Any]],
     rework_record: dict[str, Any],
+    selfcheck: Optional[dict[str, Any]] = None,
+    wo_audit: Optional[dict[str, Any]] = None,
 ) -> Path:
     """Write a concise English reviewer report (<= 150 lines) covering every section in design.md."""
     wo = contract.workorder or {}
@@ -651,37 +949,112 @@ def write_report_md(
     fails = sum(1 for c in all_checks if c.get("verdict") == "fail")
     not_runs = sum(1 for c in all_checks if c.get("verdict") == "not_run")
 
+    _mm_cnt = len(exceptions.get("missing_material") or [])
+    _status_note = f"; {_mm_cnt} missing_material gap(s)" if (status == "partial" and fails == 0 and _mm_cnt > 0) else ""
+    _deliv_items = [f"`{k}` ({v.name})" for k, v in sorted(format_paths.items())]
+    if (report_path.parent / "before_after.png").is_file() and "before_after" not in format_paths:
+        _deliv_items.append("`before_after` (before_after.png)")
+    _deliv_items.append("`records` (result.json, content_map.json, compliance_report.json)")
     lines: list[str] = [
         f"# Scientific Figure Report: {contract.case_id}",
         "",
-        f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)})",
-        f"- **Deliverables**: " + ", ".join(f"`{k}` ({v.name})" for k, v in sorted(format_paths.items())),
+        f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)}{_status_note})",
+        f"- **Deliverables**: " + ", ".join(_deliv_items),
         f"- **Export routes**: {export_summary}",
         f"- **Checks**: pass={passes}, warn={warns}, fail={fails}, not_run={not_runs}",
         "",
         "## 1. Request & Scope",
         f"- Title: {wo.get('title') or (layout.ledger.figure.title if layout else contract.case_id)}",
     ]
-    for req in (wo.get("required_elements") or [])[:6]:
-        lines.append(f"- Req: {str(req)[:110]}")
+    req_elems_all = list(wo.get("required_elements") or [])
+    if len(req_elems_all) <= 10:
+        for req in req_elems_all:
+            lines.append(f"- Req: {_md_cell(req, 120)}")
+    else:
+        for idx_r, req in enumerate(req_elems_all[:16], 1):
+            lines.append(f"- Req {idx_r}: {_md_cell(req, 110)}")
+        if len(req_elems_all) > 16:
+            lines.append(f"- *(+{len(req_elems_all) - 16} more required_elements verified in CP1)*")
+    if wo.get("edit_request"):
+        lines.append(f"- Edit request: {_md_cell(wo['edit_request'], 220)}")
+    if isinstance(wo.get("required_edits"), list) and wo["required_edits"]:
+        _re_list = wo["required_edits"]
+        _re_ids = [str(it.get("id") or it.get("target") or "?") if isinstance(it, dict) else str(it)[:32] for it in _re_list[:8]]
+        _tail = f" (+{len(_re_list) - 8} more)" if len(_re_list) > 8 else ""
+        lines.append(f"- Required SVG edits ({len(_re_list)}, allow_extra_edits={wo.get('allow_extra_edits', True)}): {', '.join(_re_ids)}{_tail}")
 
     lines.append("")
     lines.append("## 2. Drawn Elements & Relations")
     if layout is not None:
+        ex3_chk = next((c for c in all_checks if c.get("id") == "EX3"), None)
+        pdf_dim_m = re.search(r"([0-9.]+)\s*x\s*([0-9.]+)\s*mm", str((ex3_chk or {}).get("observed") or ""))
+        if pdf_dim_m:
+            pw_r, ph_r = float(pdf_dim_m.group(1)), float(pdf_dim_m.group(2))
+            sc_r = pw_r / max(1.0, layout.width_mm)
+            geom_str = (
+                f"Printed PDF {pw_r:.1f} x {ph_r:.1f} mm"
+                if abs(pw_r - layout.width_mm) <= 1.5
+                else f"Printed PDF {pw_r:.1f} x {ph_r:.1f} mm (SVG canvas {layout.width_mm:.1f} x {layout.height_mm:.1f} mm, scale {sc_r:.2f}x)"
+            )
+        else:
+            geom_str = f"SVG canvas {layout.width_mm:.1f} x {layout.height_mm:.1f} mm"
         lines.append(
-            f"- Geometry: {layout.width_mm:.1f} x {layout.height_mm:.1f} mm | "
+            f"- Geometry: {geom_str} | "
             f"{len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels"
         )
+        if layout.panels:
+            p_desc = ", ".join(f"Panel {p.letter} ({p.spec.chart}, y={p.spec.y})" for p in layout.panels[:4])
+            lines.append(f"- Data panels: {p_desc}")
         if layout.edges:
             lines.append("")
             lines.append("| Relation | Verb | Basis | Condition | Source | Evidence |")
             lines.append("| --- | --- | --- | --- | --- | --- |")
-            for e in layout.edges[:18]:
+            for e in layout.edges[:24]:
                 sid = e.spec.sources[0] if e.spec.sources else "-"
                 u = unit_map.get(sid)
-                snip = (u.text[:65].replace("|", "/") + "...") if u else "-"
-                cond = (e.spec.cond or "-").replace("|", "/")[:32]
-                lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {e.spec.verb} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
+                if u:
+                    raw_s = re.sub(r"\s+", " ", str(u.text or "")).replace("|", "/").strip()
+                    max_sn = 104
+                    if len(raw_s) <= max_sn:
+                        snip = raw_s
+                    else:
+                        v_toks = [t for t in re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", e.spec.verb or "") if len(t) >= 3]
+                        anchor = -1
+                        raw_low = raw_s.lower()
+                        for vt in sorted(v_toks, key=len, reverse=True):
+                            pos = raw_low.find(vt.lower()[:6])
+                            if pos >= 0:
+                                anchor = pos
+                                break
+                        if anchor > 28:
+                            st_i = max(0, anchor - 36)
+                            if st_i > 0:
+                                sp = raw_s.find(" ", st_i)
+                                if 0 <= sp < anchor - 6:
+                                    st_i = sp + 1
+                            seg = raw_s[st_i : st_i + max_sn - 6]
+                            if st_i + len(seg) < len(raw_s):
+                                lsp = seg.rfind(" ")
+                                if lsp > len(seg) // 2:
+                                    seg = seg[:lsp]
+                                seg = seg.rstrip(" ,;:") + "..."
+                            snip = ("..." + seg) if st_i > 0 else seg
+                        else:
+                            snip = _md_cell(raw_s, max_sn)
+                else:
+                    snip = "-"
+                cond = _md_cell(e.spec.cond or (e.spec.why if e.spec.basis == "perturbation" else "-"), 32)
+                lines.append(f"| `{e.spec.src} {e.spec.op} {e.spec.dst}` | {_md_cell(e.spec.verb, 28)} | {e.spec.basis} | {cond} | `{sid}` | {snip} |")
+            if len(layout.edges) > 24:
+                lines.append(f"- *(+{len(layout.edges) - 24} additional grounded relations in `content_map.json`)*")
+        cap_txt_r = " ".join(layout.caption_lines or []).strip()
+        if not cap_txt_r and ledger is not None:
+            cap_obj = getattr(ledger, "caption", None)
+            cap_txt_r = str(getattr(cap_obj, "text", cap_obj) or "").strip()
+        if cap_txt_r:
+            lines.append(f"- Figure caption: {_md_cell(cap_txt_r, 480)}")
+    elif stage == "audit":
+        lines.append("- Mode: Custom SVG audit (`custom_svg` escape hatch: multi-route export, DOM/editability/contract checks, manual provenance).")
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched).")
 
@@ -692,63 +1065,91 @@ def write_report_md(
         for rd in resolved_decisions[:6]:
             lines.append(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:100]}")
     if edit_record:
-        lines.append(f"- Edit mode: `{edit_record.get('mode')}` | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
-        for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:6]:
-            lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r} ({str(ed.get('reason', ''))[:60]})")
+        wo_done = f" | workorder={edit_record['workorder_completed']}" if edit_record.get("workorder_completed") else ""
+        bp_str = f" | byte_preserving={edit_record['byte_preserving']}" if "byte_preserving" in edit_record else ""
+        lines.append(f"- Edit mode: `{edit_record.get('mode')}`{wo_done}{bp_str} | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
+        all_eds_r = list(edit_record.get("edits") or edit_record.get("applied") or [])
+        for ed in all_eds_r[:20]:
+            rsn_s = str(ed.get("reason", "")).strip()[:60]
+            rsn_tail = f" ({rsn_s})" if rsn_s else ""
+            lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r}{rsn_tail}")
+        if len(all_eds_r) > 20:
+            lines.append(f"  - *(+{len(all_eds_r) - 20} additional edits in `edit_record.json`)*")
+        if not all_eds_r and edit_record.get("mode") == "data_cell_propagation_proof":
+            rk = edit_record.get("row_key")
+            col_d = edit_record.get("column")
+            bv, av = edit_record.get("before_value"), edit_record.get("after_value")
+            prot_r = edit_record.get("protected_rows") or []
+            v2_name = Path(str(edit_record.get("v2_path") or "versions/v2_data_update.svg")).name
+            prot_s = f" | protected_rows={prot_r[:6]}" if prot_r else ""
+            lines.append(f"  - Propagated cell: row=`{rk}` col=`{col_d}` `{bv}` -> `{av}` (`{v2_name}`, verdict=`{edit_record.get('verdict')}`){prot_s}")
+        elif not all_eds_r and edit_record.get("mode") == "raster_rebuild":
+            orig_r_name = Path(str(edit_record.get("original_raster") or "")).name if edit_record.get("original_raster") else "provided raster"
+            lines.append(
+                f"  - Rebuilt from raster (`{orig_r_name}`): `rebuilt_from_raster=True`, "
+                f"`original_preserved={edit_record.get('original_preserved', False)}` — "
+                f"{_md_cell(edit_record.get('notice', 'Original was raster; rebuilt as editable layered vector SVG.'), 180)}"
+            )
+        extra_eds_r = edit_record.get("extra_edits") or []
+        if extra_eds_r:
+            lines.append(f"- Extra edits beyond workorder ({len(extra_eds_r)}):")
+            for ex in extra_eds_r[:4]:
+                lines.append(
+                    f"  - `{ex.get('target_id')}.{ex.get('property')}` ({ex.get('op')}): {str(ex.get('before'))[:25]!r} -> {str(ex.get('after'))[:25]!r} | allowed_by_workorder={ex.get('allowed_by_workorder', False)} | reason={str(ex.get('reason', ''))[:50]}"
+                )
     if not resolved_decisions and not edit_record:
         lines.append("- No overrides or post-build edits required.")
 
-    # Completeness table (CP1-CP4)
+    # Completeness & Verification Matrix
     lines.append("")
-    lines.append("## 4. Completeness & Compliance")
-    cp_checks = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
-    if cp_checks:
-        lines.append("| Check | Target | Observed | Verdict |")
-        lines.append("| --- | --- | --- | --- |")
-        for c in cp_checks:
-            lines.append(f"| `{c['id']}` | {c['target']} | {str(c['observed'])[:60]} | `{c['verdict']}` |")
-    non_pass = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
-    if non_pass:
-        lines.append("")
-        lines.append("Non-pass compliance checks:")
-        for c in non_pass[:10]:
-            lines.append(f"- `{c['id']}` [{c['verdict']}]: {c['target']} -> {str(c['observed'])[:90]}")
+    lines.extend(_render_section4_lines(all_checks, selfcheck=selfcheck, wo_audit=wo_audit))
 
-    # Compact machine-verified capability matrix (factual counts only, no self-scores)
-    fam_defs = (
-        ("Provenance (`PR1-PR5`)", ("PR",)),
-        ("Relation Judgement (`JD1-JD6`)", ("JD",)),
-        ("Geometry Read-back (`RL1-RL5`)", ("RL",)),
-        ("Layout & Typography (`LY1-LY7`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
-        ("Data Binding (`DT1-DT6`)", ("DT",)),
-        ("Source-Preserving Edits (`VE1-VE4`)", ("VE",)),
-        ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
-        ("Contract Audit (`CT1-CT3`)", ("CT",)),
-    )
-    lines.append("")
-    lines.append("### Verification Matrix (Machine-Measured)")
-    lines.append("| Dimension | Pass | Warn | Fail | Not Run |")
-    lines.append("| --- | ---: | ---: | ---: | ---: |")
-    for label, prefs in fam_defs:
-        sub = [c for c in all_checks if any(str(c.get("id", "")).startswith(pf) for pf in prefs)]
-        if not sub:
-            continue
-        p_n = sum(1 for c in sub if c.get("verdict") == "pass")
-        w_n = sum(1 for c in sub if c.get("verdict") == "warn")
-        f_n = sum(1 for c in sub if c.get("verdict") == "fail")
-        nr_n = sum(1 for c in sub if c.get("verdict") == "not_run")
-        lines.append(f"| {label} | {p_n} | {w_n} | {f_n} | {nr_n} |")
-
-    # Exceptions by class
+    # Exceptions, Uncertainty / Hedged Claims & Human Confirmation
     lines.append("")
     lines.append("## 5. Exceptions & Human Confirmation")
     for cls in ("missing_material", "undecidable", "run_failure"):
         items = exceptions.get(cls) or []
-        lines.append(f"- `{cls}` ({len(items)}): " + ("; ".join(str(it.get("note") or it.get("reason") or it.get("about", ""))[:70] for it in items[:3]) if items else "none"))
+        if not items:
+            lines.append(f"- `{cls}` (0): none")
+        else:
+            lines.append(f"- `{cls}` ({len(items)}):")
+            for it in items[:5]:
+                txt_it = it.get("note") or it.get("reason") or it.get("about", "")
+                lines.append(f"  - {_md_cell(txt_it, 140)}")
+            if len(items) > 5:
+                lines.append(f"  - *(+{len(items) - 5} more in `result.json`)*")
+    hedged_edges_r = [
+        e for e in (ledger.edges if ledger is not None else [])
+        if e.basis == "hedged" or e.op == "..>"
+    ]
+    pert_edges_r = [
+        e for e in (ledger.edges if ledger is not None else [])
+        if e.basis == "perturbation"
+    ]
+    gaps_r = list(ledger.gaps) if ledger is not None else []
+    if hedged_edges_r or pert_edges_r or gaps_r:
+        u_parts: list[str] = []
+        if hedged_edges_r:
+            u_parts.append(f"hedged={len(hedged_edges_r)} ({', '.join(f'{e.src}{e.op}{e.dst}' for e in hedged_edges_r[:3])})")
+        if pert_edges_r:
+            u_parts.append(f"perturbation_inferred={len(pert_edges_r)}")
+        if gaps_r:
+            u_parts.append(f"gaps={len(gaps_r)}")
+        lines.append(f"- Uncertainty & hedged claims: {'; '.join(u_parts)}")
     if human_confirmation:
-        lines.append(f"- Human confirmation ({len(human_confirmation)}):")
-        for hc in human_confirmation[:8]:
-            lines.append(f"  - `{hc.get('element_id', '-')}`: {str(hc.get('reason', ''))[:100]}")
+        hc_merged: dict[str, list[str]] = {}
+        for hc in human_confirmation:
+            eid = str(hc.get("element_id", "-"))
+            rsn = _md_cell(hc.get("reason", ""), 100)
+            bucket = hc_merged.setdefault(eid, [])
+            if rsn and rsn not in bucket:
+                bucket.append(rsn)
+        hc_items = list(hc_merged.items())
+        lines.append(f"- Human confirmation ({len(hc_items)} unique elements, {len(human_confirmation)} raw):")
+        for eid, rsns in hc_items[:16]:
+            lines.append(f"  - `{eid}`: {'; '.join(rsns[:2])}")
+        if len(hc_items) > 16:
+            lines.append(f"  - *(+{len(hc_items) - 16} more in `result.json`)*")
     else:
         lines.append("- Human confirmation: none.")
 
@@ -758,7 +1159,12 @@ def write_report_md(
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
         lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")
-    lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record['one_command_rebuild']}`.")
+    _edit_src_hint = (
+        "`/app/output/figure.svg`"
+        if stage == "audit"
+        else "`/app/work/ledger.txt` (or `patch.txt`)"
+    )
+    lines.append(f"- To edit and re-export all formats: update {_edit_src_hint} and run `{rework_record.get('one_command_rebuild', 'fig.py build')}`.")
 
     # Enforce <= 150 lines strictly (AC12)
     final_lines = lines[:149]

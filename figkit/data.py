@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import copy
 import csv
+import io
 import json
 import math
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -127,6 +129,35 @@ def _clean_xlsx_num_str(raw_val: str) -> str:
     return s
 
 
+_LAST_XLSX_MERGES: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {}
+_NA_CELL_RE = re.compile(r"^(?:n/?a|nd|n\.d\.|nan|null|none|-+|—+|–+|b\.?d\.?l\.?)$", re.IGNORECASE)
+_TRAIL_UNGROUPED_COL_RE = re.compile(r"^(?:p[- ]?val(?:ue)?|p|notes?|remarks?|comments?|units?|source|ref(?:erence)?)$", re.IGNORECASE)
+_AXIS_MARKER_RE = re.compile(
+    r"^(?:x[- ]?axis|y[- ]?axis|z[- ]?axis|left[- ]?axis|right[- ]?axis|axis|error|sd|sem|std\.?\s*dev\.?)$",
+    re.IGNORECASE,
+)
+_NUMERIC_HDR_COL0_RE = re.compile(
+    r"^(?:sample|group|condition|treatment|catalyst|material|gene|protein|species|strain|cell|patient|"
+    r"time|temp|temperature|dose|conc|concentration|metric|parameter|variable|factor|category|class|"
+    r"item|name|id|label|year|month|day|week|panel|fig(?:ure)?|enzyme|substrate|compound|ligand)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_error_header_text(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    return bool(
+        _ERR_COL_HINT_RE.search(s)
+        or re.search(r"(?:standard\s+deviation|std\.?\s*dev\.?|std\.?\s*err\.?|error\s*bar)", s, re.IGNORECASE)
+    )
+
+
+def _norm_sheet_token(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", (name or "").strip().lower()).replace("figure", "fig")
+
+
 def _parse_xlsx_sheet_sparse(
     path: Path,
     sheet_name: str = "",
@@ -141,7 +172,16 @@ def _parse_xlsx_sheet_sparse(
             ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in ss_root.iter():
                 if _local_tag(si.tag) == "si":
-                    parts = [t.text or "" for t in si.iter() if _local_tag(t.tag) == "t"]
+                    # Extract direct <t> and rich-text <r>/<t>, skipping <rPh> phonetic ruby tags
+                    parts: list[str] = []
+                    for ch in si:
+                        ctag = _local_tag(ch.tag)
+                        if ctag == "t":
+                            parts.append(ch.text or "")
+                        elif ctag == "r":
+                            for sub_r in ch:
+                                if _local_tag(sub_r.tag) == "t":
+                                    parts.append(sub_r.text or "")
                     shared.append("".join(parts))
 
         sheet_targets: list[tuple[str, str]] = []
@@ -153,11 +193,15 @@ def _parse_xlsx_sheet_sparse(
                 for rel in rels_root.iter():
                     if _local_tag(rel.tag) == "Relationship":
                         rid = rel.attrib.get("Id", "")
-                        tgt = rel.attrib.get("Target", "").lstrip("/")
-                        if rid and tgt:
-                            if not tgt.startswith("xl/"):
-                                tgt = f"xl/{tgt}"
-                            rels_map[rid] = tgt
+                        raw_tgt = (rel.attrib.get("Target", "") or "").replace("\\", "/").strip()
+                        if rid and raw_tgt:
+                            if raw_tgt.startswith("/"):
+                                tgt = posixpath.normpath(raw_tgt.lstrip("/"))
+                            elif raw_tgt.startswith("xl/"):
+                                tgt = posixpath.normpath(raw_tgt)
+                            else:
+                                tgt = posixpath.normpath(posixpath.join("xl", raw_tgt))
+                            rels_map[rid] = tgt.lstrip("/")
             for sh in wb_root.iter():
                 if _local_tag(sh.tag) == "sheet":
                     sname = sh.attrib.get("name", "")
@@ -179,12 +223,31 @@ def _parse_xlsx_sheet_sparse(
         chosen_name, chosen_target = sheet_targets[0]
         if sheet_name:
             sl = sheet_name.strip().lower()
-            for sname, tgt in sheet_targets:
-                if sname.lower() == sl:
-                    chosen_name, chosen_target = sname, tgt
-                    break
+            exact = [(sname, tgt) for sname, tgt in sheet_targets if sname.strip().lower() == sl]
+            if exact:
+                chosen_name, chosen_target = exact[0]
+            else:
+                sn_q = _norm_sheet_token(sheet_name)
+                fuzzy = [(sname, tgt) for sname, tgt in sheet_targets if _norm_sheet_token(sname) == sn_q]
+                if len(fuzzy) == 1:
+                    chosen_name, chosen_target = fuzzy[0]
+                else:
+                    avail_names = [s for s, _ in sheet_targets]
+                    raise ValueError(f"Sheet {sheet_name!r} not found in {path.name} (available: {avail_names})")
 
         ws_root = ET.fromstring(zf.read(chosen_target))
+        merge_ranges: list[tuple[int, int, int, int]] = []
+        for mc in ws_root.iter():
+            if _local_tag(mc.tag) == "mergeCell":
+                ref_m = (mc.attrib.get("ref") or "").strip().upper()
+                mm = re.fullmatch(r"([A-Z]+)(\d+):([A-Z]+)(\d+)", ref_m)
+                if mm:
+                    mc1 = _col_ref_to_idx(mm.group(1) + "1")
+                    mr1 = int(mm.group(2))
+                    mc2 = _col_ref_to_idx(mm.group(3) + "1")
+                    mr2 = int(mm.group(4))
+                    merge_ranges.append((min(mr1, mr2), max(mr1, mr2), min(mc1, mc2), max(mc1, mc2)))
+
         sparse: dict[int, dict[int, str]] = {}
         seq_row = 0
         for row_el in ws_root.iter():
@@ -222,6 +285,7 @@ def _parse_xlsx_sheet_sparse(
                     row_vals[c_idx] = val_str
             if row_vals:
                 sparse[rno] = row_vals
+        _LAST_XLSX_MERGES[(str(path), chosen_name)] = merge_ranges
     return chosen_name, sparse
 
 
@@ -232,8 +296,12 @@ def _build_block_from_sparse(
     c_end: int,
     row_min: Optional[int] = None,
     row_max: Optional[int] = None,
+    merges: Optional[list[tuple[int, int, int, int]]] = None,
 ) -> Optional[XlsxBlock]:
-    """Build one XlsxBlock from sparse cells strictly within `[c_start..c_end]` and optional `[row_min..row_max]`."""
+    """Build one XlsxBlock from sparse cells strictly within `[c_start..c_end]` and optional `[row_min..row_max]`.
+
+    Supports single-row headers, leading banner rows, AND multi-row grouped Excel headers honoring `<mergeCells>`.
+    """
     block_rows: list[tuple[int, dict[int, str]]] = []
     for rno in sorted(sparse.keys()):
         if row_min is not None and rno < row_min:
@@ -246,34 +314,187 @@ def _build_block_from_sparse(
     if not block_rows:
         return None
 
-    # Identify leading panel/title banner row(s) and local column header row inside this block only
-    title_parts: list[str] = []
-    hdr_pos = 0
-    for idx_b, (rno, sub) in enumerate(block_rows[:6]):
-        vals = list(sub.values())
-        if len(vals) == 1 and _parse_float(vals[0]) is None:
-            if idx_b + 1 < len(block_rows):
-                title_parts.append(vals[0])
-                hdr_pos = idx_b + 1
-                continue
-        if len(vals) >= 2:
-            # Skip sub-banner rows where next row ALSO looks like pure text headers (e.g. group headers above column headers)
-            hdr_pos = idx_b
+    first_data_pos: Optional[int] = None
+    for idx_b, (_, sub) in enumerate(block_rows[:8]):
+        vals_b = list(sub.values())
+        if any(_parse_float(v) is not None for v in vals_b):
+            has_full_hdr_above = (idx_b > 0 and len(block_rows[idx_b - 1][1]) >= len(sub))
+            if not has_full_hdr_above and idx_b + 1 < len(block_rows):
+                r0_items = sorted((c, v.strip()) for c, v in sub.items() if v.strip())
+                r1_items = sorted((c, v.strip()) for c, v in block_rows[idx_b + 1][1].items() if v.strip())
+                if (
+                    len(r0_items) >= 2
+                    and _parse_float(r0_items[0][1]) is None
+                    and any(_parse_float(v) is not None for _, v in r1_items)
+                ):
+                    pat0 = tuple((c, (_parse_float(v) is not None or bool(_NA_CELL_RE.match(v)))) for c, v in r0_items)
+                    pat1 = tuple((c, (_parse_float(v) is not None or bool(_NA_CELL_RE.match(v)))) for c, v in r1_items)
+                    col0_is_hdr = (
+                        bool(_NUMERIC_HDR_COL0_RE.match(r0_items[0][1]))
+                        and not re.search(r"\d", r0_items[0][1])
+                        and not (r1_items and bool(_NUMERIC_HDR_COL0_RE.match(r1_items[0][1])))
+                    )
+                    if (
+                        (pat0 != pat1 and sum(1 for _, is_n in pat0 if not is_n) > sum(1 for _, is_n in pat1 if not is_n))
+                        or col0_is_hdr
+                    ):
+                        continue
+            first_data_pos = idx_b
             break
-    # If row at hdr_pos has fewer filled columns than the next non-numeric header row right below it, combine or advance
-    if hdr_pos + 1 < len(block_rows):
-        _, cur_sub = block_rows[hdr_pos]
-        _, nxt_sub = block_rows[hdr_pos + 1]
-        cur_num = sum(1 for v in cur_sub.values() if _parse_float(v) is not None)
-        nxt_num = sum(1 for v in nxt_sub.values() if _parse_float(v) is not None)
-        if cur_num == 0 and nxt_num == 0 and len(nxt_sub) > len(cur_sub):
-            title_parts.extend(v for v in cur_sub.values() if v not in title_parts)
-            hdr_pos += 1
+        if idx_b >= 1 and any(_NA_CELL_RE.match(v.strip()) for v in vals_b):
+            if idx_b + 1 < len(block_rows) and any(_parse_float(v) is not None for v in block_rows[idx_b + 1][1].values()):
+                first_data_pos = idx_b
+                break
 
-    header_rno, hdr_cells = block_rows[hdr_pos]
+    title_parts: list[str] = []
+    group_header_rows: list[tuple[int, dict[int, str]]] = []
+    hdr_pos = 0
+
+    if first_data_pos is not None and first_data_pos >= 2:
+        hdr_pos = first_data_pos - 1
+        header_rno_pre = block_rows[hdr_pos][0]
+        leaf_ncols = len(block_rows[hdr_pos][1])
+        slice_cols_pre = sorted({c for _, sub in block_rows[hdr_pos:] for c in sub.keys()})
+        blk_c_min = slice_cols_pre[0] if slice_cols_pre else c_start
+        blk_c_max = slice_cols_pre[-1] if slice_cols_pre else c_end
+        for rno_g, sub in block_rows[:hdr_pos]:
+            # Exclude cells that vertically merge all the way into header_rno_pre (those are leaf headers, not titles/supers)
+            sub_eff = {
+                c: v for c, v in sub.items()
+                if not any(
+                    mr1 <= rno_g < header_rno_pre <= mr2 and mc1 <= c <= mc2 and mr2 > mr1
+                    for mr1, mr2, mc1, mc2 in (merges or [])
+                )
+            }
+            vals = [v.strip() for v in sub_eff.values() if v.strip()]
+            if not vals:
+                continue
+            has_row_merge = any(
+                mr1 <= rno_g <= mr2 and mc1 <= blk_c_max and mc2 >= blk_c_min and mc2 > mc1
+                for mr1, mr2, mc1, mc2 in (merges or [])
+            )
+            if len(vals) == 1 and not has_row_merge:
+                if vals[0] not in title_parts:
+                    title_parts.append(vals[0])
+            elif len(vals) == 1 and has_row_merge:
+                # Single merged super-header (e.g. "FE (%)" spanning B1:C1 above Mean/SD) vs full-block title banner
+                m_spans = [
+                    (mc1, mc2)
+                    for mr1, mr2, mc1, mc2 in (merges or [])
+                    if mr1 <= rno_g <= mr2 and mc1 <= blk_c_max and mc2 >= blk_c_min and mc2 > mc1
+                ]
+                is_full_banner = bool(m_spans and m_spans[0][0] <= blk_c_min and m_spans[0][1] >= blk_c_max)
+                if is_full_banner:
+                    if vals[0] not in title_parts:
+                        title_parts.append(vals[0])
+                else:
+                    group_header_rows.append((rno_g, sub_eff))
+            elif all(_AXIS_MARKER_RE.match(v) for v in vals):
+                continue
+            elif (
+                len(vals) == 2
+                and leaf_ncols >= 4
+                and not has_row_merge
+                and sorted(sub_eff.keys())[1] - sorted(sub_eff.keys())[0] == 1
+                and any(len(v) > 26 or ":" in v or "figure" in v.lower() or "source" in v.lower() for v in vals)
+            ):
+                for v in vals:
+                    if v not in title_parts:
+                        title_parts.append(v)
+            else:
+                group_header_rows.append((rno_g, sub_eff))
+    else:
+        for idx_b, (rno, sub) in enumerate(block_rows[:6]):
+            vals = list(sub.values())
+            if len(vals) == 1 and _parse_float(vals[0]) is None:
+                if idx_b + 1 < len(block_rows):
+                    title_parts.append(vals[0])
+                    hdr_pos = idx_b + 1
+                    continue
+            if len(vals) >= 2:
+                hdr_pos = idx_b
+                break
+        if hdr_pos + 1 < len(block_rows):
+            _, cur_sub = block_rows[hdr_pos]
+            _, nxt_sub = block_rows[hdr_pos + 1]
+            cur_num = sum(1 for v in cur_sub.values() if _parse_float(v) is not None)
+            nxt_num = sum(1 for v in nxt_sub.values() if _parse_float(v) is not None)
+            nxt_na = any(_NA_CELL_RE.match(v.strip()) for v in nxt_sub.values())
+            if cur_num == 0 and nxt_num == 0 and not nxt_na and len(nxt_sub) > len(cur_sub):
+                title_parts.extend(v for v in cur_sub.values() if v not in title_parts)
+                hdr_pos += 1
+
+    header_rno, hdr_cells_raw = block_rows[hdr_pos]
+    hdr_cells = dict(hdr_cells_raw)
     cols_in_block = sorted({c for _, sub in block_rows[hdr_pos:] for c in sub.keys()})
     if not cols_in_block:
         cols_in_block = list(range(c_start, c_end + 1))
+    # Propagate vertical header merges (e.g. A1:A3="Catalyst") into leaf hdr_cells
+    for mr1, mr2, mc1, mc2 in (merges or []):
+        if mr1 < header_rno <= mr2:
+            v_lbl = sparse.get(mr1, {}).get(mc1, "").strip()
+            if v_lbl:
+                for c in range(max(c_start, mc1), min(c_end, mc2) + 1):
+                    if c in cols_in_block and not hdr_cells.get(c, "").strip():
+                        hdr_cells[c] = v_lbl
+
+    col_super: dict[int, str] = {}
+    shared_y_label = ""
+    if group_header_rows:
+        g_rno, g_row = group_header_rows[-1]
+        for _, extra_g in group_header_rows[:-1]:
+            for v in extra_g.values():
+                if v.strip() and v.strip() not in title_parts:
+                    title_parts.append(v.strip())
+        row_merges = [
+            (mc1, mc2)
+            for mr1, mr2, mc1, mc2 in (merges or [])
+            if mr1 <= g_rno <= mr2 and mc1 <= c_end and mc2 >= c_start and mc2 > mc1
+        ]
+        if row_merges:
+            for c in cols_in_block:
+                col_super[c] = ""
+            for mc1, mc2 in row_merges:
+                lbl_m = sparse.get(g_rno, {}).get(mc1, "").strip() or g_row.get(mc1, "").strip()
+                if lbl_m:
+                    for c in range(max(c_start, mc1), min(c_end, mc2) + 1):
+                        if c in cols_in_block:
+                            col_super[c] = lbl_m
+            for c, gv in g_row.items():
+                if c in cols_in_block and not col_super.get(c) and gv.strip():
+                    col_super[c] = gv.strip()
+        else:
+            min_gcol = min(g_row.keys())
+            cur_sup = ""
+            for c in cols_in_block:
+                raw_h_c = hdr_cells.get(c, "").strip()
+                if c < min_gcol:
+                    col_super[c] = ""
+                elif c in g_row and g_row[c].strip():
+                    cur_sup = g_row[c].strip()
+                    col_super[c] = cur_sup
+                elif _TRAIL_UNGROUPED_COL_RE.match(raw_h_c):
+                    cur_sup = ""
+                    col_super[c] = ""
+                else:
+                    col_super[c] = cur_sup
+
+        leaf_groups: dict[str, set[str]] = {}
+        group_leaves: dict[str, set[str]] = {}
+        leaf_orig: dict[str, str] = {}
+        for c in cols_in_block:
+            sup = col_super.get(c, "")
+            raw_h = hdr_cells.get(c, "").strip()
+            if sup and raw_h and not _is_error_header_text(raw_h):
+                kl = raw_h.lower()
+                leaf_groups.setdefault(kl, set()).add(sup)
+                group_leaves.setdefault(sup, set()).add(kl)
+                leaf_orig.setdefault(kl, raw_h)
+        max_leaves_per_group = max((len(ls) for ls in group_leaves.values()), default=0)
+        repeated = [(len(gs), kl) for kl, gs in leaf_groups.items() if len(gs) >= 2]
+        if repeated and max_leaves_per_group <= 1:
+            repeated.sort(key=lambda t: (-t[0], t[1]))
+            shared_y_label = leaf_orig[repeated[0][1]]
 
     columns: list[str] = []
     col_letters: dict[str, str] = {}
@@ -281,7 +502,22 @@ def _build_block_from_sparse(
     seen_names: set[str] = set()
     for c in cols_in_block:
         letter = _idx_to_col_ref(c)
-        base = hdr_cells.get(c, "").strip() or letter
+        raw_hdr = hdr_cells.get(c, "").strip()
+        sup = col_super.get(c, "").strip()
+        if sup:
+            if _is_error_header_text(raw_hdr):
+                if re.search(r"^(?:standard\s+deviation|std\.?\s*dev\.?|sd)$", raw_hdr, re.IGNORECASE):
+                    base = f"{sup} SD"
+                else:
+                    base = f"{sup} {raw_hdr}"
+            elif shared_y_label and (not raw_hdr or raw_hdr.lower() == shared_y_label.lower()):
+                base = sup
+            elif not raw_hdr:
+                base = sup
+            else:
+                base = f"{sup} - {raw_hdr}"
+        else:
+            base = raw_hdr or letter
         cname = base
         if cname in seen_names:
             cname = f"{base} ({letter})"
@@ -307,7 +543,14 @@ def _build_block_from_sparse(
             rows.append(row_d)
             cell_refs.append(ref_d)
 
-    bid = f"{_idx_to_col_ref(c_start)}:{_idx_to_col_ref(c_end)}"
+    eff_c_lo = cols_in_block[0] if cols_in_block else c_start
+    eff_c_hi = cols_in_block[-1] if cols_in_block else c_end
+    if row_min is not None or row_max is not None:
+        r_lo_eff = row_min if row_min is not None else block_rows[0][0]
+        r_hi_eff = row_max if row_max is not None else block_rows[-1][0]
+        bid = f"{_idx_to_col_ref(eff_c_lo)}{r_lo_eff}:{_idx_to_col_ref(eff_c_hi)}{r_hi_eff}"
+    else:
+        bid = f"{_idx_to_col_ref(c_start)}:{_idx_to_col_ref(c_end)}"
     return XlsxBlock(
         sheet=sheet_name,
         block_id=bid,
@@ -322,13 +565,89 @@ def _build_block_from_sparse(
     )
 
 
+def _split_vertical_row_runs(
+    sparse: dict[int, dict[int, str]],
+    cs: int,
+    ce: int,
+    merges: Optional[list[tuple[int, int, int, int]]] = None,
+) -> list[tuple[int, int]]:
+    """Split vertically stacked sub-tables separated by >=1 blank row while protecting banners & continuations."""
+    rnos = sorted(r for r, row in sparse.items() if any(cs <= c <= ce and v.strip() for c, v in row.items()))
+    if not rnos:
+        return []
+    if len(rnos) < 4:
+        return [(rnos[0], rnos[-1])]
+
+    v_merges = [
+        (mr1, mr2)
+        for mr1, mr2, mc1, mc2 in (merges or [])
+        if mr2 > mr1 and mc1 <= ce and mc2 >= cs and sparse.get(mr1, {}).get(mc1, "").strip()
+    ]
+    raw_runs: list[list[int]] = [[rnos[0]]]
+    for r_prev, r_next in zip(rnos, rnos[1:]):
+        if r_next > r_prev + 1:
+            gap_rows = range(r_prev + 1, r_next)
+            covered_by_merge = all(any(mr1 < rg <= mr2 for mr1, mr2 in v_merges) for rg in gap_rows)
+            if not covered_by_merge:
+                raw_runs.append([r_next])
+                continue
+        raw_runs[-1].append(r_next)
+
+    if len(raw_runs) <= 1:
+        return [(rnos[0], rnos[-1])]
+
+    def _seg_stats(r_list: list[int]) -> tuple[int, int, bool]:
+        n_2p = 0
+        n_num = 0
+        first_num = False
+        for idx_r, rno in enumerate(r_list):
+            vals = [v for c, v in sparse.get(rno, {}).items() if cs <= c <= ce and v.strip()]
+            if len(vals) >= 2:
+                n_2p += 1
+            if any(_parse_float(v) is not None for v in vals):
+                n_num += 1
+                if idx_r == 0:
+                    first_num = True
+        if first_num and len(r_list) >= 2:
+            r0_items = sorted((c, v.strip()) for c, v in sparse.get(r_list[0], {}).items() if cs <= c <= ce and v.strip())
+            r1_items = sorted((c, v.strip()) for c, v in sparse.get(r_list[1], {}).items() if cs <= c <= ce and v.strip())
+            if len(r0_items) >= 2 and _parse_float(r0_items[0][1]) is None:
+                pat0 = tuple((c, _parse_float(v) is not None) for c, v in r0_items)
+                pat1 = tuple((c, _parse_float(v) is not None) for c, v in r1_items)
+                if any(_parse_float(v) is not None for _, v in r1_items) and (
+                    (pat0 != pat1 and sum(1 for _, is_n in pat0 if not is_n) > sum(1 for _, is_n in pat1 if not is_n))
+                    or bool(_NUMERIC_HDR_COL0_RE.match(r0_items[0][1]))
+                ):
+                    first_num = False
+        return n_2p, n_num, first_num
+
+    merged: list[list[int]] = [list(raw_runs[0])]
+    i = 1
+    while i < len(raw_runs):
+        cur = list(raw_runs[i])
+        up_2p, up_num, _ = _seg_stats(merged[-1])
+        lo_2p, lo_num, lo_first_num = _seg_stats(cur)
+        if up_2p >= 2 and up_num >= 1 and lo_num == 0 and (i + 1) < len(raw_runs):
+            nxt2_2p, nxt2_num, nxt2_first_num = _seg_stats(raw_runs[i + 1])
+            if nxt2_2p >= 2 and nxt2_num >= 1 and not nxt2_first_num:
+                merged.append(cur + list(raw_runs[i + 1]))
+                i += 2
+                continue
+        if lo_first_num or not (up_2p >= 2 and up_num >= 1 and lo_2p >= 2 and lo_num >= 1):
+            merged[-1].extend(cur)
+        else:
+            merged.append(cur)
+        i += 1
+    return [(run[0], run[-1]) for run in merged if run]
+
+
 def extract_xlsx_blocks(
     path: Path,
     sheet_name: str = "",
     *,
     max_rows: Optional[int] = None,
 ) -> list[XlsxBlock]:
-    """Detect all contiguous horizontal table blocks separated by blank columns in an .xlsx worksheet."""
+    """Detect all contiguous horizontal and vertically stacked table blocks in an .xlsx worksheet."""
     actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_name, max_rows=max_rows)
     if not sparse:
         return []
@@ -345,11 +664,21 @@ def extract_xlsx_blocks(
         prev = c
     runs.append((run_s, prev))
 
+    merges_sheet = _LAST_XLSX_MERGES.get((str(path), actual_sheet), [])
     blocks: list[XlsxBlock] = []
     for cs, ce in runs:
-        blk = _build_block_from_sparse(actual_sheet, sparse, cs, ce)
-        if blk is not None:
-            blocks.append(blk)
+        v_segs = _split_vertical_row_runs(sparse, cs, ce, merges_sheet)
+        if len(v_segs) <= 1:
+            blk = _build_block_from_sparse(actual_sheet, sparse, cs, ce, merges=merges_sheet)
+            if blk is not None:
+                blocks.append(blk)
+        else:
+            for r_lo, r_hi in v_segs:
+                blk = _build_block_from_sparse(
+                    actual_sheet, sparse, cs, ce, row_min=r_lo, row_max=r_hi, merges=merges_sheet
+                )
+                if blk is not None:
+                    blocks.append(blk)
     return blocks
 
 
@@ -420,7 +749,8 @@ def load_table(
         if parsed_rng is not None:
             c1, c2, r1, r2 = parsed_rng
             actual_sheet, sparse = _parse_xlsx_sheet_sparse(path, sheet_name=sheet_clean)
-            blk = _build_block_from_sparse(actual_sheet, sparse, c1, c2, row_min=r1, row_max=r2)
+            merges_rng = _LAST_XLSX_MERGES.get((str(path), actual_sheet), [])
+            blk = _build_block_from_sparse(actual_sheet, sparse, c1, c2, row_min=r1, row_max=r2, merges=merges_rng)
             if blk is None:
                 return TableData(data_id=data_id, path=path, columns=[], rows=[], sheet_name=actual_sheet, col_range=cols_clean)
             return TableData(
@@ -475,7 +805,24 @@ def load_table(
             cell_refs=chosen.cell_refs,
         )
 
-    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    raw_bytes = path.read_bytes()
+    raw: Optional[str] = None
+    # Try utf-8-sig and strict gb2312 first; if both fail, disambiguate Western CP1252 vs GBK/GB18030 by high-byte pairing
+    iso_hi = len(re.findall(rb"(?<![\x80-\xff])[\x80-\xff](?![\x80-\xff])", raw_bytes))
+    pair_hi = len(re.findall(rb"[\x80-\xff]{2}", raw_bytes))
+    enc_order = (
+        ("utf-8-sig", "gb2312", "cp1252", "gb18030", "latin-1")
+        if iso_hi > pair_hi
+        else ("utf-8-sig", "gb2312", "gb18030", "cp1252", "latin-1")
+    )
+    for enc in enc_order:
+        try:
+            raw = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if raw is None:
+        raw = raw_bytes.decode("utf-8-sig", errors="replace")
     if suffix == ".json":
         obj = json.loads(raw)
         if isinstance(obj, dict) and "rows" in obj and isinstance(obj["rows"], list):
@@ -497,18 +844,51 @@ def load_table(
         return TableData(data_id=data_id, path=path, columns=cols, rows=rows)
 
     delimiter = "\t" if suffix == ".tsv" else ","
-    reader = csv.DictReader(raw.splitlines(), delimiter=delimiter)
-    cols = [c.strip() for c in (reader.fieldnames or []) if c is not None]
+    non_comment_lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if suffix == ".csv" and non_comment_lines:
+        sample_lines = non_comment_lines[:4]
+        if all("," not in ln for ln in sample_lines) and any(";" in ln for ln in sample_lines):
+            delimiter = ";"
+
+    parsed_rows: list[list[str]] = []
+    for raw_r in csv.reader(io.StringIO("\n".join(non_comment_lines), newline=""), delimiter=delimiter):
+        cells = [str(c or "").strip() for c in raw_r]
+        if any(cells):
+            parsed_rows.append(cells)
+
+    if not parsed_rows:
+        return TableData(data_id=data_id, path=path, columns=[], rows=[])
+
+    # Skip 1..3 leading single-cell title/banner rows (e.g. Title + Panel subtitle) above the multi-column header
+    hdr_idx = 0
+    while hdr_idx + 1 < len(parsed_rows) and hdr_idx < 3:
+        cur_nonempty = [c for c in parsed_rows[hdr_idx] if c]
+        has_multi_below = any(len([c for c in r if c]) >= 2 for r in parsed_rows[hdr_idx + 1 : hdr_idx + 4])
+        if len(cur_nonempty) == 1 and _parse_float(cur_nonempty[0]) is None and has_multi_below:
+            hdr_idx += 1
+        else:
+            break
+
+    raw_hdr = parsed_rows[hdr_idx]
+    cols = []
+    col_letters: dict[str, str] = {}
+    seen_c: set[str] = set()
+    for c_i, hc in enumerate(raw_hdr):
+        cref = _idx_to_col_ref(c_i)
+        base = hc or cref
+        cname = base if base not in seen_c else f"{base} ({cref})"
+        seen_c.add(cname)
+        cols.append(cname)
+        col_letters[cname] = cref
+
     rows = []
-    for r_idx, raw_row in enumerate(reader, 1):
-        row = {"_row_idx": str(r_idx)}
-        for k, v in raw_row.items():
-            if k is None:
-                continue
-            row[k.strip()] = (v or "").strip()
+    for raw_row in parsed_rows[hdr_idx + 1 :]:
+        row = {"_row_idx": str(len(rows) + 1)}
+        for c_i, cname in enumerate(cols):
+            row[cname] = raw_row[c_i] if c_i < len(raw_row) else ""
         if any(row.get(c, "") for c in cols):
             rows.append(row)
-    return TableData(data_id=data_id, path=path, columns=cols, rows=rows)
+    return TableData(data_id=data_id, path=path, columns=cols, rows=rows, col_letters=col_letters)
 
 
 def _extra_hex_color(idx: int) -> str:
@@ -557,6 +937,16 @@ def _parse_float(val: str) -> Optional[float]:
         return None if math.isnan(f) or math.isinf(f) else f
     except ValueError:
         return None
+
+
+def _num_keys_equal(a: str, b: str) -> bool:
+    sa, sb = (a or "").strip(), (b or "").strip()
+    if sa == sb:
+        return True
+    fa, fb = _parse_float(sa), _parse_float(sb)
+    if fa is None or fb is None:
+        return False
+    return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-15)
 
 
 def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -> tuple[float, float, list[float]]:
@@ -678,8 +1068,8 @@ def render_data_panel_svg(
             ev = 0.0
             if s_idx < len(err_cols):
                 ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                if ev_raw is not None and ev_raw > 0:
-                    ev = ev_raw
+                if ev_raw is not None and abs(ev_raw) > 0:
+                    ev = abs(ev_raw)
                     expected_err_bars += 1
             all_vals.append(fv)
             all_hi.append(fv + abs(ev))
@@ -694,17 +1084,68 @@ def render_data_panel_svg(
     y_min, y_max, ticks = _nice_axis_bounds(lo_bound, hi_bound, include_zero=(chart == "bar"))
     y_span = (y_max - y_min) or 1.0
 
-    # Inner geometry inside r — size left margin dynamically from actual Y-tick label width
-    # so the rotated Y-axis title sits tightly beside the tick numbers with zero excess gap.
+    # Inner geometry inside r — size left margin dynamically from actual Y-tick label width,
+    # pre-wrap data legend rows before plot_y1, and rotate crowded X-tick labels cleanly.
     tick_font = 6.2
     max_ytick_w = max((measure_text_pt(_format_num(tv), tick_font) for tv in ticks), default=10.0)
-    legend_h = 16.0 if categories else 0.0
     pad_left = max(32.0, 22.0 + max_ytick_w + 8.0)
     pad_right = 18.0
-    pad_top = 24.0 + legend_h
-    pad_bottom = 28.0
     plot_x1 = r.x + pad_left
     plot_x2 = r.x2 - pad_right
+    slot_w_est = max(40.0, plot_x2 - plot_x1) / max(1, len(table.rows))
+    max_xtick_w = max((measure_text_pt(str(rw.get(x_col, "")), 6.4, bold=True) for rw in table.rows), default=0.0)
+    rotate_xticks = bool(chart == "bar" and len(table.rows) > 1 and max_xtick_w > slot_w_est - 2.5)
+    leg_font = 6.2
+    leg_title = data_spec.legend.strip()
+    leg_placements: list[tuple[int, str, str, str, float, float]] = []
+    n_leg_rows = 0
+    if categories:
+        # First pass to count wrapped rows so single-row legends keep exact legacy geometry
+        cur_x0 = plot_x1
+        max_leg_x = r.x2 - 8.0
+        rows_cnt = 0
+        if leg_title:
+            cur_x0 += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
+        for cat in categories:
+            disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            item_w0 = 10.0 + measure_text_pt(disp_cat0, leg_font) + 11.0
+            if cur_x0 > plot_x1 + 1.0 and cur_x0 + item_w0 > max_leg_x:
+                cur_x0 = plot_x1
+                rows_cnt += 1
+            cur_x0 += item_w0
+        n_leg_rows = rows_cnt + 1
+    leg_top_y = (r.y + 20.0) if (n_leg_rows > 1) else (r.y + 22.0)
+    leg_row_h = 8.5 if (n_leg_rows > 1) else 9.5
+    if categories:
+        cur_x = plot_x1
+        max_leg_x = r.x2 - 8.0
+        row_idx = 0
+        if leg_title:
+            cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
+        for c_idx, cat in enumerate(categories):
+            col_hex = cmap[cat]
+            disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
+            if cur_x > plot_x1 + 1.0 and cur_x + item_w > max_leg_x:
+                cur_x = plot_x1
+                row_idx += 1
+            leg_placements.append((c_idx, cat, disp_cat, col_hex, cur_x, leg_top_y + row_idx * leg_row_h))
+            cur_x += item_w
+    if not categories:
+        legend_h = 0.0
+        pad_top = 24.0
+    elif n_leg_rows == 1:
+        legend_h = 16.0
+        pad_top = 40.0
+    else:
+        legend_h = 13.0 + (n_leg_rows - 1) * leg_row_h
+        pad_top = 20.0 + legend_h
+    if rotate_xticks:
+        xt_font = 5.6
+        max_xt_rot = max((measure_text_pt(str(rw.get(x_col, "")), xt_font, bold=True) for rw in table.rows), default=0.0)
+        pad_bottom = min(40.0, max(32.0, 15.0 + max_xt_rot * math.sin(math.radians(28.0))))
+    else:
+        pad_bottom = 28.0
     plot_y1 = r.y + pad_top
     plot_y2 = r.y2 - pad_bottom
     plot_w = max(40.0, plot_x2 - plot_x1)
@@ -714,7 +1155,7 @@ def render_data_panel_svg(
     def y_to_pt(v: float) -> float:
         return plot_y2 - ((v - y_min) / y_span) * plot_h
 
-    zero_val = max(y_min, 0.0) if y_min <= 0.0 <= y_max else (0.0 if y_max <= 0.0 else y_min)
+    zero_val = min(max(y_min, 0.0), y_max)
     zero_y_pt = y_to_pt(zero_val)
 
     out: list[str] = [
@@ -760,12 +1201,8 @@ def render_data_panel_svg(
         ),
     ]
 
-    # Data legend strip cleanly above the plot area (zero overlap with bars/labels!)
+    # Data legend strip cleanly above the plot area (wraps cleanly across rows, zero off-canvas or plot overlap!)
     if categories:
-        leg_y = r.y + 22.0
-        leg_font = 6.2
-        leg_title = data_spec.legend.strip()
-        cur_x = plot_x1
         out.append(f'      <g id="legend-panel-{_esc(letter)}" class="data-legend" data-panel="{_esc(letter)}">')
         if leg_title:
             out.append(
@@ -773,8 +1210,8 @@ def render_data_panel_svg(
                 + _render_multiline_text(
                     f"legend-title-{letter}",
                     [f"{leg_title}:"],
-                    cur_x,
-                    leg_y + 5.5,
+                    plot_x1,
+                    leg_top_y + 5.5,
                     8.0,
                     font_stack,
                     leg_font,
@@ -783,16 +1220,13 @@ def render_data_panel_svg(
                     all_bold=True,
                 )
             )
-            cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
-        for c_idx, cat in enumerate(categories):
-            col_hex = cmap[cat]
-            disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+        for c_idx, cat, disp_cat, col_hex, lx, ly in leg_placements:
             out.append(
                 f'        <g id="legend-item-{_esc(letter)}-{c_idx}" class="data-legend-item" '
                 f'data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(col_hex)}">'
             )
             out.append(
-                f'          <rect id="legend-swatch-{_esc(letter)}-{c_idx}" x="{_f(cur_x)}" y="{_f(leg_y + 0.5)}" width="7.50" height="6.00" '
+                f'          <rect id="legend-swatch-{_esc(letter)}-{c_idx}" x="{_f(lx)}" y="{_f(ly + 0.5)}" width="7.50" height="6.00" '
                 f'rx="1.20" fill="{_esc(col_hex)}" stroke="#334155" stroke-width="0.45"/>'
             )
             out.append(
@@ -800,8 +1234,8 @@ def render_data_panel_svg(
                 + _render_multiline_text(
                     f"legend-cat-{letter}-{c_idx}",
                     [disp_cat],
-                    cur_x + 10.0,
-                    leg_y + 5.5,
+                    lx + 10.0,
+                    ly + 5.5,
                     8.0,
                     font_stack,
                     leg_font,
@@ -810,7 +1244,6 @@ def render_data_panel_svg(
                 )
             )
             out.append("        </g>")
-            cur_x += 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
         out.append("      </g>")
 
     # Horizontal gridlines & Y ticks
@@ -902,39 +1335,61 @@ def render_data_panel_svg(
         slot_w = plot_w / n_rows
         group_w = slot_w * 0.62
         bar_w = min(42.0, group_w / n_series)
-        zero_y = y_to_pt(max(y_min, 0.0))
+        zero_y = y_to_pt(min(max(y_min, 0.0), y_max))
 
         for r_i, row in enumerate(table.rows):
             row_idx = row.get("_row_idx", str(r_i + 1))
             key_val = row.get(x_col, f"r{row_idx}")
             slot_cx = plot_x1 + (r_i + 0.5) * slot_w
 
-            # X tick and category label
+            # X tick and category label (auto-rotated -28 deg when crowded so labels never collide)
             out.append(
                 f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
                 f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
             )
-            out.append(
-                "      "
-                + _render_multiline_text(
-                    f"xtick-lbl-{letter}-{r_i}",
-                    [key_val],
-                    slot_cx,
-                    plot_y2 + 10.5,
-                    8.0,
-                    font_stack,
-                    6.4,
-                    "#1E293B",
-                    anchor="middle",
-                    all_bold=True,
+            if rotate_xticks:
+                rx_p = slot_cx + 1.5
+                ry_p = plot_y2 + 6.0
+                out.append(f'      <g transform="rotate(-28 {_f(rx_p)} {_f(ry_p)})">')
+                out.append(
+                    "        "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{r_i}",
+                        [key_val],
+                        rx_p,
+                        ry_p + 2.0,
+                        7.0,
+                        font_stack,
+                        5.6,
+                        "#1E293B",
+                        anchor="end",
+                        all_bold=True,
+                    )
                 )
-            )
+                out.append("      </g>")
+            else:
+                out.append(
+                    "      "
+                    + _render_multiline_text(
+                        f"xtick-lbl-{letter}-{r_i}",
+                        [key_val],
+                        slot_cx,
+                        plot_y2 + 10.5,
+                        8.0,
+                        font_stack,
+                        6.4,
+                        "#1E293B",
+                        anchor="middle",
+                        all_bold=True,
+                    )
+                )
 
             for s_i, yc in enumerate(y_cols):
                 fv = _parse_float(row.get(yc, ""))
                 if fv is None:
                     continue
-                ev = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
+                ev_raw = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
+                ev = abs(ev_raw) if ev_raw is not None else None
                 cat_key = key_val if n_series == 1 else yc
                 fill_hex = cmap.get(cat_key, DATA_PALETTE[0])
 
@@ -1007,13 +1462,23 @@ def render_data_panel_svg(
         if numeric_x and len(set(x_nums)) > 1:
             x_min_v = min(v for v in x_nums if v is not None)
             x_max_v = max(v for v in x_nums if v is not None)
-            x_span = (x_max_v - x_min_v) or 1.0
             pad_in = plot_w * 0.06
+            use_log_x = (x_min_v > 0.0 and (x_max_v / x_min_v) >= 100.0)
+            if use_log_x:
+                lx_min = math.log10(x_min_v)
+                lx_span = (math.log10(x_max_v) - lx_min) or 1.0
 
-            def x_to_pt(idx_r: int) -> float:
-                xv = x_nums[idx_r]
-                assert xv is not None
-                return plot_x1 + pad_in + ((xv - x_min_v) / x_span) * (plot_w - 2.0 * pad_in)
+                def x_to_pt(idx_r: int) -> float:
+                    xv = x_nums[idx_r]
+                    assert xv is not None
+                    return plot_x1 + pad_in + ((math.log10(xv) - lx_min) / lx_span) * (plot_w - 2.0 * pad_in)
+            else:
+                x_span = (x_max_v - x_min_v) or 1.0
+
+                def x_to_pt(idx_r: int) -> float:
+                    xv = x_nums[idx_r]
+                    assert xv is not None
+                    return plot_x1 + pad_in + ((xv - x_min_v) / x_span) * (plot_w - 2.0 * pad_in)
         else:
             def x_to_pt(idx_r: int) -> float:
                 return plot_x1 + ((idx_r + 0.5) / max(1, n_rows)) * plot_w
@@ -1047,7 +1512,8 @@ def render_data_panel_svg(
                 fv = _parse_float(row.get(yc, ""))
                 if fv is None:
                     continue
-                ev = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
+                ev_raw = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
+                ev = abs(ev_raw) if ev_raw is not None else None
                 pts.append((x_to_pt(r_i), y_to_pt(fv), row.get("_row_idx", str(r_i + 1)), row.get(x_col, ""), fv, ev))
             if len(pts) >= 2:
                 pstr = " ".join(f"{_f(px)},{_f(py)}" for px, py, *_ in pts)
@@ -1203,19 +1669,25 @@ def build_data_panels(
             errors.append(f"Panel {pp.spec.id}: missing data directive {pp.spec.data_id!r}")
             continue
         if dspec.id not in tables_cache:
+            if any(e.startswith(f"Data {dspec.id}:") for e in errors):
+                continue
             tpath = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
             if tpath is None:
                 errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found")
                 continue
-            tables_cache[dspec.id] = load_table(
-                tpath,
-                data_id=dspec.id,
-                sheet=_extract_sheet_arg(dspec),
-                cols=dspec.cols,
-                block=dspec.block,
-                key_hint=dspec.key,
-                value_hint=dspec.value,
-            )
+            try:
+                tables_cache[dspec.id] = load_table(
+                    tpath,
+                    data_id=dspec.id,
+                    sheet=_extract_sheet_arg(dspec),
+                    cols=dspec.cols,
+                    block=dspec.block,
+                    key_hint=dspec.key,
+                    value_hint=dspec.value,
+                )
+            except Exception as exc:
+                errors.append(f"Data {dspec.id}: failed to load {dspec.file!r}: {exc}")
+                continue
         table = tables_cache[dspec.id]
         bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family)
         extra_svgs[pp.spec.id] = bp.svg_fragment
@@ -1373,7 +1845,7 @@ def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -
         if "data-zero-y" in el.attrib:
             zero_y = float(el.attrib["data-zero-y"])
         else:
-            zv = max(y_min, 0.0) if y_min <= 0.0 <= y_max else (0.0 if y_max <= 0.0 else y_min)
+            zv = min(max(y_min, 0.0), y_max)
             zero_y = plot_y2 - ((zv - y_min) / ((y_max - y_min) or 1.0)) * plot_h
 
         for child in el.iter():
@@ -1536,134 +2008,508 @@ def extract_error_bar_endpoints(
     return out
 
 
+_ERR_KW_RE = re.compile(r"\b(?:sd|s\.d\.|se|sem|err(?:or)?|std(?:dev)?|uncertainty)\b|标准差|误差", re.IGNORECASE)
+_NUM_SCI_PAT = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_PM_OPT_PAT = rf"(?:\s*(?:±|\+/-|\+-)\s*({_NUM_SCI_PAT}))?"
+
+
+def _parse_data_edit_clauses(er_str: str) -> tuple[list[tuple[int, int]], list[dict[str, Any]]]:
+    """Parse prose edit_request into (keep_spans, edit_specs) supporting multi-cell & paired value+SD updates."""
+    keep_patterns = (
+        r"(?:while\s+|and\s+)?(?:keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing)|leav(?:e|ing))\b(?:(?!\.(?:\s|$))[^;\n])*?(?:unchanged|intact|constant|fixed|as[- ]?is|same|unmodified)",
+        r"(?:保持|保留|维持|其余|其他)[^。；;\n]*?(?:不变|原样|一致|相同|原值)",
+        r"(?:(?!\.(?:\s|$))[^,;，。\n])*?(?:remain(?:s|ing)?\s+unchanged|stay(?:s)?\s+unchanged)",
+    )
+    keep_spans: list[tuple[int, int]] = []
+    for kp in keep_patterns:
+        for km in re.finditer(kp, er_str, flags=re.IGNORECASE):
+            keep_spans.append((km.start(), km.end()))
+
+    def _in_keep(abs_s: int, abs_e: int) -> bool:
+        return any(ks <= abs_s and abs_e <= ke for ks, ke in keep_spans)
+
+    def _extract_spec(seg: str, off: int) -> dict[str, Any]:
+        o_v = n_v = o_e = n_e = None
+        op_start: Optional[int] = None
+        m_p = re.search(
+            rf"(?:from|从|由)\s*({_NUM_SCI_PAT}){_PM_OPT_PAT}\s*(?:to|改为|修改为|更新为|调整为|变为|改成|换成|->|→|=>)\s*({_NUM_SCI_PAT}){_PM_OPT_PAT}",
+            seg,
+            flags=re.IGNORECASE,
+        )
+        if m_p:
+            op_start = m_p.start()
+            o_v = _parse_float(m_p.group(1))
+            o_e = _parse_float(m_p.group(2)) if m_p.group(2) else None
+            n_v = _parse_float(m_p.group(3))
+            n_e = _parse_float(m_p.group(4)) if m_p.group(4) else None
+        else:
+            m_a = re.search(rf"({_NUM_SCI_PAT}){_PM_OPT_PAT}\s*(?:->|→|=>)\s*({_NUM_SCI_PAT}){_PM_OPT_PAT}", seg)
+            if m_a:
+                op_start = m_a.start()
+                o_v = _parse_float(m_a.group(1))
+                o_e = _parse_float(m_a.group(2)) if m_a.group(2) else None
+                n_v = _parse_float(m_a.group(3))
+                n_e = _parse_float(m_a.group(4)) if m_a.group(4) else None
+        if n_v is None:
+            v_ms = [
+                m for m in re.finditer(
+                    rf"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|为|\bto\b|->|→|=>)\s*({_NUM_SCI_PAT}){_PM_OPT_PAT}",
+                    seg,
+                    flags=re.IGNORECASE,
+                )
+                if not _in_keep(off + m.start(), off + m.end())
+            ]
+            if not v_ms:
+                v_ms = [
+                    m for m in re.finditer(rf"(?<![=<>!])=\s*({_NUM_SCI_PAT}){_PM_OPT_PAT}", seg, flags=re.IGNORECASE)
+                    if not _in_keep(off + m.start(), off + m.end())
+                    and not re.search(r"\b(?:x|y|t|n|p|k|m|r|ph|temp|id|col|row|panel|fig)\s*$", seg[: m.start()], flags=re.IGNORECASE)
+                ]
+            if v_ms:
+                op_start = v_ms[-1].start()
+                n_v = _parse_float(v_ms[-1].group(1))
+                n_e = _parse_float(v_ms[-1].group(2)) if v_ms[-1].group(2) else None
+        # Only classify as SD-only when the error keyword sits in the edit subject before the operator (outside parens)
+        subj_clean = re.sub(r"\([^)]*\)|（[^）]*）", " ", seg[:op_start] if op_start is not None else seg)
+        is_err_only = bool(o_e is None and n_e is None and n_v is not None and _ERR_KW_RE.search(subj_clean))
+        return {
+            "text": seg.strip(),
+            "offset": off,
+            "old_val": o_v,
+            "new_val": n_v,
+            "old_err": o_e,
+            "new_err": n_e,
+            "is_err_only": is_err_only,
+        }
+
+    raw_parts = [
+        p.strip()
+        for p in re.split(
+            r"(?:[;。]|(?:\s+\band\b\s+|[,，]\s*)(?=(?:and\s+)?(?:keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing)|leav(?:e|ing)|while\s+(?:keep|retain|preserv|leav)|保持|保留|维持))|[,，]\s*(?=[^,;，。\n]*(?:remain(?:s|ing)?|stay(?:s)?)\s+unchanged)|(?=\bwhile\s+(?:keep|retain|preserv|leav))|(?=(?:其余|其他|并保持|且保持)))",
+            er_str,
+            flags=re.IGNORECASE,
+        )
+        if p and p.strip()
+    ]
+    change_cue_re = re.compile(
+        rf"(?:(?:from|从|由)\s*{_NUM_SCI_PAT}|{_NUM_SCI_PAT}\s*(?:->|→|=>)|\bto\s+{_NUM_SCI_PAT}|改为|修改为|更新为|调整为|设为|变为|改成|换成|{_ERR_KW_RE.pattern})",
+        re.IGNORECASE,
+    )
+    and_split_re = re.compile(
+        rf"(?:,?\s+\band\b\s+|，\s*(?:并|且)?\s*|以及\s*)(?=[^;。\n]*(?:(?:from|从|由)\s*{_NUM_SCI_PAT}|{_NUM_SCI_PAT}\s*(?:->|→|=>)|\bto\s+{_NUM_SCI_PAT}|改为|修改为|更新为|调整为|设为|变为|改成|换成|{_ERR_KW_RE.pattern}))",
+        re.IGNORECASE,
+    )
+
+    def _split_commas(seg: str) -> list[str]:
+        out_segs: list[str] = []
+        cur = seg
+        while True:
+            hit = None
+            for cm in re.finditer(r"[,，]\s*", cur):
+                lhs, rhs = cur[: cm.start()], cur[cm.end() :]
+                if re.search(r"\d", lhs) and change_cue_re.search(rhs):
+                    hit = cm
+                    break
+            if hit is None:
+                if cur.strip():
+                    out_segs.append(cur.strip())
+                break
+            if cur[: hit.start()].strip():
+                out_segs.append(cur[: hit.start()].strip())
+            cur = cur[hit.end() :]
+        return out_segs
+
+    edit_specs: list[dict[str, Any]] = []
+    search_cursor = 0
+    for part in raw_parts:
+        is_prot = bool(
+            re.search(
+                r"(?:remain(?:s|ing)?|stay(?:s)?)\s+(?:unchanged|intact|constant|fixed|as[- ]?is|same|unmodified)"
+                r"|(?:keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing)|leav(?:e|ing)|保持|保留|维持|其余|其他).*(?:unchanged|intact|constant|fixed|as[- ]?is|same|unmodified|不变|原样|一致|相同|原值)",
+                part,
+                re.IGNORECASE,
+            )
+        )
+        if is_prot:
+            continue
+        sub_segs: list[str] = []
+        for a_seg in and_split_re.split(part):
+            if a_seg and a_seg.strip():
+                sub_segs.extend(_split_commas(a_seg.strip()))
+        for ss in sub_segs:
+            pos = er_str.find(ss, search_cursor)
+            if pos < 0:
+                pos = max(0, er_str.find(ss))
+            else:
+                search_cursor = pos + len(ss)
+            sp = _extract_spec(ss, pos)
+            if sp["new_val"] is not None:
+                edit_specs.append(sp)
+    return keep_spans, edit_specs
+
+
 def resolve_data_edit_request(
     workorder: dict[str, Any],
     bound_panels: list[BoundPanel],
 ) -> dict[str, Any]:
-    """Resolve exact table, row key (longest-first boundary match), value column, and requested new value.
+    """Resolve exact table, row key(s) (longest-first boundary match), column, new value, and optional paired SD.
 
-    Never lets a short row key (e.g. 'M') match inside a longer key ('M/30N'), and handles both
-    English and Chinese workorders plus explicit dict edit requests.
+    Supports single-cell, paired value+SD, SD-only, and multi-cell requests (both dict and EN/CN prose),
+    while still rejecting genuinely ambiguous multi-row requests referencing multiple keys for one value.
     """
     raw_er = workorder.get("edit_request")
     if not raw_er or not bound_panels:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
+        }
 
     bp0 = bound_panels[0]
     x_col0 = _resolve_col_selector(bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else ""), bp0.table)
     y_cols0 = [_resolve_col_selector(c.strip(), bp0.table) for c in (bp0.panel.spec.y or bp0.data_spec.value).split(",") if c.strip()]
     row_keys = [rw.get(x_col0, "").strip() for rw in bp0.table.rows if rw.get(x_col0, "").strip()]
+    err_spec0 = bp0.panel.spec.err or bp0.data_spec.err
+    err_cols0 = [_resolve_col_selector(c.strip(), bp0.table) for c in err_spec0.split(",") if c.strip()] if err_spec0 else []
 
-    # Structured dict form
-    if isinstance(raw_er, dict):
-        er_row = raw_er.get("row") or raw_er.get("row_key") or raw_er.get("catalyst") or raw_er.get("key") or raw_er.get("sample")
-        er_col = raw_er.get("column") or raw_er.get("col") or raw_er.get("field")
-        er_new: Optional[float] = None
+    def _paired_err_col(col_name: Optional[str]) -> str:
+        if col_name and col_name in y_cols0:
+            idx_c = y_cols0.index(col_name)
+            if idx_c < len(err_cols0) and err_cols0[idx_c]:
+                return err_cols0[idx_c]
+        if err_cols0:
+            return err_cols0[0]
+        # Fallback: locate a table error column matching col_name or sole error column
+        err_cands = [c for c in bp0.table.columns if c and c != x_col0 and _ERR_COL_HINT_RE.search(c)]
+        if len(err_cands) == 1:
+            return err_cands[0]
+        if col_name and err_cands:
+            for ec in err_cands:
+                if check_paired_error_column(col_name, ec, bp0.table) is None:
+                    return ec
+        return ""
+
+    def _resolve_dict_item(item_d: dict[str, Any]) -> tuple[Optional[dict[str, Any]], str]:
+        er_row = next(
+            (item_d[k] for k in ("row", "row_key", "catalyst", "key", "sample") if item_d.get(k) is not None and str(item_d[k]).strip() != ""),
+            None,
+        )
+        if er_row is None:
+            return None, ""
+        er_col = item_d.get("column") or item_d.get("col") or item_d.get("field")
+        er_err_col = item_d.get("error_column") or item_d.get("err_col")
+        er_new_d: Optional[float] = None
         for k_v in ("new_value", "after", "value", "updated_value", "to"):
-            if raw_er.get(k_v) is not None:
-                fv = _parse_float(str(raw_er[k_v]))
+            if item_d.get(k_v) is not None:
+                fv = _parse_float(str(item_d[k_v]))
                 if fv is not None:
-                    er_new = fv
+                    er_new_d = fv
                     break
-        if er_row is not None:
-            rk_s = str(er_row).strip()
-            if rk_s not in row_keys:
-                return {
-                    "has_request": True, "row_key": rk_s, "col_name": str(er_col) if er_col else (y_cols0[0] if y_cols0 else None),
-                    "new_value": er_new, "error": f"requested row_key {rk_s!r} not found in table keys {row_keys}",
-                }
+        er_new_e: Optional[float] = None
+        for k_e in ("new_error", "err_new", "sd_new", "error_after", "new_sd", "sd", "error"):
+            if item_d.get(k_e) is not None:
+                fv = _parse_float(str(item_d[k_e]))
+                if fv is not None:
+                    er_new_e = fv
+                    break
+        rk_s = str(er_row).strip()
+        canon_rk: Optional[str] = rk_s if rk_s in row_keys else None
+        if canon_rk is None:
+            num_hits = [k for k in row_keys if _num_keys_equal(k, rk_s)]
+            if len(num_hits) == 1:
+                canon_rk = num_hits[0]
+        col_res = _resolve_col_selector(str(er_col), bp0.table) if er_col else (y_cols0[0] if y_cols0 else None)
+        ec_res = _resolve_col_selector(str(er_err_col), bp0.table) if er_err_col else _paired_err_col(col_res)
+        if canon_rk is None:
             return {
-                "has_request": True, "row_key": rk_s,
-                "col_name": _resolve_col_selector(str(er_col), bp0.table) if er_col else (y_cols0[0] if y_cols0 else None),
-                "new_value": er_new, "error": "",
+                "row_key": rk_s, "col_name": col_res, "err_col": ec_res,
+                "new_value": er_new_d, "new_error": er_new_e,
+            }, f"requested row_key {rk_s!r} not found in table keys {row_keys}"
+        return {
+            "row_key": canon_rk, "col_name": col_res, "err_col": ec_res,
+            "new_value": er_new_d, "new_error": er_new_e,
+        }, ""
+
+    # Structured dict form (supports both `edits: [...]` multi-cell list and single-row dict + paired SD)
+    if isinstance(raw_er, dict):
+        if isinstance(raw_er.get("edits"), list) and raw_er["edits"]:
+            res_eds: list[dict[str, Any]] = []
+            first_err = ""
+            for sub_d in raw_er["edits"]:
+                if not isinstance(sub_d, dict):
+                    continue
+                merged_d = {k: v for k, v in raw_er.items() if k in ("column", "col", "field", "error_column", "err_col")}
+                merged_d.update(sub_d)
+                r_it, r_err = _resolve_dict_item(merged_d)
+                if r_it is not None:
+                    res_eds.append(r_it)
+                if r_err and not first_err:
+                    first_err = r_err
+            if res_eds:
+                e0 = res_eds[0]
+                return {
+                    "has_request": True, "row_key": e0["row_key"], "col_name": e0["col_name"],
+                    "new_value": e0["new_value"], "err_col": e0["err_col"], "new_error": e0["new_error"],
+                    "edits": res_eds, "error": first_err,
+                }
+        single_ed, single_err = _resolve_dict_item(raw_er)
+        if single_ed is not None:
+            return {
+                "has_request": True, "row_key": single_ed["row_key"], "col_name": single_ed["col_name"],
+                "new_value": single_ed["new_value"], "err_col": single_ed["err_col"], "new_error": single_ed["new_error"],
+                "edits": [single_ed], "error": single_err,
             }
         # Dict without explicit row key (e.g. schematic rename edit_request) -> check if it has description/text
         desc = " ".join(str(v) for v in raw_er.values() if isinstance(v, str))
         if not desc:
-            return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+            return {
+                "has_request": False, "row_key": None, "col_name": None,
+                "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
+            }
         er_str = desc
     elif isinstance(raw_er, str):
         er_str = raw_er.strip()
     else:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
+        }
 
-    # Longest-first boundary-safe matching so longer composite keys claim their span before short prefixes!
-    matched_spans: list[tuple[int, int, str]] = []
-    for kv in sorted(set(row_keys), key=lambda s: (-len(s), s)):
-        pat = re.compile(rf"(?<![A-Za-z0-9/_.\-]){re.escape(kv)}(?![A-Za-z0-9/_.\-])")
-        for m in pat.finditer(er_str):
-            s0, e0 = m.start(), m.end()
-            # Ignore if strictly contained inside an already-matched longer row key span
-            if any(ms <= s0 and e0 <= me for ms, me, _ in matched_spans):
+    val_col_names = [
+        c for c in bp0.table.columns
+        if c and c != x_col0 and not _ERR_COL_HINT_RE.search(c)
+    ]
+
+    def _is_non_key_numeric_context(s: str, start: int) -> bool:
+        prefix = s[max(0, start - 26) : start]
+        if re.search(r"(?:figure|fig\.?|panel|table|sheet|图|表|面板)\s*$", prefix, flags=re.I):
+            return True
+        if re.search(r"(?:\bfrom|\bto|由|从|改为|修改为|更新为|调整为|设为|变为|改成|换成|为|->|→|=>|±|\+/-|\+-)\s*$", prefix, flags=re.I):
+            return True
+        if re.search(r"\b(?:value|val|sd|se|sem|err(?:or)?)\s*=\s*$", prefix, flags=re.I):
+            return True
+        for vc in val_col_names:
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(vc)}\s*=\s*$", prefix, flags=re.I):
+                return True
+        return False
+
+    def _match_keys_in_text(txt: str) -> list[tuple[int, int, str]]:
+        spans: list[tuple[int, int, str]] = []
+        for kv in sorted(set(row_keys), key=lambda s: (-len(s), s)):
+            pat = re.compile(rf"(?<![A-Za-z0-9/_.\-]){re.escape(kv)}(?![A-Za-z0-9/_\-])(?!\.\d)")
+            for m in pat.finditer(txt):
+                s0, e0 = m.start(), m.end()
+                if _parse_float(kv) is not None and _is_non_key_numeric_context(txt, s0):
+                    continue
+                if any(ms <= s0 and e0 <= me for ms, me, _ in spans):
+                    continue
+                spans.append((s0, e0, kv))
+        numeric_rks = [kv for kv in row_keys if _parse_float(kv) is not None]
+        if numeric_rks:
+            num_pat = re.compile(rf"(?<![A-Za-z0-9/_.\-])({_NUM_SCI_PAT})(?![A-Za-z0-9/_\-])(?!\.\d)")
+            for m in num_pat.finditer(txt):
+                s0, e0 = m.start(), m.end()
+                if any(not (e0 <= ms or s0 >= me) for ms, me, _ in spans):
+                    continue
+                if _is_non_key_numeric_context(txt, s0):
+                    continue
+                tok = m.group(1)
+                for kv in numeric_rks:
+                    if _num_keys_equal(kv, tok):
+                        spans.append((s0, e0, kv))
+                        break
+        return sorted(spans, key=lambda t: t[0])
+
+    def _match_col_in_text(txt: str) -> Optional[str]:
+        for cname in sorted(bp0.table.columns, key=lambda s: (-len(s), s)):
+            if cname == x_col0 or _ERR_COL_HINT_RE.search(cname):
                 continue
-            matched_spans.append((s0, e0, kv))
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", txt, flags=re.IGNORECASE):
+                return cname
+        return None
 
+    keep_spans, edit_specs = _parse_data_edit_clauses(er_str)
+    matched_spans = _match_keys_in_text(er_str)
     matched_keys: list[str] = []
-    for _, _, kv in sorted(matched_spans, key=lambda t: t[0]):
+    for _, _, kv in matched_spans:
         if kv not in matched_keys:
             matched_keys.append(kv)
 
-    # Parse requested new numeric value across both English and Chinese edit verbs
-    er_new = None
-    val_matches = list(
-        re.finditer(
-            r"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|to|->|→|=>|=)\s*(-?\d+(?:\.\d+)?)",
-            er_str,
-            flags=re.IGNORECASE,
-        )
-    )
-    if val_matches:
-        er_new = _parse_float(val_matches[-1].group(1))
-
-    # Optional explicit column mention (longest-first boundary match)
-    er_col: Optional[str] = None
-    for cname in sorted(bp0.table.columns, key=lambda s: (-len(s), s)):
-        if cname == x_col0 or _ERR_COL_HINT_RE.search(cname):
+    # Identify explicitly protected ("keep unchanged") keys
+    keep_keys: set[str] = set()
+    for s0, e0, kv in matched_spans:
+        if any(ks <= s0 and e0 <= ke for ks, ke in keep_spans):
+            keep_keys.add(kv)
             continue
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", er_str):
-            er_col = cname
-            break
-    if er_col is None and y_cols0:
-        er_col = y_cols0[0]
+        raw_after = er_str[e0 : min(len(er_str), e0 + 22)]
+        after_clause = re.split(r"[,;，；。.]|\b(?:while|whereas|and|but)\b|而|同时", raw_after, maxsplit=1, flags=re.I)[0]
+        raw_before = er_str[max(0, s0 - 18) : s0]
+        before_clause = re.split(r"[,;，；。.]|\b(?:to|from)\b|改为|更新为", raw_before, flags=re.I)[-1]
+        if re.search(r"(?:保持|不变|unchanged|remains)", after_clause, re.IGNORECASE) or re.search(
+            r"(?:保持|keep(?:ing)?|retain(?:ing)?)", before_clause, re.IGNORECASE
+        ):
+            keep_keys.add(kv)
 
-    # Check if this string is actually a data-edit request
+    er_col = _match_col_in_text(er_str) or (y_cols0[0] if y_cols0 else None)
+
+    # Multi-clause / paired-SD resolution ("Update Cu val to 50 and SD to 3.5" OR "Change Cu to 50 and Ag to 10")
+    if len(edit_specs) >= 2:
+        multi_edits: list[dict[str, Any]] = []
+        unresolved_sub: list[str] = []
+        ambiguous_sub: list[str] = []
+        for sp in edit_specs:
+            stxt = sp["text"]
+            sub_keys: list[str] = []
+            for _, _, kv in _match_keys_in_text(stxt):
+                if kv not in keep_keys and kv not in sub_keys:
+                    sub_keys.append(kv)
+            col_sub = _match_col_in_text(stxt) or er_col
+            if sp.get("is_err_only") and not sub_keys and multi_edits:
+                prev_ed = multi_edits[-1]
+                ec_p = prev_ed.get("err_col") or _paired_err_col(prev_ed.get("col_name"))
+                if not ec_p:
+                    unresolved_sub.append(f"no paired error column for {prev_ed['row_key']}")
+                    continue
+                prev_ed["err_col"] = ec_p
+                prev_ed["new_error"] = sp["new_val"]
+                continue
+            if len(sub_keys) == 1:
+                rk_sub = sub_keys[0]
+                ec_sub = _paired_err_col(col_sub)
+                existing_me = next((m for m in multi_edits if m["row_key"] == rk_sub and m["col_name"] == col_sub), None)
+                if sp.get("is_err_only"):
+                    if not ec_sub:
+                        unresolved_sub.append(f"no paired error column for {rk_sub}")
+                        continue
+                    # Merge onto any existing edit for same (row_key, col_name)
+                    if existing_me is not None:
+                        existing_me["err_col"] = ec_sub
+                        existing_me["new_error"] = sp["new_val"]
+                    else:
+                        multi_edits.append({
+                            "row_key": rk_sub, "col_name": col_sub, "err_col": ec_sub,
+                            "new_value": None, "new_error": sp["new_val"],
+                        })
+                else:
+                    if existing_me is not None:
+                        existing_me["new_value"] = sp["new_val"]
+                        if sp["new_err"] is not None:
+                            existing_me["err_col"] = ec_sub
+                            existing_me["new_error"] = sp["new_err"]
+                    else:
+                        multi_edits.append({
+                            "row_key": rk_sub, "col_name": col_sub, "err_col": ec_sub,
+                            "new_value": sp["new_val"], "new_error": sp["new_err"],
+                        })
+            elif len(sub_keys) > 1:
+                ambiguous_sub.append(f"{stxt!r} matched {sub_keys}")
+            else:
+                unresolved_sub.append(stxt)
+
+        if unresolved_sub or ambiguous_sub:
+            err_bits = (
+                ([f"unresolved sub-clause(s): {unresolved_sub}"] if unresolved_sub else [])
+                + ([f"ambiguous sub-clause(s): {ambiguous_sub}"] if ambiguous_sub else [])
+            )
+            return {
+                "has_request": True, "row_key": None, "col_name": er_col,
+                "new_value": edit_specs[0]["new_val"], "err_col": "", "new_error": None,
+                "edits": [], "error": "; ".join(err_bits),
+            }
+        if multi_edits:
+            e0 = multi_edits[0]
+            return {
+                "has_request": True, "row_key": e0["row_key"], "col_name": e0["col_name"],
+                "new_value": e0["new_value"], "err_col": e0["err_col"], "new_error": e0["new_error"],
+                "edits": multi_edits, "error": "",
+            }
+
+    # Single-clause path (supports single-cell, "20 +/- 1.2 -> 50 +/- 3.5", and SD-only "Update Cu SD to 3.5")
+    er_new: Optional[float] = None
+    er_new_err: Optional[float] = None
+    is_err_only_single = False
+    if edit_specs:
+        sp0 = edit_specs[0]
+        if sp0.get("is_err_only"):
+            is_err_only_single = True
+            er_new_err = sp0["new_val"]
+        else:
+            er_new = sp0["new_val"]
+            er_new_err = sp0["new_err"]
+    else:
+        _NUM_VAL = rf"({_NUM_SCI_PAT})"
+        val_matches = list(
+            re.finditer(
+                rf"(?:改为|修改为|更新为|调整为|设为|变为|改成|换成|\bto\b|->|→|=>)\s*{_NUM_VAL}",
+                er_str,
+                flags=re.IGNORECASE,
+            )
+        )
+        if not val_matches:
+            val_eq_pats = [r"\b(?:value|val)\s*=\s*" + _NUM_VAL] + [
+                rf"(?<![A-Za-z0-9_]){re.escape(vc)}\s*=\s*{_NUM_VAL}" for vc in val_col_names
+            ]
+            for vp in val_eq_pats:
+                ms_v = list(re.finditer(vp, er_str, flags=re.IGNORECASE))
+                if ms_v:
+                    val_matches = ms_v
+                    break
+        if not val_matches:
+            val_matches = list(re.finditer(rf"=\s*{_NUM_VAL}", er_str, flags=re.IGNORECASE))
+        if val_matches:
+            er_new = _parse_float(val_matches[-1].group(1))
+
     is_data_edit_str = bool(
         matched_keys
         or er_new is not None
+        or er_new_err is not None
         or re.search(r"(?:value|cell|row|bar|ratio|table|propagat|改为|更新为|比值|数据|表格)", er_str, re.IGNORECASE)
     )
     if not is_data_edit_str:
-        return {"has_request": False, "row_key": None, "col_name": None, "new_value": None, "error": ""}
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
+        }
 
     if len(matched_keys) > 1:
-        # Check whether one key is explicitly the edited target (immediately before/near the edit verb or value)
-        # while another is mentioned as "keep X unchanged / 纯X保持..."
-        keep_keys: set[str] = set()
-        for s0, e0, kv in matched_spans:
-            after_ctx = er_str[e0 : min(len(er_str), e0 + 18)]
-            before_ctx = er_str[max(0, s0 - 16) : s0]
-            if re.search(r"(?:保持|不变|unchanged|keep|retain|remains)", after_ctx + " " + before_ctx, re.IGNORECASE):
-                keep_keys.add(kv)
         edit_cands = [k for k in matched_keys if k not in keep_keys]
         if len(edit_cands) == 1:
             matched_keys = edit_cands
         else:
             return {
-                "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
+                "has_request": True, "row_key": None, "col_name": er_col,
+                "new_value": er_new, "err_col": "", "new_error": er_new_err, "edits": [],
                 "error": f"ambiguous data edit_request matches multiple row keys: {matched_keys}",
             }
 
     if not matched_keys:
         return {
-            "has_request": True, "row_key": None, "col_name": er_col, "new_value": er_new,
+            "has_request": True, "row_key": None, "col_name": er_col,
+            "new_value": er_new, "err_col": "", "new_error": er_new_err, "edits": [],
             "error": f"data edit_request {er_str!r} did not resolve to any exact row key in {row_keys}",
         }
 
+    ec_single = _paired_err_col(er_col)
+    if is_err_only_single and not ec_single:
+        return {
+            "has_request": True, "row_key": matched_keys[0], "col_name": er_col,
+            "new_value": None, "err_col": "", "new_error": er_new_err, "edits": [],
+            "error": f"error-bar edit requested for {matched_keys[0]!r} but no paired error column exists",
+        }
+    single_obj = {
+        "row_key": matched_keys[0],
+        "col_name": er_col,
+        "err_col": ec_single,
+        "new_value": er_new,
+        "new_error": er_new_err,
+    }
     return {
         "has_request": True,
         "row_key": matched_keys[0],
         "col_name": er_col,
         "new_value": er_new,
+        "err_col": ec_single,
+        "new_error": er_new_err,
+        "edits": [single_obj],
         "error": "",
     }
 
@@ -1803,7 +2649,8 @@ def verify_data_svg(
                     continue
                 ev_f: Optional[float] = None
                 if s_idx < len(err_cols):
-                    ev_f = _parse_float(row.get(err_cols[s_idx], ""))
+                    ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
+                    ev_f = abs(ev_raw) if ev_raw is not None else None
                     if ev_f is not None and ev_f > 0:
                         expected_err_n += 1
                 obs_v = geo_vals.get((letter, k, yc))
@@ -1936,7 +2783,7 @@ def audit_svg_panels_on_disk(
         exp_err = int(pel.attrib.get("data-expected-err-bars", "0") or 0)
         exp_leg = int(pel.attrib.get("data-expected-legend", "0") or 0)
         if exp_err == 0:
-            exp_err = sum(1 for m in marks if (_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
+            exp_err = sum(1 for m in marks if abs(_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
         if not marks:
             dt2_err.append(f"{pid}: 0 plotted marks in saved SVG")
             dt4_err.append(f"{pid}: 0 plotted marks in saved SVG")
@@ -1956,7 +2803,8 @@ def audit_svg_panels_on_disk(
             k = me.attrib.get("data-key", "")
             c = me.attrib.get("data-col", "")
             dv = _parse_float(me.attrib.get("data-value", ""))
-            de = _parse_float(me.attrib.get("data-err", ""))
+            de_raw = _parse_float(me.attrib.get("data-err", ""))
+            de = abs(de_raw) if de_raw is not None else None
             gv = geo_vals.get((letter, k, c))
             if dv is not None and gv is not None and abs(gv - dv) > tol:
                 dt4_err.append(f"{pid}: mark ({k}, {c}) geom={gv:.3f} != data-value={dv:.3f}")
@@ -1996,7 +2844,8 @@ def audit_svg_panels_on_disk(
                     if gv is None or abs(gv - tv) > tol:
                         dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={gv} != table cell {tv}")
                     if si < len(err_cols) and err_cols[si] and y_min is not None and y_max is not None:
-                        te = _parse_float(rw.get(err_cols[si], ""))
+                        te_raw = _parse_float(rw.get(err_cols[si], ""))
+                        te = abs(te_raw) if te_raw is not None else None
                         if te is not None and te > 0:
                             ep = err_eps.get((letter, k, yc))
                             exp_hi = min(y_max, tv + te)
@@ -2037,9 +2886,11 @@ def run_propagation_proof(
     row_key: Optional[str] = None,
     col_name: Optional[str] = None,
     new_value: Optional[float] = None,
+    new_error: Optional[float] = None,
+    edits: Optional[list[dict[str, Any]]] = None,
     error_reason: str = "",
 ) -> dict[str, Any]:
-    """Prove DT5: changing one table cell updates ONLY that mark & its error-bar endpoints accurately."""
+    """Prove DT5: changing one or more target cells (and optional paired SD) updates ONLY those marks & error bars."""
     if error_reason:
         return {
             "id": "DT5",
@@ -2061,54 +2912,116 @@ def run_propagation_proof(
             "verdict": "not_run" if not base_bound else "fail",
         }
 
+    req_edits: list[dict[str, Any]] = [dict(e) for e in (edits or []) if isinstance(e, dict)]
+    if not req_edits:
+        req_edits = [{
+            "data_id": data_id,
+            "row_key": row_key,
+            "col_name": col_name,
+            "new_value": new_value,
+            "new_error": new_error,
+        }]
+
     target_bp = next((b for b in base_bound if data_id is None or b.data_spec.id == data_id), base_bound[0])
     x_col = _resolve_col_selector(target_bp.panel.spec.x or target_bp.data_spec.key or target_bp.table.columns[0], target_bp.table)
     y_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in (target_bp.panel.spec.y or target_bp.data_spec.value).split(",") if c.strip()]
-    use_col = _resolve_col_selector(col_name, target_bp.table) if col_name else y_cols[0]
     err_spec = target_bp.panel.spec.err or target_bp.data_spec.err
     err_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
-    use_err_col = err_cols[y_cols.index(use_col)] if (use_col in y_cols and y_cols.index(use_col) < len(err_cols)) else ""
 
-    # Pick target row: NEVER silently fall back to row 0 when an explicit row_key was requested!
-    target_row_idx = None
-    if row_key is not None:
-        for idx_r, row in enumerate(target_bp.table.rows):
-            if row.get(x_col, "").strip() == str(row_key).strip():
-                target_row_idx = idx_r
-                break
-        if target_row_idx is None:
-            avail = [r.get(x_col, "") for r in target_bp.table.rows]
+    mut_table = copy.deepcopy(target_bp.table)
+    resolved_targets: list[dict[str, Any]] = []
+    targets_by_cell: dict[tuple[int, str], dict[str, Any]] = {}
+    for req_e in req_edits:
+        e_rk = req_e.get("row_key")
+        e_cn = req_e.get("col_name")
+        e_nv = req_e.get("new_value")
+        e_ne = req_e.get("new_error")
+        e_ec_req = req_e.get("err_col")
+        use_col = _resolve_col_selector(str(e_cn), target_bp.table) if e_cn else y_cols[0]
+        if e_ec_req:
+            use_err_col = _resolve_col_selector(str(e_ec_req), target_bp.table)
+        else:
+            use_err_col = err_cols[y_cols.index(use_col)] if (use_col in y_cols and y_cols.index(use_col) < len(err_cols)) else ""
+
+        target_row_idx = None
+        if e_rk is not None:
+            for idx_r, row in enumerate(target_bp.table.rows):
+                if row.get(x_col, "").strip() == str(e_rk).strip():
+                    target_row_idx = idx_r
+                    break
+            if target_row_idx is None:
+                for idx_r, row in enumerate(target_bp.table.rows):
+                    if _num_keys_equal(row.get(x_col, ""), str(e_rk)):
+                        target_row_idx = idx_r
+                        break
+            if target_row_idx is None:
+                avail = [r.get(x_col, "") for r in target_bp.table.rows]
+                return {
+                    "id": "DT5",
+                    "target": "single-cell data change propagation",
+                    "method": "copy_mutate_rebuild_geom_diff",
+                    "expected": f"exact row {e_rk!r} present in table",
+                    "observed": f"requested row_key {e_rk!r} not found in table keys {avail}",
+                    "verdict": "fail",
+                }
+        else:
+            target_row_idx = 0
+
+        use_key = target_bp.table.rows[target_row_idx].get(x_col, "")
+        old_val = _parse_float(target_bp.table.rows[target_row_idx].get(use_col, ""))
+        if old_val is None:
             return {
                 "id": "DT5",
                 "target": "single-cell data change propagation",
                 "method": "copy_mutate_rebuild_geom_diff",
-                "expected": f"exact row {row_key!r} present in table",
-                "observed": f"requested row_key {row_key!r} not found in table keys {avail}",
+                "expected": "numeric target cell",
+                "observed": f"cell ({use_key}, {use_col}) is non-numeric",
                 "verdict": "fail",
             }
-    else:
-        target_row_idx = 0
+        old_err = _parse_float(target_bp.table.rows[target_row_idx].get(use_err_col, "")) if use_err_col else None
+        use_new_err = abs(float(e_ne)) if (e_ne is not None and use_err_col) else None
+        cell_k = (target_row_idx, use_col)
+        prev_rt = targets_by_cell.get(cell_k)
+        if prev_rt is not None:
+            if e_nv is not None:
+                prev_rt["after_value"] = float(e_nv)
+                mut_table.rows[target_row_idx][use_col] = str(float(e_nv))
+            if use_new_err is not None and use_err_col:
+                prev_rt["error_column"] = use_err_col
+                prev_rt["before_error"] = old_err if prev_rt["before_error"] is None else prev_rt["before_error"]
+                prev_rt["after_error"] = use_new_err
+                prev_rt["err_mutated"] = True
+                mut_table.rows[target_row_idx][use_err_col] = str(use_new_err)
+            continue
 
-    use_key = target_bp.table.rows[target_row_idx].get(x_col, "")
-    old_val = _parse_float(target_bp.table.rows[target_row_idx].get(use_col, ""))
-    if old_val is None:
-        return {
-            "id": "DT5",
-            "target": "single-cell data change propagation",
-            "method": "copy_mutate_rebuild_geom_diff",
-            "expected": "numeric target cell",
-            "observed": f"cell ({use_key}, {use_col}) is non-numeric",
-            "verdict": "fail",
+        if e_nv is not None:
+            use_new = float(e_nv)
+        elif e_ne is not None and use_err_col:
+            use_new = old_val
+        else:
+            use_new = round(old_val * 1.15 + 0.25, 2)
+
+        mut_table.rows[target_row_idx][use_col] = str(use_new)
+        if use_new_err is not None and use_err_col:
+            mut_table.rows[target_row_idx][use_err_col] = str(use_new_err)
+        rt_entry = {
+            "row_idx": target_row_idx,
+            "row_key": use_key,
+            "column": use_col,
+            "error_column": use_err_col,
+            "before_value": old_val,
+            "after_value": use_new,
+            "before_error": old_err,
+            "after_error": use_new_err if use_new_err is not None else old_err,
+            "err_mutated": use_new_err is not None,
         }
+        resolved_targets.append(rt_entry)
+        targets_by_cell[cell_k] = rt_entry
 
-    use_new = float(new_value) if new_value is not None else round(old_val * 1.15 + 0.25, 2)
     svg_before = render_svg(layout_base, extra_panel_svgs=base_svgs)
     geo_before = extract_geometry_values(svg_before, panel_letter=target_bp.panel.letter)
     err_before = extract_error_bar_endpoints(svg_before, panel_letter=target_bp.panel.letter)
 
-    # Mutate ONE cell on an isolated copy of the table (preserving its paired error column cell)
-    mut_table = copy.deepcopy(target_bp.table)
-    mut_table.rows[target_row_idx][use_col] = str(use_new)
     mut_svgs, mut_bound, mut_errs = build_data_panels(
         layout_base,
         input_dir=input_dir,
@@ -2129,64 +3042,114 @@ def run_propagation_proof(
     geo_after = extract_geometry_values(svg_after, panel_letter=target_bp.panel.letter)
     err_after = extract_error_bar_endpoints(svg_after, panel_letter=target_bp.panel.letter)
 
-    target_k = (target_bp.panel.letter, use_key, use_col)
-    v_before = geo_before.get(target_k)
-    v_after = geo_after.get(target_k)
-    tol = max(0.03, 0.015 * abs(use_new - old_val))
+    mut_bp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
+    y_span_max = max(abs(target_bp.y_max - target_bp.y_min), abs(mut_bp.y_max - mut_bp.y_min), 1.0)
+    drift_tol = max(0.03, 0.005 * y_span_max)
     problems: list[str] = []
+    target_keys: set[tuple[str, str, str]] = set()
 
-    if v_after is None or abs(v_after - use_new) > tol:
-        problems.append(f"target {target_k} geom={v_after} != expected {use_new}")
-    if v_before is not None and v_after is not None and abs(v_after - v_before) < 1e-3:
-        problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
+    for rt in resolved_targets:
+        use_key = rt["row_key"]
+        use_col = rt["column"]
+        use_err_col = rt["error_column"]
+        old_val = rt["before_value"]
+        use_new = rt["after_value"]
+        target_k = (target_bp.panel.letter, use_key, use_col)
+        target_keys.add(target_k)
+        v_before = geo_before.get(target_k)
+        v_after = geo_after.get(target_k)
+        rt["v_before"] = v_before
+        rt["v_after"] = v_after
+        tol = max(drift_tol, 0.015 * abs(use_new - old_val))
+        if v_after is None or abs(v_after - use_new) > tol:
+            problems.append(f"target {target_k} geom={v_after} != expected {use_new}")
+        val_delta = abs(use_new - old_val)
+        if val_delta > 1e-9:
+            move_eps = min(1e-3, 0.1 * val_delta)
+            if v_before is not None and v_after is not None and abs(v_after - v_before) < move_eps:
+                problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
+        elif rt["err_mutated"]:
+            ep_b = err_before.get(target_k)
+            ep_a = err_after.get(target_k)
+            b_err = rt.get("before_error")
+            a_err = rt.get("after_error")
+            err_delta = abs(float(a_err) - float(b_err)) if (b_err is not None and a_err is not None) else 0.0
+            err_eps = min(1e-3, 0.1 * err_delta) if err_delta > 1e-12 else 1e-3
+            if ep_b is not None and ep_a is not None and err_delta > 1e-12 and abs(ep_a[0] - ep_b[0]) < err_eps and abs(ep_a[1] - ep_b[1]) < err_eps:
+                problems.append(f"target error bar {target_k} did not move ({ep_b} -> {ep_a})")
 
-    # Check target error-bar endpoints shifted cleanly to (new_value +/- ev) when error column exists
-    if use_err_col:
-        ev_target = _parse_float(mut_table.rows[target_row_idx].get(use_err_col, ""))
-        if ev_target is not None and ev_target > 0:
-            ep_after = err_after.get(target_k)
-            mut_bp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
-            exp_hi = min(mut_bp.y_max, use_new + ev_target)
-            exp_lo = max(mut_bp.y_min, use_new - ev_target)
-            if ep_after is None or abs(ep_after[0] - exp_hi) > tol or abs(ep_after[1] - exp_lo) > tol:
-                problems.append(f"target error-bar endpoints={ep_after} != expected=({exp_lo:.3f},{exp_hi:.3f})")
+        if use_err_col:
+            ev_raw = _parse_float(mut_table.rows[rt["row_idx"]].get(use_err_col, ""))
+            ev_target = abs(ev_raw) if ev_raw is not None else None
+            if ev_target is not None and ev_target > 0:
+                ep_after = err_after.get(target_k)
+                exp_hi = min(mut_bp.y_max, use_new + ev_target)
+                exp_lo = max(mut_bp.y_min, use_new - ev_target)
+                if ep_after is None or abs(ep_after[0] - exp_hi) > tol or abs(ep_after[1] - exp_lo) > tol:
+                    problems.append(f"target error-bar endpoints={ep_after} != expected=({exp_lo:.3f},{exp_hi:.3f})")
 
     unchanged_count = 0
     for k, orig_v in geo_before.items():
-        if k == target_k:
+        if k in target_keys:
             continue
         new_v = geo_after.get(k)
-        if new_v is None or abs(new_v - orig_v) > 0.03:
+        if new_v is None or abs(new_v - orig_v) > drift_tol:
             problems.append(f"non-target {k} drifted ({orig_v:.3f} -> {new_v})")
         else:
             unchanged_count += 1
         if k in err_before:
             ep0 = err_before[k]
             ep1 = err_after.get(k)
-            if ep1 is None or abs(ep1[0] - ep0[0]) > 0.03 or abs(ep1[1] - ep0[1]) > 0.03:
+            if ep1 is None or abs(ep1[0] - ep0[0]) > drift_tol or abs(ep1[1] - ep0[1]) > drift_tol:
                 problems.append(f"non-target error-bar {k} drifted ({ep0} -> {ep1})")
 
-    # Also verify DT1-DT4 (including paired error column & error-bar endpoints) still pass on mutated SVG
     dt_after = verify_data_svg(svg_after, mut_bound)
     for c in dt_after:
         if c["verdict"] == "fail":
             problems.append(f"post-edit {c['id']} failed: {c['observed']}")
 
+    rt0 = resolved_targets[0]
+    exp_parts = [
+        f"{rt['row_key']}.{rt['column']}: {rt['before_value']} -> {rt['after_value']}"
+        + (f" (err {rt['before_error']}->{rt['after_error']})" if rt["err_mutated"] else "")
+        for rt in resolved_targets
+    ]
+    obs_parts = [
+        f"{rt['row_key']}.{rt['column']} geom {rt['v_before']:.2f}->{rt['v_after']:.2f}"
+        + (f" err={rt['after_error']}" if rt["err_mutated"] else "")
+        for rt in resolved_targets
+        if rt.get("v_before") is not None and rt.get("v_after") is not None
+    ]
+    edits_public = [
+        {
+            "row_key": rt["row_key"],
+            "column": rt["column"],
+            "error_column": rt["error_column"],
+            "before_value": rt["before_value"],
+            "after_value": rt["after_value"],
+            "before_error": rt["before_error"],
+            "after_error": rt["after_error"],
+        }
+        for rt in resolved_targets
+    ]
     return {
         "id": "DT5",
         "target": "single-cell data change propagation",
         "method": "copy_mutate_rebuild_geom_diff",
-        "expected": f"{use_key}.{use_col}: {old_val} -> {use_new}; {unchanged_count} others unchanged",
+        "expected": "; ".join(exp_parts) + f"; {unchanged_count} others unchanged",
         "observed": (
-            f"{use_key}.{use_col} geom {v_before:.2f}->{v_after:.2f}; {unchanged_count} other marks & error bars unchanged"
-            if not problems and v_before is not None and v_after is not None
+            "; ".join(obs_parts) + f"; {unchanged_count} other marks & error bars unchanged"
+            if not problems and len(obs_parts) == len(resolved_targets)
             else "; ".join(problems)
         ),
         "verdict": "pass" if not problems else "fail",
-        "row_key": use_key,
-        "column": use_col,
-        "error_column": use_err_col,
-        "before_value": old_val,
-        "after_value": use_new,
+        "row_key": rt0["row_key"],
+        "column": rt0["column"],
+        "error_column": rt0["error_column"],
+        "before_value": rt0["before_value"],
+        "after_value": rt0["after_value"],
+        "before_error": rt0["before_error"],
+        "after_error": rt0["after_error"],
+        "edits": edits_public,
         "svg_after": svg_after,
     }

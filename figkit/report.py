@@ -111,8 +111,10 @@ def evaluate_completeness_checks(
         if any(k in req_l for k in ("data-change propagation", "propagation verification", "updated value")):
             prop_ok = bool(
                 isinstance(edit_record, dict)
-                and edit_record.get("mode") == "data_cell_propagation_proof"
-                and edit_record.get("verdict") == "pass"
+                and (
+                    (edit_record.get("mode") == "data_cell_propagation_proof" and edit_record.get("verdict") == "pass")
+                    or (isinstance(edit_record.get("data_propagation"), dict) and edit_record["data_propagation"].get("verdict") == "pass")
+                )
             )
             if not prop_ok:
                 uncovered.append(f"{req[:48]} [DT5 propagation not passed]")
@@ -446,12 +448,15 @@ def evaluate_contract_checks(
         "verdict": "pass" if not missing_fields else "fail",
     }
 
-    # CT2: referenced output paths exist on disk
+    # CT2: referenced output paths exist on disk (supports schema-coerced string/dict shapes)
     missing_files: list[str] = []
     es = result_obj.get("editable_source")
-    if isinstance(es, dict) and es.get("path"):
-        if not Path(str(es["path"])).is_file():
-            missing_files.append(str(es["path"]))
+    es_path = (
+        str(es["path"]) if isinstance(es, dict) and es.get("path")
+        else (es.strip() if isinstance(es, str) and es.strip() else "")
+    )
+    if es_path and not Path(es_path).is_file():
+        missing_files.append(es_path)
     ea = result_obj.get("export_artifact")
     if isinstance(ea, dict):
         if ea.get("path") and not Path(str(ea["path"])).is_file():
@@ -462,6 +467,9 @@ def evaluate_contract_checks(
                 if isinstance(info, dict) and info.get("ok") and info.get("path"):
                     if not Path(str(info["path"])).is_file():
                         missing_files.append(str(info["path"]))
+    elif isinstance(ea, str) and ea.strip():
+        if not Path(ea.strip()).is_file():
+            missing_files.append(ea.strip())
     # Also verify any custom contract filenames declared via output_contract or workorder
     for key, _, dest in resolve_contract_file_targets(contract, out_dir):
         if not dest.is_file() or dest.stat().st_size == 0:
@@ -473,10 +481,18 @@ def evaluate_contract_checks(
         "verdict": "pass" if not missing_files else "fail",
     }
 
-    # CT3: status consistent with check verdicts and deliverables
-    checks_in = [c for c in (result_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
-    has_fig = bool(isinstance(es, dict) and es.get("path") and Path(str(es["path"])).is_file())
-    run_fails = ((result_obj.get("exceptions") or {}).get("run_failure") or [])
+    # CT3: status consistent with check verdicts and deliverables (handles schema-coerced shapes/case)
+    cc_raw = result_obj.get("compliance_checks")
+    cc_items = cc_raw.get("items") if isinstance(cc_raw, dict) and isinstance(cc_raw.get("items"), list) else (cc_raw if isinstance(cc_raw, list) else [])
+    checks_in = [c for c in cc_items if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
+    has_fig = bool(es_path and Path(es_path).is_file())
+    exc_raw = result_obj.get("exceptions")
+    if isinstance(exc_raw, dict):
+        run_fails = exc_raw.get("run_failure") or []
+    elif isinstance(exc_raw, list):
+        run_fails = [x for x in exc_raw if isinstance(x, dict) and x.get("class") == "run_failure"]
+    else:
+        run_fails = []
     missing_deliv = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
     expected_status = compute_status(
         has_figure=has_fig,
@@ -485,7 +501,8 @@ def evaluate_contract_checks(
         stage="build",
     )
     actual_status = str(result_obj.get("status", ""))
-    ct3_ok = (actual_status == expected_status) or (actual_status == "partial" and expected_status == "complete")
+    actual_low = actual_status.strip().lower()
+    ct3_ok = (actual_low == expected_status) or (actual_low == "partial" and expected_status == "complete")
     ct3 = {
         "id": "CT3", "target": "status consistent with measured verdicts",
         "method": "status_consistency_audit", "expected": expected_status,
@@ -694,7 +711,12 @@ def write_report_md(
     if edit_record:
         lines.append(f"- Edit mode: `{edit_record.get('mode')}` | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
         for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:6]:
-            lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r} ({str(ed.get('reason', ''))[:60]})")
+            if isinstance(ed, dict) and "row_key" in ed:
+                err_changed = bool(ed.get("err_mutated") or (ed.get("before_error") != ed.get("after_error")))
+                err_part = f" (err {ed.get('before_error')} -> {ed.get('after_error')})" if err_changed else ""
+                lines.append(f"  - `{ed.get('row_key')}.{ed.get('column')}`: {ed.get('before_value')} -> {ed.get('after_value')}{err_part}")
+            elif isinstance(ed, dict):
+                lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:40]!r} -> {str(ed.get('after'))[:40]!r} ({str(ed.get('reason', ''))[:60]})")
     if not resolved_decisions and not edit_record:
         lines.append("- No overrides or post-build edits required.")
 

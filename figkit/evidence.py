@@ -74,6 +74,107 @@ _BENIGN_LABEL_WORDS = {
     "source", "sink", "hub", "bridge", "relay", "cycle", "loop", "branch",
 }
 
+# Domain-agnostic >=2-char Chinese structural framing words allowed inside compound labels
+# (strictly NO domain-entity nouns like 蛋白/基因/酶/受体/药物/细胞/临床/患者/治疗/材料)
+_BENIGN_CJK_WORDS: frozenset[str] = frozenset({
+    "机制", "通路", "途径", "过程", "阶段", "步骤", "模块", "系统", "网络", "作用", "效应", "功能",
+    "活性", "水平", "表达", "变化", "调控", "调节", "信号", "靶点", "复合物",
+    "结构", "区域", "表面", "界面", "位点", "样品", "样本", "数据", "结果", "方法",
+    "模型", "流程", "分析", "检测", "验证", "评估", "预测", "输出", "输入", "条件", "状态",
+    "表型", "响应", "反应", "激活", "抑制", "促进", "诱导", "降低", "升高", "增强", "减弱",
+    "结合", "互作", "转化", "转移", "转运", "降解", "合成", "形成", "产生", "积累", "释放",
+    "清除", "损伤", "保护", "介导", "参与", "相关", "依赖", "主要", "核心", "关键", "潜在",
+    "可能", "显著", "直接", "间接", "示意图", "总览", "概览", "图示",
+    "分组", "对照", "处理", "通过", "驱动", "导致", "引起", "触发",
+})
+_BENIGN_CJK_CONNECTORS: frozenset[str] = frozenset({"与", "及", "和", "或", "的", "由", "被", "对", "至"})
+_ALL_CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+_CJK_ISO_RE = re.compile(r"^[a-z]?[\u4e00-\u9fff]{2,}[a-z0-9]?$")
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff"
+
+
+def _is_standalone_2char_cjk(sub: str, hay_norm: str) -> bool:
+    """True if 2-char CJK span `sub` occurs in `hay_norm` bounded on both sides by non-CJK."""
+    start = 0
+    while True:
+        idx = hay_norm.find(sub, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not _is_cjk_char(hay_norm[idx - 1])
+        right_idx = idx + len(sub)
+        right_ok = right_idx >= len(hay_norm) or not _is_cjk_char(hay_norm[right_idx])
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _is_all_benign_cjk(term: str) -> bool:
+    """True iff `term` is purely CJK and partitions into _BENIGN_CJK_WORDS (+ interior connectors)."""
+    if not term or not _ALL_CJK_RE.fullmatch(term):
+        return False
+    if term in _BENIGN_CJK_WORDS:
+        return True
+    n = len(term)
+    dp_w = [False] * (n + 1)
+    dp_c = [False] * (n + 1)
+    dp_w[0] = True
+    for i in range(n):
+        if dp_w[i] and i > 0 and i + 1 < n and term[i] in _BENIGN_CJK_CONNECTORS:
+            dp_c[i + 1] = True
+        if dp_w[i] or dp_c[i]:
+            for j in range(i + 2, min(n, i + 4) + 1):
+                if term[i:j] in _BENIGN_CJK_WORDS:
+                    dp_w[j] = True
+    return dp_w[n]
+
+
+def _cjk_compound_in_text(term_norm: str, hay_norm: str) -> bool:
+    """Exact 100% DP span cover for unspaced Chinese compound phrases with anti-boundary-noise guards."""
+    if len(term_norm) < 3 or not _CJK_ISO_RE.fullmatch(term_norm):
+        return False
+    n = len(term_norm)
+    states_w: list[dict[tuple[int, bool], int]] = [{} for _ in range(n + 1)]
+    states_c: list[dict[tuple[int, bool], int]] = [{} for _ in range(n + 1)]
+    states_w[0][(0, False)] = 0
+
+    def _push(bucket: dict[tuple[int, bool], int], nc: int, strong: bool, gc: int) -> None:
+        key = (nc, strong)
+        prev = bucket.get(key)
+        if prev is None or gc > prev:
+            bucket[key] = gc
+
+    for i in range(n):
+        if states_w[i] and i > 0 and i + 1 < n and term_norm[i] in _BENIGN_CJK_CONNECTORS:
+            for (nc, strong), gc in states_w[i].items():
+                _push(states_c[i + 1], nc, strong, gc)
+        merged_i: dict[tuple[int, bool], int] = dict(states_w[i])
+        for k_s, gc in states_c[i].items():
+            _push(merged_i, k_s[0], k_s[1], gc)
+        if not merged_i:
+            continue
+        for j in range(i + 2, n + 1):
+            sub = term_norm[i:j]
+            slen = j - i
+            is_bn = slen <= 4 and sub in _BENIGN_CJK_WORDS
+            is_g = (sub in hay_norm) and not is_bn
+            if not (is_g or is_bn):
+                continue
+            strong_sub = is_g and (slen >= 3 or _is_standalone_2char_cjk(sub, hay_norm))
+            for (nc, strong), gc in merged_i.items():
+                if is_g:
+                    new_gc = gc + slen
+                    _push(states_w[j], nc + slen, strong or strong_sub, new_gc)
+                if is_bn:
+                    _push(states_w[j], nc + slen, strong, gc)
+
+    for (nc, strong), gc in states_w[n].items():
+        if gc >= 2 and strong and nc > 0 and (gc * 5 >= nc * 2):
+            return True
+    return False
+
 _UNIT_RE = re.compile(
     r"(?<!\w)(?:\d+(?:\.\d+)?\s*)?(nm|μm|um|mm|cm-2|cm-3|m-2|min-1|s-1|ng/ml|μg/ml|ug/ml|mg/ml|mg/kg|"
     r"mM|μM|uM|nM|pM|eV|keV|MeV|mA|kDa|fxn|sccm|wt‰|wt%|°C|mg|μg|ug|ng|ml|mL|μL|uL|K|h|hr|min|sec|%)(?!\w)",
@@ -220,7 +321,7 @@ def _extract_label_entities_typed(label: str, aka: str = "") -> list[tuple[str, 
         if re.match(r"^[\d.,/%]+$", t_clean):
             continue
         norm = normalize_text(t_clean)
-        if norm in _BENIGN_LABEL_WORDS:
+        if norm in _BENIGN_LABEL_WORDS or _is_all_benign_cjk(norm):
             continue
         if _UNIT_RE.fullmatch(t_clean) or norm in (
             "nm", "mm", "cm", "cm-2", "ev", "ma", "mg", "ng", "ml", "ng/ml", "mg/kg", "ug/ml",
@@ -262,6 +363,9 @@ def _term_in_text(term_norm: str, hay_norm: str, *, allow_stem: bool = True) -> 
         root = _stem_root(term_norm)
         if len(root) >= 5 and re.search(rf"(?<![a-z]){re.escape(root)}[a-z]{{0,6}}(?![a-z])", hay_norm):
             return True
+    # Unspaced Chinese compound DP span cover (e.g. "钙钛矿吸收层" from "钙钛矿" + "吸收层")
+    if any(_is_cjk_char(ch) for ch in term_norm) and _cjk_compound_in_text(term_norm, hay_norm):
+        return True
     return False
 
 
@@ -411,12 +515,82 @@ def classify_verb_polarity(verb: str, lexicon: dict[str, Any]) -> set[str]:
     return classes
 
 
+def _has_ok(edge: EdgeSpec, tag: str) -> bool:
+    """Return True if `tag` is listed in `edge.ok` (supports single or comma/space-separated tags)."""
+    raw = (edge.ok or "").strip().lower()
+    if not raw:
+        return False
+    return tag.lower() in {t.strip() for t in re.split(r"[,;\s/|]+", raw) if t.strip()}
+
+
+_RNAI_CTRL_STEMS = {
+    "scr", "scramble", "scrambled", "ctrl", "control", "nt", "nc", "neg",
+    "gfp", "egfp", "rfp", "luc", "lacz", "con", "veh", "mock", "ns", "empty", "vec", "vector", "rna", "rnas",
+}
+_RNAI_ENGLISH_SKIP = {
+    "signal", "signals", "signaling", "signalling", "similar", "similarly", "single", "simple", "simply",
+    "sites", "site", "shift", "shifts", "shifted", "short", "shorter", "shortest", "shown", "shows", "show",
+    "showing", "showed", "shuttle", "share", "shared", "sharp", "shape", "shaped", "sheet", "sheets",
+    "shell", "shells", "shock", "should", "shallow", "shield", "shed", "shunt", "shear", "shake", "shine",
+    "shoot", "shot", "shut", "sham", "silencing", "silence", "silenced", "size", "sizes", "side", "sides",
+    "since", "sixth", "six", "sink", "sieve", "significant", "significantly", "sigma", "simultaneous",
+    "simultaneously", "silico", "silicate", "silicon", "silicone", "silica", "silver", "silac", "sialic",
+    "silane", "silk", "silt", "sibling", "sick", "siderophore", "signature", "signatures", "simulate",
+    "simulated", "simulation", "situation", "situ", "sine", "sin", "sirt", "sirt1", "sirt2", "sirt3",
+    "sirt6", "shp1", "shp2", "shh", "sh2", "sh3", "sio2",
+}
+_RNAI_ENGLISH_SUFFIX_RE = re.compile(r"(?:ly|ing|ed|tion|sion|ment|ness|ity|ous|ive|able|ible|est|ate|ize|ise)$")
+_RNAI_CTRL_PREFIXES = ("scr", "ctrl", "control", "nt", "nc", "neg", "gfp", "luc", "con", "veh", "mock")
+_RNAI_GENERIC_RE = re.compile(r"^rna(?:[-_]?(?:\d+|ctrl|nc|scr\w*|nt|neg|con\w*|gfp|luc|mock|veh\w*))?$")
+_CASE_RNAI_RE = re.compile(r"(?<![A-Za-z0-9])(?:sh|si)[-_]?([A-Z0-9][A-Za-z0-9αβγδ\-_/]{1,15})(?![A-Za-z0-9])")
+_LOWER_RNAI_RE = re.compile(r"(?<![a-z0-9])(?:sh|si)[-_]?([a-z0-9αβγδ\-_/]{2,16})(?![a-z0-9])")
+
+
+def _is_rnai_ctrl_stem(stem_l: str) -> bool:
+    if stem_l in _RNAI_CTRL_STEMS or _RNAI_GENERIC_RE.match(stem_l):
+        return True
+    if stem_l.startswith(("scramb", "control", "mock", "vehic")):
+        return True
+    for p in _RNAI_CTRL_PREFIXES:
+        if stem_l.startswith(p) and (len(stem_l) == len(p) or not stem_l[len(p)].isalpha()):
+            return True
+    return False
+
+
+def _find_rnai_matches(text_norm: str, text_raw: Optional[str] = None) -> list[tuple[int, str, str]]:
+    """Find genuine sh<Gene>/si<Gene> RNAi shorthands without false-firing on SILAC/SIRT1/SHP2/showed/shCtrl-1."""
+    out: list[tuple[int, str, str]] = []
+    use_case_sensitive = bool(text_raw and any("A" <= ch <= "Z" for ch in text_raw))
+    if use_case_sensitive and text_raw is not None:
+        norm_s = text_norm or ""
+        for m in _CASE_RNAI_RE.finditer(text_raw):
+            full_l = m.group(0).lower()
+            stem_l = m.group(1).lower()
+            if full_l in _RNAI_ENGLISH_SKIP or _is_rnai_ctrl_stem(stem_l):
+                continue
+            n_pos = norm_s.find(normalize_text(full_l)) if norm_s else -1
+            out.append((n_pos if n_pos >= 0 else m.start(), full_l, stem_l))
+        return out
+    src = text_norm or ""
+    for m in _LOWER_RNAI_RE.finditer(src):
+        full_l = m.group(0)
+        stem_l = m.group(1)
+        if full_l in _RNAI_ENGLISH_SKIP or _is_rnai_ctrl_stem(stem_l):
+            continue
+        has_digit = any(ch.isdigit() for ch in stem_l)
+        if not has_digit and (_RNAI_ENGLISH_SUFFIX_RE.search(full_l) or len(full_l) >= 7):
+            continue
+        out.append((m.start(), full_l, stem_l))
+    return out
+
+
 def _detect_perturbation_kind(
     sentence_norm: str,
     lexicon: dict[str, Any],
     src_node: Optional[NodeSpec] = None,
+    sentence_raw: Optional[str] = None,
 ) -> Optional[str]:
-    """Return 'loss', 'gain', or None. When `src_node` is provided, requires the cue to sit near `src_node`'s primary name."""
+    """Return 'loss', 'gain', or None using word-boundary cue matching & nearest cue distance to `src_node`."""
     src_tokens: list[str] = []
     if src_node is not None:
         primary_label = re.sub(r"\([^)]*\)", " ", src_node.label).strip() or src_node.label
@@ -431,24 +605,58 @@ def _detect_perturbation_kind(
             src_positions.append(idx)
             start = idx + max(1, len(tok))
 
-    def _cue_near_src(cue_norm: str) -> bool:
-        pos = sentence_norm.find(cue_norm)
-        if pos < 0:
-            return False
+    def _nearest_cue_dist(cue_norm: str) -> Optional[int]:
+        if not cue_norm:
+            return None
+        if cue_norm == "crispr":
+            hits = [m.start() for m in re.finditer(r"(?<![a-z0-9])crispr(?:i|[- /]?cas9)?(?![a-z0-9])", sentence_norm)]
+        elif cue_norm.isascii():
+            # Word-boundary guarded match (trailing '-' prefixes require start boundary; singular nouns allow plural 's')
+            if cue_norm.endswith("-"):
+                hits = [m.start() for m in re.finditer(rf"(?<![a-z0-9]){re.escape(cue_norm)}", sentence_norm)]
+            else:
+                pl = "" if (cue_norm == "null" or cue_norm.endswith(("s", "of", "ed", "ing"))) else "s?"
+                hits = [m.start() for m in re.finditer(rf"(?<![a-z0-9]){re.escape(cue_norm)}{pl}(?![a-z0-9])", sentence_norm)]
+        else:
+            hits = []
+            pos = sentence_norm.find(cue_norm)
+            while pos >= 0:
+                hits.append(pos)
+                pos = sentence_norm.find(cue_norm, pos + max(1, len(cue_norm)))
+        if not hits:
+            return None
         if not src_positions:
-            return True
-        while pos >= 0:
-            if any(abs(pos - sp) <= 85 for sp in src_positions):
-                return True
-            pos = sentence_norm.find(cue_norm, pos + max(1, len(cue_norm)))
-        return False
+            return min(hits)
+        dists = [abs(pos - sp) for pos in hits for sp in src_positions if abs(pos - sp) <= 85]
+        return min(dists) if dists else None
 
+    loss_dists: list[int] = []
     for cue in lexicon.get("perturbation_loss_cues", []):
-        if _cue_near_src(normalize_text(cue)):
-            return "loss"
+        d = _nearest_cue_dist(normalize_text(cue))
+        if d is not None:
+            loss_dists.append(d)
+    for pos_r, _full_r, stem_r in _find_rnai_matches(sentence_norm, sentence_raw):
+        if not src_positions:
+            loss_dists.append(pos_r)
+        elif any(stem_r == t or t in stem_r or stem_r in t for t in src_tokens):
+            loss_dists.append(0)
+        else:
+            ds = [abs(pos_r - sp) for sp in src_positions if abs(pos_r - sp) <= 85]
+            if ds:
+                loss_dists.append(min(ds))
+
+    gain_dists: list[int] = []
     for cue in lexicon.get("perturbation_gain_cues", []):
-        if _cue_near_src(normalize_text(cue)):
-            return "gain"
+        d = _nearest_cue_dist(normalize_text(cue))
+        if d is not None:
+            gain_dists.append(d)
+
+    if loss_dists and gain_dists:
+        return "loss" if min(loss_dists) <= min(gain_dists) else "gain"
+    if loss_dists:
+        return "loss"
+    if gain_dists:
+        return "gain"
     return None
 
 
@@ -809,7 +1017,8 @@ def audit_ledger_evidence(
         for uid in found_ids:
             expanded_units.extend(_neighbor_units(uid, unit_map))
         cited_raw = " ".join(u.text for u in cited_units)
-        expanded_norm = normalize_text(" ".join(u.text for u in expanded_units))
+        expanded_raw = " ".join(u.text for u in expanded_units)
+        expanded_norm = normalize_text(expanded_raw)
         cited_norm = normalize_text(cited_raw)
 
         # Check cond= numbers and units against materials (PR3, PR4)
@@ -900,7 +1109,7 @@ def audit_ledger_evidence(
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
         # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with perturbation loss reversal!)
-        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=nmap.get(e.src))
+        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=nmap.get(e.src), sentence_raw=cited_raw)
         if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
             if not pols:
                 if e.op in ("->", "-|"):
@@ -938,7 +1147,7 @@ def audit_ledger_evidence(
                     jd_warns["JD2"].append(f"L{e.line_no} {e.id}: ambiguous verb {e.verb!r}")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
                 elif expected_op is not None and e.op != expected_op:
-                    if e.ok == "sign" and e.why.strip():
+                    if _has_ok(e, "sign") and e.why.strip():
                         audit.attention.append(AttentionItem(
                             "JD2", e.line_no, e.id, "resolved",
                             f"Sign override accepted for {e.src} {e.op} {e.dst} (verb={e.verb!r})",
@@ -976,7 +1185,7 @@ def audit_ledger_evidence(
             if dir_conflict:
                 break
         if dir_conflict:
-            if e.ok == "direction" and e.why.strip():
+            if _has_ok(e, "direction") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD3", e.line_no, e.id, "resolved",
                     f"Direction override accepted for {e.src} {e.op} {e.dst}",
@@ -1001,7 +1210,7 @@ def audit_ledger_evidence(
         # JD4: Negation near trigger word
         neg_cue = _detect_negation_near_verb(cited_norm, e.verb, lex)
         if neg_cue:
-            if e.ok == "negation" and e.why.strip():
+            if _has_ok(e, "negation") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD4", e.line_no, e.id, "resolved",
                     f"Negation override accepted for {e.id} (cue={neg_cue!r})",
@@ -1027,7 +1236,7 @@ def audit_ledger_evidence(
         # JD5: Hedge word present near trigger verb when basis != hedged
         hedge_cue = _detect_hedge(cited_norm, lex, verb_norm=e.verb)
         if hedge_cue and e.basis != "hedged" and e.op != "..>":
-            if e.ok == "hedge" and e.why.strip():
+            if _has_ok(e, "hedge") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD5", e.line_no, e.id, "resolved",
                     f"Hedge override accepted for {e.id} (cue={hedge_cue!r})",
@@ -1080,7 +1289,7 @@ def audit_ledger_evidence(
                 ))
                 jd_fails["JD6"].append(f"L{e.line_no} {e.id}: incomplete perturbation why")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
-            elif pert_kind is None and _detect_perturbation_kind(expanded_norm, lex, src_node=None) is None and e.ok != "perturbation":
+            elif pert_kind is None and _detect_perturbation_kind(expanded_norm, lex, src_node=None, sentence_raw=expanded_raw) is None and not _has_ok(e, "perturbation"):
                 msg = (
                     f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
                 )
@@ -1092,7 +1301,7 @@ def audit_ledger_evidence(
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
         elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|"):
             # Only flag when source node is near a loss-of-function cue (avoid flagging e.g. "agonist" direct activation)
-            if e.ok == "perturbation" and e.why.strip():
+            if _has_ok(e, "perturbation") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD6", e.line_no, e.id, "resolved",
                     f"Perturbation override accepted for {e.id}",

@@ -425,13 +425,15 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             row_key=str(er_resolved["row_key"]) if er_resolved.get("row_key") is not None else None,
             col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
             new_value=er_resolved.get("new_value"),
+            new_error=er_resolved.get("new_error"),
+            edits=er_resolved.get("edits") or None,
             error_reason=str(er_resolved.get("error") or ""),
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt_checks.append(dt5_raw)
         if dt5_svg_after:
             v2_data_svg = versions_dir / "v2_data_update.svg"
-            v2_data_svg.write_text(dt5_svg_after, encoding="utf-8")
+            v2_data_svg.write_bytes(dt5_svg_after.encode("utf-8"))
             versions_info["v2_data_update"] = str(v2_data_svg)
             dt5_record = {
                 "mode": "data_cell_propagation_proof",
@@ -440,14 +442,20 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "redrawn": False,
                 "row_key": dt5_raw.get("row_key"),
                 "column": dt5_raw.get("column"),
+                "error_column": dt5_raw.get("error_column"),
                 "before_value": dt5_raw.get("before_value"),
                 "after_value": dt5_raw.get("after_value"),
+                "before_error": dt5_raw.get("before_error"),
+                "after_error": dt5_raw.get("after_error"),
+                "edits": dt5_raw.get("edits") or [],
                 "verdict": dt5_raw.get("verdict"),
                 "observed": dt5_raw.get("observed"),
             }
             if edit_record is None:
                 edit_record = dt5_record
-                _write_json(out_dir / "edit_record.json", edit_record)
+            else:
+                edit_record["data_propagation"] = dt5_record
+            _write_json(out_dir / "edit_record.json", edit_record)
     if dt6_checks:
         dt_checks.extend(dt6_checks)
 
@@ -631,6 +639,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         "content_map": cmap_path,
         "compliance_report": comp_path,
         "edit_record": (out_dir / "edit_record.json") if (out_dir / "edit_record.json").is_file() else None,
+        "before_after": before_after_path if before_after_path.is_file() else None,
     }
     mirrored_contract = mirror_contract_deliverables(contract, out_dir, format_paths, aux_paths)
 
@@ -725,7 +734,7 @@ def cmd_svg(args: argparse.Namespace, t0: float) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
     inv_path = work_dir / "svg_inventory.json"
     _write_json(inv_path, inv)
-    lines = format_svg_inventory(inv).splitlines()
+    lines = format_svg_inventory(inv).splitlines()[:38]
     elapsed = _elapsed_seconds(work_dir, t0)
     lines.append(f"Full inventory: {inv_path}")
     lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: write {work_dir / 'patch.txt'} and run `fig.py patch`")
@@ -904,6 +913,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             "content_map": out_dir / "content_map.json",
             "compliance_report": out_dir / "compliance_report.json",
             "edit_record": out_dir / "edit_record.json",
+            "before_after": before_after_path if before_after_path.is_file() else None,
         },
     )
     art_hashes_p: dict[str, dict[str, Any]] = {}
@@ -968,7 +978,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     nxt = "fix refused patch lines and re-run `fig.py patch`" if (pres.refused or parse_errs) else "run `fig.py check`"
     out_lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}")
     print("\n".join(out_lines[:40]))
-    return 0 if (not pres.refused and not parse_errs) else 2
+    return 0 if (pres.ok and not pres.refused and not parse_errs) else 2
 
 
 def _file_sha256(path: Path) -> str:
@@ -1065,7 +1075,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             try:
                 saved_ledger = parse_ledger_files([cand_lp])
                 if saved_ledger.edits:
-                    saved_ledger, _ = apply_ledger_edits(saved_ledger)
+                    saved_ledger, _, _ = apply_ledger_edits(saved_ledger)
                 break
             except Exception:
                 saved_ledger = None
@@ -1111,10 +1121,10 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         if er_p.is_file() and er_p.stat().st_size > 2:
             try:
                 er_obj = json.loads(er_p.read_text(encoding="utf-8"))
-                n_app = (
-                    1 if er_obj.get("mode") == "data_cell_propagation_proof" and er_obj.get("verdict") == "pass"
-                    else len(er_obj.get("edits") or er_obj.get("applied") or [])
-                )
+                if er_obj.get("mode") == "data_cell_propagation_proof":
+                    n_app = max(1, len(er_obj.get("edits") or [])) if er_obj.get("verdict") == "pass" else 0
+                else:
+                    n_app = len(er_obj.get("edits") or er_obj.get("applied") or [])
                 n_ref = len(er_obj.get("refused") or []) if isinstance(er_obj.get("refused"), list) else int(er_obj.get("refused") or 0)
                 er_ok = (n_app >= req_count) and (n_ref == 0)
                 er_obs = f"applied={n_app}/{req_count} refused={n_ref}"
@@ -1155,7 +1165,9 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
     sc = run_inrun_selfcheck()
 
-    existing_checks = [c for c in (res_obj.get("compliance_checks") or []) if c.get("id") not in ("CT1", "CT2", "CT3")]
+    cc_raw = res_obj.get("compliance_checks")
+    cc_list = cc_raw.get("items") if isinstance(cc_raw, dict) and isinstance(cc_raw.get("items"), list) else (cc_raw if isinstance(cc_raw, list) else [])
+    existing_checks = [c for c in cc_list if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
     merged_checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for c in existing_checks:
@@ -1192,7 +1204,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         res_obj["status"] = "failed"
     elif fails_n > 0 or missing_req_fmts or not all(c["verdict"] == "pass" for c in ct_checks):
         res_obj["status"] = "partial"
-    elif res_obj.get("status") not in ("partial", "failed"):
+    elif str(res_obj.get("status", "")).strip().lower() not in ("partial", "failed"):
         res_obj["status"] = "complete"
 
     # Update refreshed artifact hashes for files that were re-measured cleanly

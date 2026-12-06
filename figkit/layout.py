@@ -784,6 +784,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     })
                     break
         elif act in ("relabel", "verb"):
+            found_rl = False
             for e in v2.edges:
                 if e.id == tgt:
                     before = e.label or e.verb
@@ -793,7 +794,31 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
                     })
+                    found_rl = True
                     break
+            if not found_rl:
+                for n in v2.nodes:
+                    if n.id == tgt:
+                        before = n.label
+                        n.label = val
+                        allowed_ids.update({f"node-{tgt}", f"text-node-{tgt}", f"label-node-{tgt}"})
+                        edit_log.append({
+                            "line_no": ed.line_no, "action": act, "target": tgt,
+                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
+                        })
+                        found_rl = True
+                        break
+            if not found_rl:
+                for g in v2.groups:
+                    if g.id == tgt:
+                        before = g.label
+                        g.label = val
+                        allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
+                        edit_log.append({
+                            "line_no": ed.line_no, "action": act, "target": tgt,
+                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
+                        })
+                        break
         elif act == "remove":
             v2.nodes = [n for n in v2.nodes if n.id != tgt]
             v2.edges = [e for e in v2.edges if e.id != tgt and e.src != tgt and e.dst != tgt]

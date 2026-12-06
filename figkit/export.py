@@ -884,9 +884,9 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         extras = [e for e in extras if e]
         if not extras:
             return tag
-        # Strip expanded marker-end/marker-start so renderers with partial marker support never double-draw heads
+        # Strip expanded marker-end/marker-start (entity-safe for url(&quot;#id&quot;)) so renderers never double-draw heads
         cleaned = re.sub(r'\s*(?<![\w-])marker-(?:end|start)\s*=\s*["\'][^"\']*["\']', "", tag, flags=re.I)
-        cleaned = re.sub(r"marker-(?:end|start)\s*:\s*[^;\"']+;?", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"marker-(?:end|start)\s*:\s*(?:[^;&\"']|&[A-Za-z0-9#]+;)+;?", "", cleaned, flags=re.I)
         return cleaned + "".join(extras)
 
     return re.sub(
@@ -1308,9 +1308,20 @@ def _export_matplotlib(
                 else:
                     categories = list(y_cols)
                 if categories:
-                    leg_y = pr.y + 24.5
-                    cur_x = x0
                     leg_title = (bp.data_spec.legend or "").strip()
+                    # Detect multi-row wrap to mirror SVG's compact multi-row spacing
+                    cx_probe = x0 + (measure_text_pt(f"{leg_title}:", 6.2, bold=True) + 8.0 if leg_title else 0.0)
+                    multi_leg = False
+                    for cat in categories:
+                        dc_p = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
+                        iw_p = 10.0 + measure_text_pt(dc_p, 6.2) + 11.0
+                        if cx_probe > x0 + 1.0 and cx_probe + iw_p > pr.x2 - 8.0:
+                            multi_leg = True
+                            break
+                        cx_probe += iw_p
+                    leg_y = pr.y + (22.5 if multi_leg else 24.5)
+                    leg_step = 8.5 if multi_leg else 9.5
+                    cur_x = x0
                     if leg_title:
                         ax.text(cur_x, leg_y, f"{leg_title}:", fontsize=max(4.8, 6.0 * fs),
                                 fontweight="bold", color="#475569", ha="left", va="center", zorder=6)
@@ -1319,10 +1330,10 @@ def _export_matplotlib(
                         col_hex = bp.color_map.get(cat, "#0072B2")
                         disp_cat_plain = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
                         disp_cat = _to_mpl_mathtext(disp_cat_plain)
-                        item_w = 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 12.0
-                        if cur_x > x0 + 1.0 and cur_x + item_w > pr.x2 - 6.0:
+                        item_w = 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 11.0
+                        if cur_x > x0 + 1.0 and cur_x + item_w > pr.x2 - 8.0:
                             cur_x = x0
-                            leg_y += 9.5
+                            leg_y += leg_step
                         ax.add_patch(FancyBboxPatch(
                             (cur_x, leg_y - 3.0), 7.5, 6.0, boxstyle="round,pad=0,rounding_size=1.0",
                             facecolor=col_hex, edgecolor="#334155", linewidth=0.45 * fs, zorder=6,
@@ -1366,6 +1377,26 @@ def _export_matplotlib(
                 n_m = max(1, len(rows))
                 slot = (x1 - x0) / n_m
                 if chart_kind == "line":
+                    x_nums_m: list[Optional[float]] = []
+                    for rw in rows:
+                        try:
+                            xv_f = float(str(rw.get(x_col, "")).replace(",", ""))
+                            x_nums_m.append(None if (math.isnan(xv_f) or math.isinf(xv_f)) else xv_f)
+                        except ValueError:
+                            x_nums_m.append(None)
+                    if all(v is not None for v in x_nums_m) and len(set(x_nums_m)) > 1:
+                        xm_lo = min(v for v in x_nums_m if v is not None)
+                        xm_hi = max(v for v in x_nums_m if v is not None)
+                        pad_m = (x1 - x0) * 0.06
+                        if xm_lo > 0.0 and (xm_hi / xm_lo) >= 100.0:
+                            lxm_lo = math.log10(xm_lo)
+                            lxm_sp = (math.log10(xm_hi) - lxm_lo) or 1.0
+                            _lxpt = lambda i_m: x0 + pad_m + ((math.log10(x_nums_m[i_m]) - lxm_lo) / lxm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[arg-type]
+                        else:
+                            xm_sp = (xm_hi - xm_lo) or 1.0
+                            _lxpt = lambda i_m: x0 + pad_m + ((x_nums_m[i_m] - xm_lo) / xm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[operator]
+                    else:
+                        _lxpt = lambda i_m: x0 + (i_m + 0.5) * slot
                     for s_i, yc in enumerate(y_cols):
                         col = bp.color_map.get(yc, "#0072B2")
                         use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and len(y_cols) == 1 else "")
@@ -1375,7 +1406,7 @@ def _export_matplotlib(
                                 yv = float(str(rw.get(yc, "")).replace(",", ""))
                             except ValueError:
                                 continue
-                            cx = x0 + (idx_m + 0.5) * slot
+                            cx = _lxpt(idx_m)
                             cy = _ypt(yv)
                             lxs.append(cx)
                             lys.append(cy)
@@ -1385,7 +1416,8 @@ def _export_matplotlib(
                                 except ValueError:
                                     ev = 0.0
                                 if ev > 0:
-                                    ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
+                                    ey_hi = _ypt(min(ymax_v, yv + ev))
+                                    ey_lo = _ypt(max(ymin_v, yv - ev))
                                     ax.plot([cx, cx], [ey_hi, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
                                     ax.plot([cx - 3.2, cx + 3.2], [ey_hi, ey_hi], color=col, linewidth=0.85 * fs, zorder=5)
                                     ax.plot([cx - 3.2, cx + 3.2], [ey_lo, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
@@ -1399,12 +1431,19 @@ def _export_matplotlib(
                     n_s = max(1, len(y_cols))
                     bw = min(42.0, (slot * 0.62) / n_s)
                     zero_y = _ypt(min(max(ymin_v, 0.0), ymax_v))
+                    max_xt_m = max((measure_text_pt(str(rw.get(x_col, "")), 6.4, bold=True) for rw in rows), default=0.0)
+                    rot_xt_m = bool(n_m > 1 and max_xt_m > slot - 2.5)
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
                         ax.plot([cx, cx], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
-                        ax.text(cx, y1 + 5.5, _to_mpl_mathtext(xlbl), fontsize=max(4.8, 6.2 * fs),
-                                fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
+                        if rot_xt_m:
+                            ax.text(cx + 1.5, y1 + 5.0, _to_mpl_mathtext(xlbl), fontsize=max(4.5, 5.5 * fs),
+                                    fontweight="bold", color="#1E293B", ha="right", va="top", rotation=28,
+                                    rotation_mode="anchor", zorder=6)
+                        else:
+                            ax.text(cx, y1 + 5.5, _to_mpl_mathtext(xlbl), fontsize=max(4.8, 6.2 * fs),
+                                    fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
                             try:
                                 yv = float(str(rw.get(yc, "")).replace(",", ""))
@@ -1432,7 +1471,8 @@ def _export_matplotlib(
                             val_top_y = by
                             val_bot_y = by + bh
                             if ev > 0:
-                                ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
+                                ey_hi = _ypt(min(ymax_v, yv + ev))
+                                ey_lo = _ypt(max(ymin_v, yv - ev))
                                 ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)
                                 ax.plot([ex - 3.8, ex + 3.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.90 * fs, zorder=6)
                                 ax.plot([ex - 3.8, ex + 3.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)

@@ -13,15 +13,15 @@ Read the target panel, its caption, and the source data before drawing. For each
 For a data edit, resolve the exact table, row key, value column, paired error column, and requested new value. Read the resulting mark and error-bar endpoints back from the saved figure. For an SVG edit, compare every requested element, property, and final value with the saved SVG. List each unmet requirement and return partial when a required item is missing, ambiguous, or incorrect.
 
 ## Execution Discipline (Quality First, Within 64-Request / 900 s Cap)
-- **Start with `fig.py scan`**, then read `/app/work/brief.md` (task, work order, Excel block previews with cell coords, SVG IDs, ranked sentences). Run `fig.py find TERMS` for any missing entity, perturbation, compartment, or condition.
+- **Start with `fig.py scan`**, then read `/app/work/brief.md` (work order, Excel blocks, SVG IDs, ranked sentences; full dump `brief_full.md`, crops `source_pages/`). Run `fig.py find TERMS` for missing items.
 - **Verify tables first**: on multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
 - **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) so printed PDF keeps `>= 6.0 pt` font (`LY6`), 0 orphans (`LY8`), 0 header crossings (`LY9`), clean arrowheads (`LY10`).
 - **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/` beforehand; fix every `FAIL`/`UNMET`, run `fig.py check` (disk audit + `CT1`-`CT3` + 20-defect `selfcheck`), and list unmet items.
 
 ## 5-Step Workflow
-1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, then read `/app/work/brief.md`.
-2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for any target-panel entity, perturbation, compartment, or condition missing from `brief.md`.
-3. **Author ONE complete file**: write `/app/work/ledger.txt` (include `edit` for `W:/edit_request`, and `caption` with `"not to scale"` when `scale=none`) OR `/app/work/patch.txt` (covering EVERY item in `W:/required_edits`) with `@` citations.
+1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (inspect `source_pages/` crops if image tool exists).
+2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for any missing target-panel entity, perturbation, compartment, or condition.
+3. **Author ONE complete file**: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations.
 4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
 5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) if an image tool exists and fix defects. Once verified, deliver immediately — do NOT write extra custom OCR or ad-hoc verification scripts.
 
@@ -29,10 +29,10 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - `figure  kind=mechanism|workflow|structure|concept size=single|double [width_mm=180] font=Arial title="..." scale=none|proportional`
 - `group   <id> "Label" at=1-2,1-3 @<unit_id>`
 - `node    <id> "Label" type=protein|kinase|drug|ligand|gene|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
-- `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge] @<unit_id>`
+- `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
 - `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" map=fill legend="..."`
-- `panel   b chart=bar|line data=<id> x=<col> y=<col> [err=<err_col>] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
+- `panel   b chart=bar|line data=<id> x=<col> y="<c1[,c2]>" [err=<err_col>] [xlabel="..."] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
 - `calc    <id> op=diff|ratio|fold|pct_change a=<B:r1.col|num> b=<B:r2.col|num> value=<num> @<s1>,<s2>`
 - `caption "Text ... Schematic, not to scale." @<unit_id>`
 - `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
@@ -42,7 +42,7 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...`
 - `set   <id> old="<exact_old>" new="<new_text>" [reason="..."] @<src>,W:/required_edits`
-- `style <id> fill=#HEX [stroke=#HEX] @<src>,W:/required_edits` | `move <id> dx=10 dy=0 @W:/...` | `add <new_id> tag=text text="..." x=10 y=20 @W:/...`
+- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when the cited sentence states the relation directly.

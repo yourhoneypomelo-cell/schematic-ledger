@@ -262,8 +262,8 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
             closed = False
             while i < n:
                 ch = line[i]
-                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
-                    buf.append(line[i + 1])
+                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "n"):
+                    buf.append("\n" if line[i + 1] == "n" else line[i + 1])
                     i += 2
                     continue
                 if ch == '"':
@@ -287,8 +287,8 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
                 closed = False
                 while i < n:
                     qch = line[i]
-                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
-                        buf.append(line[i + 1])
+                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "n"):
+                        buf.append("\n" if line[i + 1] == "n" else line[i + 1])
                         i += 2
                         continue
                     if qch == '"':

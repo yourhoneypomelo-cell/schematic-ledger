@@ -289,7 +289,16 @@ def wrap_node_label(
     detail_font: float,
     max_w: float,
 ) -> list[str]:
-    """Wrap a node label cleanly, preferring a split before parenthetical details."""
+    """Wrap a node label cleanly, honoring explicit line breaks and preferring a split before parenthetical details."""
+    if "\n" in label:
+        raw_parts = [" ".join(seg.split()) for seg in label.splitlines()]
+        raw_parts = [p for p in raw_parts if p]
+        if raw_parts:
+            out_lns: list[str] = []
+            for idx_p, seg in enumerate(raw_parts):
+                f_use = title_font if idx_p == 0 else detail_font
+                out_lns.extend(_wrap_segment(seg, f_use, max_w, bold=(idx_p == 0)))
+            return out_lns or raw_parts
     clean = " ".join(label.split())
     if not clean:
         return [""]
@@ -1555,26 +1564,56 @@ def _route_edges(
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
             side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
             ss, ds = side, side
-        # Avoid crossing a target group's top header text (P5): keep top entry ONLY when the group
-        # header can cleanly align left or right clear of dr.cx; otherwise enter from horizontal side below header bar.
+        edge_sides.append((ss, ds))
+
+    # Coordinate external top-entry edges per target group (P5 / LY9):
+    # keep ds="top" ONLY for edges that leave at least one group header alignment (start/end/middle)
+    # completely unobstructed across ALL retained top-entry edges into that group.
+    grp_top_candidates: dict[str, list[tuple[int, float, float]]] = {}
+    for idx, e in enumerate(ledger.edges):
+        ss, ds = edge_sides[idx]
         if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
             src_grp = node_by_id[e.src].spec.group if e.src in node_by_id else None
             if dst_grp and dst_grp != src_grp:
-                pg_obj = next((g for g in placed_groups if g.spec.id == dst_grp), None)
-                top_clear = False
-                if pg_obj is not None:
-                    hr = pg_obj.header_rect
-                    tw = max((measure_text_pt(ln, pg_obj.font_size, bold=True) for ln in pg_obj.label_lines), default=40.0)
-                    # Check if either left-aligned or right-aligned header clears dr.cx by >= 10 pt
-                    left_end_x = hr.x + 10.0 + tw
-                    right_start_x = hr.x2 - 10.0 - tw
-                    if (dr.cx > left_end_x + 10.0) or (dr.cx < right_start_x - 10.0):
-                        top_clear = True
-                if not top_clear:
-                    ds = "left" if sr.cx <= dr.cx else "right"
-        edge_sides.append((ss, ds))
+                sr = node_by_id[e.src].rect if e.src in node_by_id else None
+                dr = node_by_id[e.dst].rect
+                if sr is not None:
+                    grp_top_candidates.setdefault(dst_grp, []).append((idx, sr.cx, dr.cx))
+    for gid, entries in grp_top_candidates.items():
+        pg_obj = next((g for g in placed_groups if g.spec.id == gid), None)
+        if pg_obj is None:
+            for eidx, scx, dcx in entries:
+                ss, _ = edge_sides[eidx]
+                edge_sides[eidx] = (ss, "left" if scx <= dcx else "right")
+            continue
+        hr = pg_obj.header_rect
+        tw = max((measure_text_pt(ln, pg_obj.font_size, bold=True) for ln in pg_obj.label_lines), default=40.0)
+        # Candidate header horizontal spans matching _align_group_headers with 8 pt safety clearance
+        align_spans = [
+            (hr.x + 6.0 - 8.0, min(hr.x2 - 6.0, hr.x + 6.0 + tw + 4.0) + 8.0),
+            (max(hr.x + 6.0, hr.x2 - tw - 10.0) - 8.0, hr.x2 - 6.0 + 8.0),
+            (max(hr.x + 6.0, hr.cx - tw * 0.5 - 2.0) - 8.0, min(hr.x2 - 6.0, hr.cx + tw * 0.5 + 2.0) + 8.0),
+        ]
+        # Pick the header alignment that clears the maximum number of top-entry edges (preferring start, then end, then middle)
+        best_clear: set[int] = set()
+        for span_l, span_r in align_spans:
+            cleared = {eidx for eidx, _, dcx in entries if (dcx < span_l) or (dcx > span_r)}
+            if len(cleared) > len(best_clear):
+                best_clear = cleared
+            if len(best_clear) == len(entries):
+                break
+        for eidx, scx, dcx in entries:
+            if eidx not in best_clear:
+                ss, _ = edge_sides[eidx]
+                edge_sides[eidx] = (ss, "left" if scx <= dcx else "right")
 
+    for idx, e in enumerate(ledger.edges):
+        sr, srow, scol = get_rect_and_rc(e.src)
+        dr, drow, dcol = get_rect_and_rc(e.dst)
+        if sr is None or dr is None:
+            continue
+        ss, ds = edge_sides[idx]
         # Sort key along the face axis so ports don't twist/cross
         s_sort = dr.cx if ss in ("top", "bottom") else dr.cy
         d_sort = sr.cx if ds in ("top", "bottom") else sr.cy

@@ -125,9 +125,27 @@ def split_sentences(text: str) -> list[str]:
     masked = cleaned
     for ab in _ABBREVS:
         masked = masked.replace(ab, ab.replace(".", "<D>"))
+    # Protect standalone decimal numbers (-0.8 V, 0.5 M) without merging gene/formula+citation pairs (AMPKα1.19 We...)
+    masked = re.sub(r"\b(\d+)\.(\d+)", r"\1<DEC>\2", masked)
     # Handle Nature/Springer superscript citation digits directly after sentence periods
-    parts = re.split(r"(?<=[.!?。！？])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])", masked)
-    out = [p.replace("<D>", ".").strip() for p in parts if len(p.strip()) >= 12]
+    raw_parts = re.split(r"(?<=[.!?。！？])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])", masked)
+    restored = [p.replace("<DEC>", ".").replace("<D>", ".").strip() for p in raw_parts if p.strip()]
+    # Re-attach standalone short caption headers (e.g. "Figure 1.", "Fig. 3.", "Scheme 2.", "图1.") to following sentence
+    _cap_hdr_re = re.compile(
+        r"^(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figures?|Figs?\.?|Schemes?|Tables?|图)\s*[S]?\d+[A-Za-z]?(?:[–\-]\d+)?\s*[.:：]?$",
+        re.IGNORECASE,
+    )
+    merged: list[str] = []
+    i = 0
+    while i < len(restored):
+        cur = restored[i]
+        if _cap_hdr_re.match(cur) and i + 1 < len(restored):
+            merged.append(f"{cur} {restored[i + 1]}")
+            i += 2
+            continue
+        merged.append(cur)
+        i += 1
+    out = [p for p in merged if len(p) >= 12]
     if not out and len(cleaned) >= 4:
         out = [cleaned]
     return out
@@ -1162,8 +1180,60 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     brief_lines.append("## Ranked Evidence Units (cite by ID after @)")
     for u in ranked:
         brief_lines.append(f"- `{u.id}` ({u.source_file}, {u.locator}): {u.text}")
+    full_text = "\n".join(brief_lines) + "\n"
+    (work_dir / "brief_full.md").write_bytes(full_text.encode("utf-8"))
+
+    # Cap brief.md strictly <= 7,400 bytes LF-only so harness 8,192 B tool-read limits never silently truncate it
+    max_brief_bytes = 7400
     brief_path = work_dir / "brief.md"
-    brief_path.write_text("\n".join(brief_lines) + "\n", encoding="utf-8")
+    if len(full_text.encode("utf-8")) <= max_brief_bytes:
+        brief_path.write_bytes(full_text.encode("utf-8"))
+    else:
+        hdr_idx = brief_lines.index("## Ranked Evidence Units (cite by ID after @)")
+        prefix_lines = brief_lines[:hdr_idx]
+        # Keep top table blocks & previews bounded in the compact prefix while preserving all workorder fields
+        compact_prefix: list[str] = []
+        blk_seen = 0
+        pv_seen = 0
+        in_tables = False
+        for ln in prefix_lines:
+            if ln.startswith("## Data Tables"):
+                in_tables = True
+                compact_prefix.append(ln)
+                continue
+            if ln.startswith("## ") and in_tables:
+                in_tables = False
+            if in_tables and ln.startswith("  - block "):
+                blk_seen += 1
+                if blk_seen > 8:
+                    continue
+            elif in_tables and ln.startswith("  - ") and not ln.startswith("  - sheet "):
+                pv_seen += 1
+                if pv_seen > 4:
+                    continue
+            compact_prefix.append(ln)
+        if blk_seen > 8:
+            compact_prefix.append(f"  - ... ({blk_seen - 8} more blocks in `brief_full.md`)")
+        compact_prefix.append("## Ranked Evidence Units (cite by ID after @)")
+        footer = "\n- *(Truncated to <=7.4 KB for tool-read safety; see `/app/work/brief_full.md` or run `fig.py find TERMS`.)*\n"
+        budget = max_brief_bytes - len(footer.encode("utf-8"))
+        out_lines = list(compact_prefix)
+        used = len(("\n".join(out_lines) + "\n").encode("utf-8"))
+        # Hard fallback if prefix itself exceeds budget
+        while used > budget - 600 and len(out_lines) > 10:
+            out_lines.pop(-2)
+            used = len(("\n".join(out_lines) + "\n").encode("utf-8"))
+        omitted = 0
+        for u in ranked:
+            entry = f"- `{u.id}` ({u.source_file}, {u.locator}): {u.text}"
+            eb = len((entry + "\n").encode("utf-8"))
+            if used + eb <= budget:
+                out_lines.append(entry)
+                used += eb
+            else:
+                omitted += 1
+        compact_text = "\n".join(out_lines) + (footer if omitted else "\n")
+        brief_path.write_bytes(compact_text.encode("utf-8"))
 
     # Write ledger starter if not already authored (pre-seeded with table/edit hints)
     starter_path = work_dir / "ledger.txt"

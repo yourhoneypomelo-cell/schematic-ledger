@@ -264,6 +264,12 @@ def _export_chromium(
             browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=20000)
             try:
                 page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
+                page.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.url.startswith(("http://", "https://"))
+                    else route.continue_(),
+                )
                 page.set_content(html, wait_until="load", timeout=30000)
                 if png_path is not None:
                     png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -380,10 +386,11 @@ def _to_mpl_mathtext(text: str) -> str:
     out_parts: list[str] = []
     for seg, sc in runs:
         if sc in ("sub", "sup") and seg:
-            safe = seg.replace("\\", "").replace("{", "").replace("}", "").replace("$", "")
-            if safe and all(ord(ch) < 128 for ch in safe):
+            safe = seg.replace("\u2212", "-")
+            if safe and re.match(r"^[A-Za-z0-9.+\-*(),/\s%δ]+$", safe):
+                mt_seg = safe.replace("%", r"\%").replace("δ", r"\delta ")
                 op = "_" if sc == "sub" else "^"
-                out_parts.append(f"$\\mathregular{{{op}{{{safe}}}}}$")
+                out_parts.append(f"$\\mathregular{{{op}{{{mt_seg}}}}}$")
             else:
                 out_parts.append(seg)
         else:
@@ -463,9 +470,19 @@ def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
         tspans = list(re.finditer(r"<tspan\b([^>]*)>(.*?)</tspan>", body, flags=re.S | re.I))
         if len(tspans) <= 1:
             return m.group(0)
+        # Guard (a): skip mixed-text <text> elements containing raw text outside <tspan>
+        outside = re.sub(r"<tspan\b[^>]*>.*?</tspan>", "", body, flags=re.S | re.I)
+        if outside.strip():
+            return m.group(0)
         # Only rewrite when at least one tspan lacks x= and y= (inline sub/sup chunk)
         if all(re.search(r"\b[xy]\s*=", ts.group(1)) for ts in tspans):
             return m.group(0)
+        # Guard (b): skip dy-only multiline wrapped <text> elements (abs(dy) >= 0.65 * font_size without x/y)
+        for ts in tspans[1:]:
+            if not re.search(r"\b[xy]\s*=", ts.group(1)):
+                m_dy_chk = re.search(r'\bdy=["\']([-0-9.]+)', ts.group(1))
+                if m_dy_chk and abs(float(m_dy_chk.group(1))) >= parent_fs * 0.65:
+                    return m.group(0)
 
         lines_out: list[tuple[str, list[str]]] = []
         cur_line_fs = parent_fs
@@ -574,7 +591,7 @@ def _expand_dasharray_for_pymupdf(svg_text: str) -> str:
         return [float(v) for v in nums if float(v) > 0]
 
     def _attr_f(tag: str, name: str, default: float = 0.0) -> float:
-        m = re.search(rf'\b{name}\s*=\s*["\']([-0-9.]+)["\']', tag)
+        m = re.search(rf'(?<![\w-]){name}\s*=\s*["\']\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(?:px|pt|mm|cm|in)?\s*["\']', tag)
         return float(m.group(1)) if m else default
 
     def _clean_dash_attrs(tag: str, drop_names: tuple[str, ...]) -> str:
@@ -599,12 +616,16 @@ def _expand_dasharray_for_pymupdf(svg_text: str) -> str:
             mp = re.search(r'\bpoints\s*=\s*["\']([^"\']+)["\']', tag)
             if not mp:
                 return tag
-            nums = [float(v) for v in re.findall(r"[-+]?[0-9]*\.?[0-9]+", mp.group(1))]
+            nums = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", mp.group(1))]
             pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
             drop = ("points",)
         elif kind == "rect":
             # Only expand stroke-only dashed rects (like group borders) to avoid losing fills
-            if not re.search(r'\bfill\s*=\s*["\']none["\']', tag, flags=re.I):
+            has_fill_none = bool(
+                re.search(r'(?<![\w-])fill\s*=\s*["\']none["\']', tag, flags=re.I)
+                or re.search(r'(?<![\w-])fill\s*:\s*none\b', tag, flags=re.I)
+            )
+            if not has_fill_none:
                 return tag
             rx = _attr_f(tag, "rx", 0.0)
             ry = _attr_f(tag, "ry", rx)
@@ -775,6 +796,19 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
     if not marker_kinds:
         return svg_text
 
+    # Infer coordinate-space scale from viewBox/width/height so mm-viewBox SVGs get proportional arrowheads
+    vb_max = 1000.0
+    m_vb = re.search(r'\bviewBox\s*=\s*["\']([^"\']+)["\']', svg_text[:2000], flags=re.I)
+    if m_vb:
+        vb_nums = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", m_vb.group(1))]
+        if len(vb_nums) >= 4 and max(vb_nums[2], vb_nums[3]) > 0:
+            vb_max = max(vb_nums[2], vb_nums[3])
+    else:
+        mw = re.search(r'<svg\b[^>]*\bwidth\s*=\s*["\']([0-9.]+)', svg_text[:2000], flags=re.I)
+        mh = re.search(r'<svg\b[^>]*\bheight\s*=\s*["\']([0-9.]+)', svg_text[:2000], flags=re.I)
+        if mw and mh:
+            vb_max = max(float(mw.group(1)), float(mh.group(1)), 10.0)
+
     def _make_head(kind: str, tip: tuple[float, float], tan: tuple[float, float], sw: float, col: str, tfm: str) -> str:
         mag = math.hypot(tan[0], tan[1])
         if mag < 1e-6:
@@ -783,37 +817,62 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         px, py = -uy, ux
         t_attr = f' transform="{tfm}"' if tfm else ""
         if kind == "stop":
-            hw = max(4.5, sw * 3.8)
+            hw = max(sw * 3.8, min(4.5, vb_max * 0.0028))
             x1, y1 = tip[0] + px * hw, tip[1] + py * hw
             x2, y2 = tip[0] - px * hw, tip[1] - py * hw
-            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(1.5, sw):.2f}"{t_attr}/>'
+            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(sw, min(1.5, vb_max * 0.001)):.2f}"{t_attr}/>'
         if kind == "dot":
-            return f'<circle cx="{tip[0]:.2f}" cy="{tip[1]:.2f}" r="{max(2.5, sw * 1.4):.2f}" fill="{col}" stroke="none"{t_attr}/>'
-        # Filled Inkscape-style directional arrowhead pointing along (ux, uy)
-        alen = max(7.5, sw * 4.6)
-        ahw = max(3.4, sw * 2.1)
+            dr = max(sw * 1.4, min(2.5, vb_max * 0.0015))
+            return f'<circle cx="{tip[0]:.2f}" cy="{tip[1]:.2f}" r="{dr:.2f}" fill="{col}" stroke="none"{t_attr}/>'
+        # Filled Inkscape-style directional arrowhead scaled proportionally to stroke width & viewBox
+        alen = max(sw * 4.6, min(7.5, vb_max * 0.0045))
+        ahw = alen * 0.45
         ax, ay = tip[0] + ux * (alen * 0.25), tip[1] + uy * (alen * 0.25)
         bx, by = ax - ux * alen, ay - uy * alen
         p1x, p1y = bx + px * ahw, by + py * ahw
         p2x, p2y = bx - px * ahw, by - py * ahw
         return f'<polygon points="{ax:.2f},{ay:.2f} {p1x:.2f},{p1y:.2f} {p2x:.2f},{p2y:.2f}" fill="{col}" stroke="none"{t_attr}/>'
 
-    def _repl_path(m: re.Match[str]) -> str:
+    _mk_ref_pat = r'url\((?:&quot;|["\'])?#([^)\"\'&]+)(?:&quot;|["\'])?\)'
+
+    def _geom_endpoints(kind: str, tag: str) -> Optional[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]]:
+        if kind == "path":
+            m_d = re.search(r'(?<![\w-])d\s*=\s*["\']([^"\']+)["\']', tag)
+            return _path_endpoints_and_tangents(m_d.group(1)) if m_d else None
+        if kind == "line":
+            def _lf(nm: str) -> float:
+                mm = re.search(rf'(?<![\w-]){nm}\s*=\s*["\']\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)', tag)
+                return float(mm.group(1)) if mm else 0.0
+            p0, p1 = (_lf("x1"), _lf("y1")), (_lf("x2"), _lf("y2"))
+            t = (p1[0] - p0[0], p1[1] - p0[1])
+            return (p0, t, p1, t) if math.hypot(t[0], t[1]) > 1e-6 else None
+        if kind == "polyline":
+            mp = re.search(r'\bpoints\s*=\s*["\']([^"\']+)["\']', tag)
+            if not mp:
+                return None
+            nums = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", mp.group(1))]
+            pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+            if len(pts) < 2:
+                return None
+            t0 = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+            t1 = (pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1])
+            return pts[0], t0, pts[-1], t1
+        return None
+
+    def _repl_el(m: re.Match[str]) -> str:
         tag = m.group(0)
-        m_end = re.search(r"marker-end\s*(?:=\s*[\"']|:\s*)url\(#([^)\"']+)\)", tag, flags=re.I)
-        m_start = re.search(r"marker-start\s*(?:=\s*[\"']|:\s*)url\(#([^)\"']+)\)", tag, flags=re.I)
+        kind = m.group(1).lower()
+        m_end = re.search(rf"marker-end\s*(?:=\s*[\"']|:\s*){_mk_ref_pat}", tag, flags=re.I)
+        m_start = re.search(rf"marker-start\s*(?:=\s*[\"']|:\s*){_mk_ref_pat}", tag, flags=re.I)
         if not m_end and not m_start:
             return tag
-        m_d = re.search(r'\bd\s*=\s*["\']([^"\']+)["\']', tag)
-        if not m_d:
-            return tag
-        parsed = _path_endpoints_and_tangents(m_d.group(1))
+        parsed = _geom_endpoints(kind, tag)
         if not parsed:
             return tag
         p0, t0, p1, t1 = parsed
         m_sw = re.search(r"stroke-width\s*(?:=\s*[\"']|:\s*)([0-9.]+)", tag, flags=re.I)
-        sw = float(m_sw.group(1)) if m_sw else 2.0
-        m_sc = re.search(r"stroke\s*(?:=\s*[\"']|:\s*)(#[0-9a-fA-F]{3,6}|rgb\([^)]+\)|[a-zA-Z]+)", tag, flags=re.I)
+        sw = float(m_sw.group(1)) if m_sw else max(0.5, min(2.0, vb_max * 0.0012))
+        m_sc = re.search(r"(?<![\w-])stroke\s*(?:=\s*[\"']|:\s*)(#[0-9a-fA-F]{3,6}|rgb\([^)]+\)|[a-zA-Z]+)", tag, flags=re.I)
         col = m_sc.group(1).strip() if (m_sc and m_sc.group(1).strip().lower() != "none") else "#000000"
         m_tf = re.search(r'\btransform\s*=\s*["\']([^"\']+)["\']', tag)
         tfm = m_tf.group(1) if m_tf else ""
@@ -823,9 +882,19 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         if m_start and m_start.group(1).strip() in marker_kinds:
             extras.append(_make_head(marker_kinds[m_start.group(1).strip()], p0, (-t0[0], -t0[1]), sw, col, tfm))
         extras = [e for e in extras if e]
-        return tag + ("".join(extras) if extras else "")
+        if not extras:
+            return tag
+        # Strip expanded marker-end/marker-start so renderers with partial marker support never double-draw heads
+        cleaned = re.sub(r'\s*(?<![\w-])marker-(?:end|start)\s*=\s*["\'][^"\']*["\']', "", tag, flags=re.I)
+        cleaned = re.sub(r"marker-(?:end|start)\s*:\s*[^;\"']+;?", "", cleaned, flags=re.I)
+        return cleaned + "".join(extras)
 
-    return re.sub(r"<path\b[^>]*marker-(?:end|start)[^>]*/>", _repl_path, svg_text, flags=re.S | re.I)
+    return re.sub(
+        r"<(path|line|polyline)\b[^>]*marker-(?:end|start)[^>]*?(?:/>|>\s*</\1>)",
+        _repl_el,
+        svg_text,
+        flags=re.S | re.I,
+    )
 
 
 def _export_svg_vector_tools(
@@ -1026,9 +1095,11 @@ def _export_matplotlib(
 ) -> tuple[dict[str, bool], str, str]:
     results = {k: False for k in targets}
     try:
+        import logging
         import matplotlib  # type: ignore
 
         matplotlib.use("Agg")
+        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
         import matplotlib.pyplot as plt  # type: ignore
         from matplotlib.patches import Circle, FancyBboxPatch, Polygon  # type: ignore
 
@@ -1209,9 +1280,12 @@ def _export_matplotlib(
                     else bp.panel.title
                 )
                 y_axis_lbl = _to_mpl_mathtext(_format_sci_label(explicit_ylabel or pspec.unit or bp.data_spec.unit or (y_cols[0] if y_cols else "")))
-                x_axis_lbl = _to_mpl_mathtext(_format_sci_label(explicit_xlabel)) if explicit_xlabel else (
-                    _to_mpl_mathtext(_format_sci_label(x_col)).capitalize() if x_col.islower() else _to_mpl_mathtext(_format_sci_label(x_col))
+                x_lbl_plain = _format_sci_label(explicit_xlabel) if explicit_xlabel else (
+                    _format_sci_label(x_col).capitalize()
+                    if (x_col.islower() and not re.search(r"\d", x_col))
+                    else _format_sci_label(x_col)
                 )
+                x_axis_lbl = _to_mpl_mathtext(x_lbl_plain)
                 ax.text(pr.x + 8.0, pr.y + 11.5, bp.panel.letter,
                         fontsize=max(6.0, 10.2 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
                 ax.text(pr.x + 22.0, pr.y + 11.5, _to_mpl_mathtext(title_raw),
@@ -1245,16 +1319,23 @@ def _export_matplotlib(
                         col_hex = bp.color_map.get(cat, "#0072B2")
                         disp_cat_plain = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
                         disp_cat = _to_mpl_mathtext(disp_cat_plain)
+                        item_w = 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 12.0
+                        if cur_x > x0 + 1.0 and cur_x + item_w > pr.x2 - 6.0:
+                            cur_x = x0
+                            leg_y += 9.5
                         ax.add_patch(FancyBboxPatch(
                             (cur_x, leg_y - 3.0), 7.5, 6.0, boxstyle="round,pad=0,rounding_size=1.0",
                             facecolor=col_hex, edgecolor="#334155", linewidth=0.45 * fs, zorder=6,
                         ))
                         ax.text(cur_x + 10.0, leg_y, disp_cat, fontsize=max(4.8, 6.0 * fs),
                                 color="#1E293B", ha="left", va="center", zorder=6)
-                        cur_x += 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 12.0
+                        cur_x += item_w
 
-                # Y ticks & horizontal dashed gridlines
-                _, _, ticks = _nice_axis_bounds(ymin_v, ymax_v, include_zero=(chart_kind == "bar"))
+                # Y ticks & horizontal dashed gridlines (reuse SVG's exact ticks for 100% route parity)
+                if getattr(bp, "y_ticks", None):
+                    ticks = list(bp.y_ticks)
+                else:
+                    _, _, ticks = _nice_axis_bounds(ymin_v, ymax_v, include_zero=(chart_kind == "bar"))
                 # Filter ticks cleanly within [ymin_v, ymax_v]
                 vis_ticks = [tv for tv in ticks if ymin_v - 1e-6 <= tv <= ymax_v + 1e-6]
                 if len(vis_ticks) < 2:
@@ -1287,6 +1368,7 @@ def _export_matplotlib(
                 if chart_kind == "line":
                     for s_i, yc in enumerate(y_cols):
                         col = bp.color_map.get(yc, "#0072B2")
+                        use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and len(y_cols) == 1 else "")
                         lxs, lys = [], []
                         for idx_m, rw in enumerate(rows):
                             try:
@@ -1297,6 +1379,16 @@ def _export_matplotlib(
                             cy = _ypt(yv)
                             lxs.append(cx)
                             lys.append(cy)
+                            if use_ec:
+                                try:
+                                    ev = abs(float(str(rw.get(use_ec, "")).replace(",", "")))
+                                except ValueError:
+                                    ev = 0.0
+                                if ev > 0:
+                                    ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
+                                    ax.plot([cx, cx], [ey_hi, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
+                                    ax.plot([cx - 3.2, cx + 3.2], [ey_hi, ey_hi], color=col, linewidth=0.85 * fs, zorder=5)
+                                    ax.plot([cx - 3.2, cx + 3.2], [ey_lo, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
                             if s_i == 0:
                                 ax.plot([cx, cx], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
                                 ax.text(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(x_col, ""))),
@@ -1306,7 +1398,7 @@ def _export_matplotlib(
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(42.0, (slot * 0.62) / n_s)
-                    zero_y = _ypt(max(ymin_v, 0.0))
+                    zero_y = _ypt(min(max(ymin_v, 0.0), ymax_v))
                     for idx_m, rw in enumerate(rows):
                         xlbl = str(rw.get(x_col, ""))
                         cx = x0 + (idx_m + 0.5) * slot
@@ -1338,15 +1430,21 @@ def _export_matplotlib(
                                     ev = 0.0
                             ex = bx + bw * 0.5
                             val_top_y = by
+                            val_bot_y = by + bh
                             if ev > 0:
                                 ey_hi, ey_lo = _ypt(yv + ev), _ypt(yv - ev)
                                 ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)
                                 ax.plot([ex - 3.8, ex + 3.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.90 * fs, zorder=6)
                                 ax.plot([ex - 3.8, ex + 3.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)
                                 val_top_y = min(ey_hi, by)
+                                val_bot_y = max(ey_lo, by + bh)
                             if n_m * n_s <= 14:
-                                ax.text(ex, val_top_y - 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
-                                        fontweight="bold", color="#0F172A", ha="center", va="bottom", zorder=7)
+                                if yv < 0:
+                                    ax.text(ex, val_bot_y + 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
+                                            fontweight="bold", color="#0F172A", ha="center", va="top", zorder=7)
+                                else:
+                                    ax.text(ex, val_top_y - 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
+                                            fontweight="bold", color="#0F172A", ha="center", va="bottom", zorder=7)
 
         # 5. Title, Panel a letter, schematic legend (with real arrowheads/T-bars/dots), caption
         if layout.title_rect and layout.title_lines:

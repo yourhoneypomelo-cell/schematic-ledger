@@ -332,10 +332,18 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         return data
 
     trimmed = copy.deepcopy(data)
-    # 1. Trim bulky list fields progressively while retaining counts and side-file pointers
+    # 0. Offload bulky selfcheck per-defect detail rows first while keeping full summary counts
+    sc = trimmed.get("selfcheck")
+    if isinstance(sc, dict) and isinstance(sc.get("results"), list) and len(sc["results"]) > 4:
+        trimmed["selfcheck"] = {k: v for k, v in sc.items() if k != "results"}
+        trimmed["selfcheck"]["results_omitted"] = len(sc["results"])
+        trimmed["selfcheck"]["full_file"] = "selfcheck.json"
+        if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
+            return trimmed
+
+    # 1. Trim bulky list fields FIRST while preserving 100% full-schema compliance_checks (D62)
     trim_targets = (
         ("content_map", "content_map.json", 12),
-        ("compliance_checks", "compliance_report.json", 22),
         ("sources", "evidence_units.json", 12),
         ("build_history", "build_history.json", 6),
         ("change_records", "edit_record.json", 10),
@@ -344,18 +352,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     for key, ptr, head_n in trim_targets:
         val = trimmed.get(key)
         if isinstance(val, list) and len(val) > head_n:
-            if key == "compliance_checks":
-                trimmed[key] = _prioritize_checks(val, head_n)
-                trimmed["check_summary"] = {
-                    "pass": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "pass"),
-                    "warn": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "warn"),
-                    "fail": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "fail"),
-                    "not_run": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "not_run"),
-                    "failed_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "fail"],
-                    "warn_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "warn"],
-                }
-            else:
-                trimmed[key] = val[:head_n]
+            trimmed[key] = val[:head_n]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": len(val),
@@ -364,22 +361,53 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
             if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
                 return trimmed
 
-    # 2. Switch to compact JSON formatting if still above cap
-    encoded_compact = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded_compact) <= max_bytes:
-        return trimmed
-
-    # 3. Further trim head counts down to 3 entries (still prioritizing fail/warn checks)
+    # 2. Further trim non-check lists down to 3 entries before ever touching compliance_checks
     for key, ptr, _ in trim_targets:
         val = trimmed.get(key)
         if isinstance(val, list) and len(val) > 3:
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
-            trimmed[key] = _prioritize_checks(val, 6) if key == "compliance_checks" else val[:3]
+            trimmed[key] = val[:3]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": total,
                 "full_file": ptr,
             }
+            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
+                return trimmed
+
+    # 3. Only trim compliance_checks if STILL over cap after trimming all non-check lists (keep full 6-key schema)
+    cc = trimmed.get("compliance_checks")
+    if isinstance(cc, list) and len(cc) > 22:
+        trimmed["compliance_checks"] = _prioritize_checks(cc, 22)
+        trimmed["check_summary"] = {
+            "pass": sum(1 for c in cc if isinstance(c, dict) and c.get("verdict") == "pass"),
+            "warn": sum(1 for c in cc if isinstance(c, dict) and c.get("verdict") == "warn"),
+            "fail": sum(1 for c in cc if isinstance(c, dict) and c.get("verdict") == "fail"),
+            "not_run": sum(1 for c in cc if isinstance(c, dict) and c.get("verdict") == "not_run"),
+            "failed_ids": [c.get("id") for c in cc if isinstance(c, dict) and c.get("verdict") == "fail"],
+            "warn_ids": [c.get("id") for c in cc if isinstance(c, dict) and c.get("verdict") == "warn"],
+        }
+        trimmed.setdefault("_truncated", {})["compliance_checks"] = {
+            "shown": len(trimmed["compliance_checks"]),
+            "total": len(cc),
+            "full_file": "compliance_report.json",
+        }
+        if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
+            return trimmed
+
+    # 4. Switch to compact JSON formatting if still above cap
+    encoded_compact = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded_compact) <= max_bytes:
+        return trimmed
+
+    if isinstance(trimmed.get("compliance_checks"), list) and len(trimmed["compliance_checks"]) > 6:
+        total_cc = trimmed.get("_truncated", {}).get("compliance_checks", {}).get("total", len(trimmed["compliance_checks"]))
+        trimmed["compliance_checks"] = _prioritize_checks(trimmed["compliance_checks"], 6)
+        trimmed.setdefault("_truncated", {})["compliance_checks"] = {
+            "shown": len(trimmed["compliance_checks"]),
+            "total": total_cc,
+            "full_file": "compliance_report.json",
+        }
     return trimmed
 
 

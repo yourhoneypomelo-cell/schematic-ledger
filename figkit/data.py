@@ -61,6 +61,7 @@ class BoundPanel:
     y_min: float
     y_max: float
     plot_rect: Rect
+    y_ticks: list[float] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +687,11 @@ def render_data_panel_svg(
 
     if not all_vals:
         all_lo, all_hi = [0.0], [1.0]
-    y_min, y_max, ticks = _nice_axis_bounds(min(all_lo), max(all_hi), include_zero=(chart == "bar"))
+    lo_bound, hi_bound = min(all_lo), max(all_hi)
+    if chart == "bar" and lo_bound < 0:
+        # Leave ~16% bottom headroom so negative bar value labels sit cleanly above the X-axis
+        lo_bound -= max(0.16 * max(abs(lo_bound), hi_bound - lo_bound), 0.25)
+    y_min, y_max, ticks = _nice_axis_bounds(lo_bound, hi_bound, include_zero=(chart == "bar"))
     y_span = (y_max - y_min) or 1.0
 
     # Inner geometry inside r — size left margin dynamically from actual Y-tick label width
@@ -1054,21 +1059,30 @@ def render_data_panel_svg(
             for px, py, row_idx, key_val, fv, ev in pts:
                 mark_id = f"mark-{letter}-s{s_i}-r{row_idx}"
                 if ev is not None and ev > 0:
-                    eb_y1 = y_to_pt(fv + ev)
+                    eb_y1 = y_to_pt(min(y_max, fv + ev))
                     eb_y2 = y_to_pt(max(y_min, fv - ev))
+                    cap = 3.2
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
                         f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.80"/>'
+                        f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
+                    )
+                    out.append(
+                        f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y1)}" '
+                        f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
+                    )
+                    out.append(
+                        f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
+                        f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
                     )
                 out.append(
                     f'      <circle id="{_esc(mark_id)}" class="data-mark line-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.80" '
-                    f'fill="{_esc(stroke_hex)}" stroke="#FFFFFF" stroke-width="0.75"/>'
+                    f'data-value="{_f(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
+                    f'fill="{_esc(stroke_hex)}" stroke="#FFFFFF" stroke-width="0.55"/>'
                 )
 
     out.append("    </g>")
@@ -1081,6 +1095,7 @@ def render_data_panel_svg(
         y_min=y_min,
         y_max=y_max,
         plot_rect=plot_rect,
+        y_ticks=list(ticks),
     )
 
 

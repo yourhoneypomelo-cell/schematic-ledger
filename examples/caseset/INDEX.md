@@ -13,7 +13,7 @@ All figures rebuild **byte-identically** from their gold ledgers/patches using `
 | `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 16696 | `927e81b90b126e1b7f186bcc0538b626ebd24df7e144fcb7e2dab0304eed9db4` |
 | `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 20331 | `11301db78354f583daba94eff8de00e8814ec06d02722276938dc00a711f5353` |
 | `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 23016 | `723ac769f678a739d3caee30ff7d32a651c921ba42573258ec783b4bdde4bc74` |
-| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1219 | `308bcc6153905e15ad77bedc7e0d8e8d4e98b574ca1e21c3da05935a8e38abef` |
+| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1191 | `8590140e0a00d99c7b4d0caad5ab6ed4f9baf01423493e2915e205d73e39b9e4` |
 
 ## How to Rebuild Any Case
 

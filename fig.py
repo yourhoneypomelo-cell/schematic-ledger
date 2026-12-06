@@ -780,8 +780,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     orig_copy.write_bytes(orig_svg.read_bytes())
 
     patched_svg = out_dir / "figure.svg"
-    patched_svg.write_text(pres.patched_svg_text, encoding="utf-8")
-    (versions_dir / "patched.svg").write_text(pres.patched_svg_text, encoding="utf-8")
+    patched_svg.write_bytes(pres.patched_svg_text.encode("utf-8"))
+    (versions_dir / "patched.svg").write_bytes(pres.patched_svg_text.encode("utf-8"))
     _write_json(out_dir / "edit_record.json", pres.to_edit_record(orig_svg, patched_svg))
 
     wo_exp = wo.get("export") if isinstance(wo.get("export"), dict) else {}

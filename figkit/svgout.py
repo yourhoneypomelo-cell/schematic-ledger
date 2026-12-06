@@ -48,10 +48,14 @@ _EXPLICIT_SCRIPT_RE = re.compile(r"([_^])\{([^}]+)\}")
 _CJK_ASCII_SPLIT_RE = re.compile(r"([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)")
 _CHEM_REACTION_ABBR_RE = re.compile(r"^(CO|O|N|H)(\d)(RR|ER|OR)$")
 _SIMPLE_ION_RE = re.compile(
-    rf"^({_ELEMENTS_2}|H|K|F|I|O|S)(\d?[+\-−])$"
+    rf"^({_ELEMENTS_2}|H|K|F|I|O|S)(\d?[+\-−]|δ[+\-−])$"
 )
+_CARBON_ION_RE = re.compile(r"^(C)(\d[+\-−]|δ[+\-−])$")
 _POLY_ION_RE = re.compile(
     r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO)(\d?[+\-−])$"
+)
+_PAREN_CHEM_RE = re.compile(
+    rf"^({_ELEMENTS_2}|H|C|N|O|P|S|K)\(([A-Za-z0-9]+)\)(\d{{1,2}}|x)$"
 )
 
 
@@ -62,7 +66,7 @@ def _f(v: float) -> str:
 
 
 def _esc(text: str) -> str:
-    return escape(text, {'"': "&quot;", "'": "&apos;"})
+    return escape(text, {'"': "&quot;", "'": "&apos;"}).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def _font_stack(primary: str) -> str:
@@ -194,14 +198,20 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
         runs.append((m_rr.group(2), "sub"))
         runs.append((m_rr.group(3), ""))
         return runs
+    # Parenthesized inorganic formulas e.g. Ni(OH)2, Ni(OH)x, Ca(OH)2, Fe(OH)3, Mg(OH)2
+    m_pchem = _PAREN_CHEM_RE.match(body)
+    if m_pchem:
+        runs.append((f"{m_pchem.group(1)}({m_pchem.group(2)})", ""))
+        runs.append((m_pchem.group(3), "sub"))
+        return runs
     # Polyatomic ions e.g. NO3-, SO42-, NH4+, OH-, HCO3-, CO32-
     m_pion = _POLY_ION_RE.match(body)
     if m_pion:
         runs.extend(_split_chemical_part(m_pion.group(1)))
         runs.append((m_pion.group(2), "sup"))
         return runs
-    # Simple monatomic ions e.g. Fe2+, Cu2+, Ca2+, H+, Na+, Cl-, O2-
-    m_ion = _SIMPLE_ION_RE.match(body)
+    # Simple monatomic ions e.g. Fe2+, Cu2+, Ca2+, H+, Na+, Cl-, O2-, Auδ+, C2+
+    m_ion = _SIMPLE_ION_RE.match(body) or _CARBON_ION_RE.match(body)
     if m_ion:
         runs.append((m_ion.group(1), ""))
         runs.append((m_ion.group(2), "sup"))
@@ -234,7 +244,14 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
                 continue
             if sp in ("-", "–", "/"):
                 runs.append((sp, ""))
-            elif _CHEM_REACTION_ABBR_RE.match(sp) or _POLY_ION_RE.match(sp) or _SIMPLE_ION_RE.match(sp):
+            elif (
+                _UNIT_EXP_RE.match(sp)
+                or _CHEM_REACTION_ABBR_RE.match(sp)
+                or _PAREN_CHEM_RE.match(sp)
+                or _POLY_ION_RE.match(sp)
+                or _SIMPLE_ION_RE.match(sp)
+                or _CARBON_ION_RE.match(sp)
+            ):
                 runs.extend(_tokenize_ascii_token(sp))
             elif _is_chemical_formula_part(sp):
                 runs.extend(_split_chemical_part(sp))

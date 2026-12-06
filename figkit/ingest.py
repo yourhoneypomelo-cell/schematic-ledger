@@ -158,11 +158,12 @@ def probe_environment() -> dict[str, Any]:
     """Probe Python modules, CLI tools, and installed fonts with short timeouts."""
     py_mods: dict[str, Any] = {}
     for mod in ("fitz", "pypdf", "matplotlib", "PIL", "playwright", "pytesseract", "cairosvg"):
-        spec = importlib.util.find_spec(mod)
+        probe_mod = "pymupdf" if (mod == "fitz" and importlib.util.find_spec("pymupdf") is not None) else mod
+        spec = importlib.util.find_spec(probe_mod)
         if spec is not None:
             ver = "installed"
             try:
-                m = __import__(mod)
+                m = __import__(probe_mod)
                 ver = str(getattr(m, "__version__", getattr(m, "VersionBind", "installed")))
             except Exception:
                 ver = "import_error"
@@ -244,7 +245,10 @@ def _extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[tupl
 
     if tools["python_modules"]["fitz"]["available"]:
         try:
-            import fitz  # type: ignore
+            try:
+                import pymupdf as fitz  # type: ignore
+            except ImportError:
+                import fitz  # type: ignore
 
             doc = fitz.open(str(pdf_path))
             for idx, page in enumerate(doc, 1):
@@ -322,7 +326,10 @@ def _ocr_pdf_page(
             img_p: Optional[Path] = None
             if use_fitz:
                 try:
-                    import fitz  # type: ignore
+                    try:
+                        import pymupdf as fitz  # type: ignore
+                    except ImportError:
+                        import fitz  # type: ignore
 
                     doc = fitz.open(str(pdf_path))
                     page = doc[page_no - 1]

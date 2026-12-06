@@ -42,9 +42,17 @@ _KNOWN_CHEM_FORMULAS = {
 }
 
 _UNIT_EXP_RE = re.compile(
-    r"^(cm|mm|nm|μm|um|m|s|min|h|L|mL|mol|mmol|K|g|mg|kg)((?:[-−]?\d+))$"
+    r"^(?:(cm|mm|nm|μm|um|min|mL|mol|mmol|mg|kg)([-−]?\d)|(m)([-−]\d|[23])|(s|h|L|K|g)([-−]\d))$"
 )
 _EXPLICIT_SCRIPT_RE = re.compile(r"([_^])\{([^}]+)\}")
+_CJK_ASCII_SPLIT_RE = re.compile(r"([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)")
+_CHEM_REACTION_ABBR_RE = re.compile(r"^(CO|O|N|H)(\d)(RR|ER|OR)$")
+_SIMPLE_ION_RE = re.compile(
+    rf"^({_ELEMENTS_2}|H|K|F|I|O|S)(\d?[+\-−])$"
+)
+_POLY_ION_RE = re.compile(
+    r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO)(\d?[+\-−])$"
+)
 
 
 def _f(v: float) -> str:
@@ -59,9 +67,13 @@ def _esc(text: str) -> str:
 
 def _font_stack(primary: str) -> str:
     p = (primary or "Arial").strip()
-    if p.lower() in ("arial", "helvetica"):
-        return "Arial, Helvetica, DejaVu Sans, sans-serif"
-    return f"{p}, Arial, Helvetica, DejaVu Sans, sans-serif"
+    base = (
+        "Arial, Liberation Sans, Helvetica, DejaVu Sans, "
+        "WenQuanYi Zen Hei, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif"
+    )
+    if p.lower() in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
+        return base
+    return f"{p}, {base}"
 
 
 def _is_chemical_formula_part(part: str) -> bool:
@@ -161,6 +173,80 @@ def _tokenize_sci_scripts(text: str) -> list[tuple[str, str]]:
     return _merge_runs(_tokenize_plain_sci(text))
 
 
+def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
+    """Tokenize a single non-CJK scientific body into (text, script) runs without false protein/site subscripts."""
+    runs: list[tuple[str, str]] = []
+    if not body:
+        return runs
+
+    # Unit exponent e.g. cm-2, cm−2, min-1, s-1, cm-3, m2 (protects K63/S655/H3)
+    m_unit = _UNIT_EXP_RE.match(body)
+    if m_unit:
+        u_base = m_unit.group(1) or m_unit.group(3) or m_unit.group(5) or ""
+        u_exp = m_unit.group(2) or m_unit.group(4) or m_unit.group(6) or ""
+        runs.append((u_base, ""))
+        runs.append((u_exp, "sup"))
+        return runs
+    # Electrocatalysis reaction abbreviations: CO2RR, O2RR, N2RR, H2ER
+    m_rr = _CHEM_REACTION_ABBR_RE.match(body)
+    if m_rr:
+        runs.append((m_rr.group(1), ""))
+        runs.append((m_rr.group(2), "sub"))
+        runs.append((m_rr.group(3), ""))
+        return runs
+    # Polyatomic ions e.g. NO3-, SO42-, NH4+, OH-, HCO3-, CO32-
+    m_pion = _POLY_ION_RE.match(body)
+    if m_pion:
+        runs.extend(_split_chemical_part(m_pion.group(1)))
+        runs.append((m_pion.group(2), "sup"))
+        return runs
+    # Simple monatomic ions e.g. Fe2+, Cu2+, Ca2+, H+, Na+, Cl-, O2-
+    m_ion = _SIMPLE_ION_RE.match(body)
+    if m_ion:
+        runs.append((m_ion.group(1), ""))
+        runs.append((m_ion.group(2), "sup"))
+        return runs
+    # Carrier charge e- / h+
+    if body in ("e-", "e−"):
+        runs.append(("e", ""))
+        runs.append((body[1:], "sup"))
+    elif body == "h+":
+        runs.append(("h", ""))
+        runs.append(("+", "sup"))
+    # Bandgap Eg=2.7 or Eg
+    elif re.match(r"^Eg(=.*)?$", body):
+        runs.append(("E", ""))
+        runs.append(("g", "sub"))
+        if len(body) > 2:
+            runs.append((body[2:], ""))
+    # Adsorbed intermediate ending with '*' (e.g. COH*, *CO)
+    elif body.endswith("*") and len(body) >= 2 and body[:-1].isalpha():
+        runs.append((body[:-1], ""))
+        runs.append(("*", "sup"))
+    elif body.startswith("*") and len(body) >= 2 and _is_chemical_formula_part(body):
+        runs.extend(_split_chemical_part(body))
+    # Hyphenated or slash-separated chemical composites e.g. SnO2-Ti3C2, ITO/SnO2-Ti3C2/CH3NH3PbI3/...
+    # Guard biological phosphorylation/site tokens such as p-PHF2(S655) and K63-linked
+    elif any(sep in body for sep in ("-", "/", "–")):
+        subparts = re.split(r"([-–/])", body)
+        for sp in subparts:
+            if not sp:
+                continue
+            if sp in ("-", "–", "/"):
+                runs.append((sp, ""))
+            elif _CHEM_REACTION_ABBR_RE.match(sp) or _POLY_ION_RE.match(sp) or _SIMPLE_ION_RE.match(sp):
+                runs.extend(_tokenize_ascii_token(sp))
+            elif _is_chemical_formula_part(sp):
+                runs.extend(_split_chemical_part(sp))
+            else:
+                runs.append((sp, ""))
+    elif _is_chemical_formula_part(body):
+        runs.extend(_split_chemical_part(body))
+    else:
+        runs.append((body, ""))
+    return runs
+
+
 def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
     runs: list[tuple[str, str]] = []
     # Split preserving exact whitespace so joining runs recovers `text` identically
@@ -171,61 +257,24 @@ def _tokenize_plain_sci(text: str) -> list[tuple[str, str]]:
             runs.append((chunk, ""))
             continue
 
-        # Strip outer punctuation while preserving it verbatim
-        m_wrap = re.match(r"^([(\[{]*)(.*?)([)\]},;:.]*)$", chunk)
-        assert m_wrap is not None
-        lead, body, trail = m_wrap.group(1), m_wrap.group(2), m_wrap.group(3)
-        if lead:
-            runs.append((lead, ""))
-
-        if not body:
+        # Split CJK/fullwidth spans from adjacent ASCII chemical formulas (e.g. CO2气体原料, C2H4产物, Fe2+位点)
+        sub_chunks = _CJK_ASCII_SPLIT_RE.split(chunk) if _CJK_ASCII_SPLIT_RE.search(chunk) else [chunk]
+        for sub in sub_chunks:
+            if not sub:
+                continue
+            if _CJK_ASCII_SPLIT_RE.fullmatch(sub):
+                runs.append((sub, ""))
+                continue
+            # Strip outer punctuation while preserving it verbatim
+            m_wrap = re.match(r"^([(\[{]*)(.*?)([)\]},;:.]*)$", sub)
+            assert m_wrap is not None
+            lead, body, trail = m_wrap.group(1), m_wrap.group(2), m_wrap.group(3)
+            if lead:
+                runs.append((lead, ""))
+            if body:
+                runs.extend(_tokenize_ascii_token(body))
             if trail:
                 runs.append((trail, ""))
-            continue
-
-        # Unit exponent e.g. cm-2, cm−2, min-1, s-1, cm-3, m2
-        m_unit = _UNIT_EXP_RE.match(body)
-        if m_unit:
-            runs.append((m_unit.group(1), ""))
-            runs.append((m_unit.group(2), "sup"))
-        # Carrier charge e- / h+
-        elif body in ("e-", "e−"):
-            runs.append(("e", ""))
-            runs.append((body[1:], "sup"))
-        elif body == "h+":
-            runs.append(("h", ""))
-            runs.append(("+", "sup"))
-        # Bandgap Eg=2.7 or Eg
-        elif re.match(r"^Eg(=.*)?$", body):
-            runs.append(("E", ""))
-            runs.append(("g", "sub"))
-            if len(body) > 2:
-                runs.append((body[2:], ""))
-        # Adsorbed intermediate ending with '*' (e.g. COH*, *CO)
-        elif body.endswith("*") and len(body) >= 2 and body[:-1].isalpha():
-            runs.append((body[:-1], ""))
-            runs.append(("*", "sup"))
-        elif body.startswith("*") and len(body) >= 2 and _is_chemical_formula_part(body):
-            runs.extend(_split_chemical_part(body))
-        # Hyphenated or slash-separated chemical composites e.g. SnO2-Ti3C2, ITO/SnO2-Ti3C2/CH3NH3PbI3/...
-        elif any(sep in body for sep in ("-", "/", "–")):
-            subparts = re.split(r"([-–/])", body)
-            for sp in subparts:
-                if not sp:
-                    continue
-                if sp in ("-", "–", "/"):
-                    runs.append((sp, ""))
-                elif _is_chemical_formula_part(sp):
-                    runs.extend(_split_chemical_part(sp))
-                else:
-                    runs.append((sp, ""))
-        elif _is_chemical_formula_part(body):
-            runs.extend(_split_chemical_part(body))
-        else:
-            runs.append((body, ""))
-
-        if trail:
-            runs.append((trail, ""))
     return runs
 
 

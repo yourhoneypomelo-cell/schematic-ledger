@@ -642,13 +642,17 @@ def render_data_panel_svg(
     err_spec = pspec.err or data_spec.err
     err_cols = [_resolve_col_selector(c.strip(), table) for c in err_spec.split(",") if c.strip()] if err_spec else []
 
+    explicit_ylabel = (pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
+    explicit_xlabel = (pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
     title_raw = pspec.title or (
-        f"{_format_sci_label(pspec.unit or y_spec)} by {_format_sci_label(x_col)}"
-        if (pspec.unit or y_spec)
+        f"{_format_sci_label(explicit_ylabel or pspec.unit or y_spec)} by {_format_sci_label(explicit_xlabel or x_col)}"
+        if (explicit_ylabel or pspec.unit or y_spec)
         else placed_panel.title
     )
-    y_axis_label = _format_sci_label(pspec.unit or data_spec.unit or y_cols[0] if y_cols else "")
-    x_axis_label = _format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col)
+    y_axis_label = _format_sci_label(explicit_ylabel or pspec.unit or data_spec.unit or (y_cols[0] if y_cols else ""))
+    x_axis_label = _format_sci_label(explicit_xlabel) if explicit_xlabel else (
+        _format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col)
+    )
 
     # Legend items: categories for single-series bar chart, or series names for multi-series / line chart
     if chart == "bar" and len(y_cols) == 1:
@@ -783,7 +787,7 @@ def render_data_panel_svg(
                 f'data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(col_hex)}">'
             )
             out.append(
-                f'          <rect x="{_f(cur_x)}" y="{_f(leg_y + 0.5)}" width="7.50" height="6.00" '
+                f'          <rect id="legend-swatch-{_esc(letter)}-{c_idx}" x="{_f(cur_x)}" y="{_f(leg_y + 0.5)}" width="7.50" height="6.00" '
                 f'rx="1.20" fill="{_esc(col_hex)}" stroke="#334155" stroke-width="0.45"/>'
             )
             out.append(

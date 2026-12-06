@@ -1,7 +1,7 @@
 """figkit: deterministic scientific schematic generation, verification and editing toolkit."""
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
@@ -75,12 +75,12 @@ GROUP_PALETTE = (
 )
 
 EDGE_STYLES = {
-    "->":  {"stroke": "#0F766E", "width": 1.35, "dash": "",    "legend": "Activation / promotion"},
-    "-|":  {"stroke": "#C0392B", "width": 1.40, "dash": "",    "legend": "Inhibition / repression"},
-    "--":  {"stroke": "#475569", "width": 1.30, "dash": "",    "legend": "Binding / association"},
-    "=>":  {"stroke": "#1D4ED8", "width": 1.45, "dash": "",    "legend": "Conversion / next step"},
-    "..>": {"stroke": "#6B7280", "width": 1.25, "dash": "4,3", "legend": "Proposed / hedged"},
-    "<->": {"stroke": "#0369A1", "width": 1.35, "dash": "",    "legend": "Mutual interaction"},
+    "->":  {"stroke": "#0F766E", "width": 1.35, "dash": "",    "legend": "Activation / promotion", "legend_cn": "激活 / 促进"},
+    "-|":  {"stroke": "#C0392B", "width": 1.40, "dash": "",    "legend": "Inhibition / repression", "legend_cn": "抑制 / 阻遏"},
+    "--":  {"stroke": "#475569", "width": 1.30, "dash": "",    "legend": "Binding / association", "legend_cn": "结合 / 相互作用"},
+    "=>":  {"stroke": "#1D4ED8", "width": 1.45, "dash": "",    "legend": "Conversion / next step", "legend_cn": "转化 / 下一步"},
+    "..>": {"stroke": "#6B7280", "width": 1.25, "dash": "4,3", "legend": "Proposed / hedged", "legend_cn": "推测 / 待验证"},
+    "<->": {"stroke": "#0369A1", "width": 1.35, "dash": "",    "legend": "Mutual interaction", "legend_cn": "双向作用"},
 }
 
 DATA_PALETTE = (

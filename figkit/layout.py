@@ -1282,19 +1282,25 @@ def layout_figure(
 
     scale_note = ""
     raw_caption = ledger.caption_text()
-    if fig.scale == "none" and "not to scale" not in raw_caption.lower():
-        scale_note = "Schematic, not to scale."
+    _is_cn_fig = _is_chinese_dominant(ledger)
+    _has_scale_note = ("not to scale" in raw_caption.lower()) or any(
+        k in raw_caption for k in ("非按比例", "不按比例", "未按比例")
+    )
+    if fig.scale == "none" and not _has_scale_note:
+        scale_note = "示意图，非按比例绘制。" if _is_cn_fig else "Schematic, not to scale."
         raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
     elif fig.scale == "proportional":
         if scale_distortion > 1.5:
             scale_note = (
-                f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
+                f"示意图，非按比例绘制（真实比例 {scale_true_ratio:.1f}:1，图示 {scale_drawn_ratio:.1f}:1；已标注标称数值）。"
+                if _is_cn_fig
+                else f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
                 f"{scale_drawn_ratio:.1f}:1; nominal values labeled)."
             )
-            if "not to scale" not in raw_caption.lower():
+            if not _has_scale_note:
                 raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
         else:
-            scale_note = "Layer heights drawn proportional to nominal values."
+            scale_note = "层厚按标称数值比例绘制。" if _is_cn_fig else "Layer heights drawn proportional to nominal values."
 
     caption_lines: list[str] = []
     caption_rect: Optional[Rect] = None
@@ -1549,13 +1555,24 @@ def _route_edges(
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
             side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
             ss, ds = side, side
-        # Avoid crossing a target group's top header text (P5): whenever an edge enters a grouped node
-        # from OUTSIDE its group (cross-column OR same-column), enter cleanly from its horizontal side below the header bar!
+        # Avoid crossing a target group's top header text (P5): keep top entry ONLY when the group
+        # header can cleanly align left or right clear of dr.cx; otherwise enter from horizontal side below header bar.
         if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
             src_grp = node_by_id[e.src].spec.group if e.src in node_by_id else None
             if dst_grp and dst_grp != src_grp:
-                ds = "left" if sr.cx <= dr.cx else "right"
+                pg_obj = next((g for g in placed_groups if g.spec.id == dst_grp), None)
+                top_clear = False
+                if pg_obj is not None:
+                    hr = pg_obj.header_rect
+                    tw = max((measure_text_pt(ln, pg_obj.font_size, bold=True) for ln in pg_obj.label_lines), default=40.0)
+                    # Check if either left-aligned or right-aligned header clears dr.cx by >= 10 pt
+                    left_end_x = hr.x + 10.0 + tw
+                    right_start_x = hr.x2 - 10.0 - tw
+                    if (dr.cx > left_end_x + 10.0) or (dr.cx < right_start_x - 10.0):
+                        top_clear = True
+                if not top_clear:
+                    ds = "left" if sr.cx <= dr.cx else "right"
         edge_sides.append((ss, ds))
 
         # Sort key along the face axis so ports don't twist/cross
@@ -2025,7 +2042,7 @@ def _place_edge_labels(
                             and any(_seg_intersects_rect(oa, ob, cand) for oa, ob in osegs)
                         )
                         hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
-                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
+                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand.inflated(2.5)))
                         score = (
                             hits_raw_node * 8000.0
                             + hits_lbl * 5000.0
@@ -2078,6 +2095,26 @@ _HEDGED_LEGEND_LABELS = {
     "..>": "Proposed / hedged",
 }
 
+_HEDGED_LEGEND_LABELS_CN = {
+    "->": "推测激活 / 待验证",
+    "-|": "推测抑制 / 待验证",
+    "--": "推测结合 / 待验证",
+    "=>": "推测转化 / 待验证",
+    "<->": "推测双向作用",
+    "..>": "推测 / 待验证",
+}
+
+
+def _is_chinese_dominant(ledger: Ledger) -> bool:
+    sample = " ".join(
+        [ledger.figure.title]
+        + [n.label for n in ledger.nodes]
+        + [g.label for g in ledger.groups]
+        + [e.verb for e in ledger.edges]
+    )
+    cjk_n = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    return cjk_n >= 4
+
 
 def _layout_legend(
     ledger: Ledger,
@@ -2097,16 +2134,24 @@ def _layout_legend(
     if not used_keys and not has_pert:
         return None, []
 
+    is_cn = _is_chinese_dominant(ledger)
     entries: list[tuple[str, str, str, str, str]] = []
     for op, is_hedged_dashed in used_keys:
         st = EDGE_STYLES.get(op, EDGE_STYLES["->"])
+        base_lbl = str(st.get("legend_cn", st["legend"]) if is_cn else st["legend"])
         if is_hedged_dashed:
-            lbl = _HEDGED_LEGEND_LABELS.get(op, f"Proposed / hedged ({st['legend']})")
+            hmap = _HEDGED_LEGEND_LABELS_CN if is_cn else _HEDGED_LEGEND_LABELS
+            lbl = hmap.get(op, f"推测（{base_lbl}）" if is_cn else f"Proposed / hedged ({base_lbl})")
             entries.append(("edge", op, lbl, str(st["stroke"]), "4,3"))
         else:
-            entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
+            entries.append(("edge", op, base_lbl, str(st["stroke"]), str(st["dash"])))
     if has_pert:
-        entries.append(("note", "pert", "Perturbation-inferred relation (recorded in content_map)", "#64748B", ""))
+        pert_lbl = (
+            "扰动推断关系（详见 content_map）"
+            if is_cn
+            else "Perturbation-inferred relation (recorded in content_map)"
+        )
+        entries.append(("note", "pert", pert_lbl, "#64748B", ""))
 
     pad_x = 8.0
     pad_y = 6.0

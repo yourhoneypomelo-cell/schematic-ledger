@@ -278,7 +278,7 @@ def apply_svg_patch(
     extra_protected_ids: Optional[list[str]] = None,
 ) -> PatchResult:
     """Apply patch operations sequentially on raw SVG text, verifying byte preservation on every step."""
-    orig_text = svg_path.read_text(encoding="utf-8")
+    orig_text = svg_path.read_bytes().decode("utf-8")
     current = orig_text
     protected: set[str] = set(extra_protected_ids or [])
     for op in ops:

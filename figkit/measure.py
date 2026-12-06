@@ -428,7 +428,10 @@ def measure_pdf(
 
     # 1. PyMuPDF (most accurate font embedding + MediaBox + Unicode text extraction)
     try:
-        import fitz  # type: ignore
+        try:
+            import pymupdf as fitz  # type: ignore
+        except ImportError:
+            import fitz  # type: ignore
 
         doc = fitz.open(str(pdf_path))
         if doc.page_count > 0:

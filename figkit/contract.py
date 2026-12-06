@@ -13,7 +13,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,7 +74,7 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
     else:
         notes.append("case.json not found in input directory; using default 7-field contract")
 
-    case_id = str(raw_case.get("case_id") or raw_case.get("id") or input_dir.name or "UNKNOWN-CASE")
+    case_id = str(raw_case.get("case_id") or input_dir.name or "UNKNOWN-CASE")
     oc = raw_case.get("output_contract")
     shape = "default"
     required_fields: list[str] = list(DEFAULT_CONTRACT_FIELDS)
@@ -117,13 +116,6 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
             "relations.json",
         ),
     )
-    if wo_path is None and isinstance(raw_case.get("workorder"), str) and raw_case["workorder"].strip():
-        wo_rel = Path(raw_case["workorder"].strip())
-        for sd in search_dirs:
-            cand_wo = (sd / wo_rel) if not wo_rel.is_absolute() else wo_rel
-            if cand_wo.is_file():
-                wo_path = cand_wo
-                break
     if wo_path is None and input_dir.is_dir():
         for cand in sorted(input_dir.rglob("*workorder*.json")):
             wo_path = cand
@@ -131,21 +123,9 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
     workorder: dict[str, Any] = {}
     if wo_path is not None:
         try:
-            loaded_wo = json.loads(wo_path.read_text(encoding="utf-8-sig", errors="replace"))
-            if isinstance(loaded_wo, dict):
-                workorder = loaded_wo
-            elif isinstance(loaded_wo, list):
-                workorder = {"relations": loaded_wo}
+            workorder = json.loads(wo_path.read_text(encoding="utf-8-sig", errors="replace"))
         except Exception as exc:
             notes.append(f"Failed to parse workorder {wo_path.name}: {exc}")
-    elif isinstance(raw_case.get("workorder"), dict):
-        workorder = dict(raw_case["workorder"])
-    elif any(k in raw_case for k in ("required_elements", "required_edits", "edit_request", "figure_id", "export")):
-        workorder = {
-            k: raw_case[k]
-            for k in ("required_elements", "required_edits", "edit_request", "protected_ids", "figure_id", "figure_kind", "export", "source_files")
-            if k in raw_case
-        }
 
     # Locate task.md
     task_path = _find_file(search_dirs, ("task.md", "prompt.md"))
@@ -253,19 +233,16 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
         if isinstance(val, str) and val.strip():
             raw_pairs.append((k, val.strip()))
 
-    for src_dict in (contract.workorder, contract.raw_case):
-        if not isinstance(src_dict, dict):
-            continue
-        for wo_key in ("output_files", "deliverables"):
-            wf = src_dict.get(wo_key)
-            if isinstance(wf, dict):
-                for k, val in wf.items():
-                    if isinstance(val, str) and val.strip():
-                        raw_pairs.append((str(k), val.strip()))
-            elif isinstance(wf, list):
-                for idx, val in enumerate(wf):
-                    if isinstance(val, str) and val.strip():
-                        raw_pairs.append((f"{wo_key}_{idx}", val.strip()))
+    for wo_key in ("output_files", "deliverables"):
+        wf = contract.workorder.get(wo_key)
+        if isinstance(wf, dict):
+            for k, val in wf.items():
+                if isinstance(val, str) and val.strip():
+                    raw_pairs.append((str(k), val.strip()))
+        elif isinstance(wf, list):
+            for idx, val in enumerate(wf):
+                if isinstance(val, str) and val.strip():
+                    raw_pairs.append((f"{wo_key}_{idx}", val.strip()))
 
     out_root = out_dir.resolve()
     targets: list[tuple[str, str, Path]] = []
@@ -280,12 +257,7 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
             except ValueError:
                 dest = out_root / p_raw.name
         else:
-            rel_norm = rel.replace("\\", "/").lstrip("./")
-            for pref in ("output/", "outputs/", f"{out_root.name}/"):
-                if rel_norm.lower().startswith(pref.lower()) and len(rel_norm) > len(pref):
-                    rel_norm = rel_norm[len(pref):]
-                    break
-            cand = (out_root / rel_norm).resolve()
+            cand = (out_root / rel).resolve()
             try:
                 cand.relative_to(out_root)
                 dest = cand
@@ -295,21 +267,9 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
         suf = dest.suffix.lower()
         name_l = dest.name.lower()
         key_l = key.lower()
-        if suf == ".png" and (
-            "before_after" in name_l
-            or "before_after" in key_l
-            or re.search(r"(?:^|[_\-\s])diff(?:$|[_\-\s.])", name_l)
-            or re.search(r"(?:^|[_\-\s])diff(?:$|[_\-\s])", key_l)
-            or (
-                ("comparison" in name_l or "comparison" in key_l)
-                and any(t in name_l or t in key_l for t in ("before", "after", "edit", "v1", "v2"))
-            )
-        ):
-            kind = "before_after"
-        else:
-            kind = ext_to_kind.get(suf, "")
+        kind = ext_to_kind.get(suf, "")
         if not kind:
-            if suf == ".md" and any(tok in name_l or tok in key_l for tok in ("report", "change", "edit")):
+            if suf == ".md" and ("report" in name_l or "report" in key_l):
                 kind = "report"
             elif suf == ".json":
                 if "content_map" in name_l or "content_map" in key_l:
@@ -318,8 +278,6 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
                     kind = "compliance_report"
                 elif "edit" in name_l or "edit" in key_l:
                     kind = "edit_record"
-                elif name_l == "result.json" or name_l.endswith("_result.json") or key_l in ("result", "result_json"):
-                    kind = "result"
         if not kind:
             continue
         dkey = f"{key}:{dest}"
@@ -340,8 +298,6 @@ def mirror_contract_deliverables(
     Returns `{contract_key: str(dest_path)}` for keys present in `contract.required_fields`.
     """
     src_map: dict[str, Path] = dict(format_paths)
-    if "tif" in src_map and "tiff" not in src_map:
-        src_map["tiff"] = src_map["tif"]
     if aux_paths:
         src_map.update({k: v for k, v in aux_paths.items() if v is not None})
 
@@ -359,355 +315,71 @@ def mirror_contract_deliverables(
 
 
 def _prioritize_checks(checks: list[Any], limit: int) -> list[Any]:
-    """Keep all fail/warn/not_run checks AND core CT/EX/WO/VE/DT/CP checks first before slicing remaining pass checks."""
+    """Keep all fail/warn/not_run checks first before slicing pass checks under size cap."""
     if len(checks) <= limit:
         return checks
-    core_prefixes = ("CT", "EX", "WO", "VE", "DT", "CP")
-    non_pass = [c for c in checks if isinstance(c, dict) and c.get("verdict") != "pass"]
-    core_pass = [
-        c for c in checks
-        if isinstance(c, dict)
-        and c.get("verdict") == "pass"
-        and str(c.get("id", "")).startswith(core_prefixes)
-    ]
-    priority_ids = {id(c) for c in non_pass} | {id(c) for c in core_pass}
-    priority = non_pass + core_pass
-    passing = [c for c in checks if id(c) not in priority_ids]
+    priority = [c for c in checks if isinstance(c, dict) and c.get("verdict") != "pass"]
+    passing = [c for c in checks if not (isinstance(c, dict) and c.get("verdict") != "pass")]
     if len(priority) >= limit:
         return priority[:limit]
     return priority + passing[: limit - len(priority)]
 
 
-def _stratify_content_map(items: list[Any], limit: int) -> list[Any]:
-    """Preserve a representative mix of group/node/edge/data_mark entries when content_map must be trimmed."""
-    if len(items) <= limit:
-        return items
-    buckets: dict[str, list[Any]] = {}
-    for it in items:
-        k = str(it.get("kind", "other")) if isinstance(it, dict) else "other"
-        buckets.setdefault(k, []).append(it)
-    out: list[Any] = []
-    idx = 0
-    keys = list(buckets.keys())
-    while len(out) < limit and keys:
-        added = False
-        for k in list(keys):
-            if idx < len(buckets[k]):
-                out.append(buckets[k][idx])
-                added = True
-                if len(out) >= limit:
-                    break
-        if not added:
-            break
-        idx += 1
-    return out
-
-
 def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -> dict[str, Any]:
-    """Keep result.json strictly <= 32 KB in pretty multi-line indent=2 JSON while preserving ALL checks, groups, nodes, and edges."""
-    def _pretty_len(obj: dict[str, Any]) -> int:
-        return len((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-
-    def _compact_len(obj: dict[str, Any]) -> int:
-        return len((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-
-    if _pretty_len(data) <= max_bytes:
+    """Keep result.json strictly <= 32 KB while preserving ALL non-pass checks and side-file pointers."""
+    encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(encoded) <= max_bytes:
         return data
 
     trimmed = copy.deepcopy(data)
-
-    # Always preserve full check_summary counts/IDs whenever trimming is triggered
-    raw_chks = trimmed.get("compliance_checks")
-    if isinstance(raw_chks, list) and raw_chks:
-        trimmed["check_summary"] = {
-            "pass": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "pass"),
-            "warn": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "warn"),
-            "fail": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "fail"),
-            "not_run": sum(1 for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "not_run"),
-            "failed_ids": [c.get("id") for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "fail"],
-            "warn_ids": [c.get("id") for c in raw_chks if isinstance(c, dict) and c.get("verdict") == "warn"],
-        }
-
-    # Step 1a: Offload bulky per-cell data_mark/error_bar entries first (full list is ALWAYS saved in output/content_map.json!)
-    # so schematic groups, nodes, edges, and pretty indent=2 formatting are NEVER evicted by large data tables.
-    raw_cm = trimmed.get("content_map")
-    if isinstance(raw_cm, list):
-        schem_cm = [it for it in raw_cm if not (isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar"))]
-        data_cm = [it for it in raw_cm if isinstance(it, dict) and it.get("kind") in ("data_mark", "error_bar")]
-        if data_cm:
-            trimmed["content_map"] = schem_cm
-            trimmed.setdefault("_truncated", {})["content_map.data_marks"] = {
-                "shown": 0,
-                "total": len(data_cm),
-                "full_file": "content_map.json",
-            }
-            if _pretty_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 1b: Compact bulky diagnostic sub-objects whose full records already live in output/
-    sc = trimmed.get("selfcheck")
-    if isinstance(sc, dict) and isinstance(sc.get("results"), list) and len(sc["results"]) > 0:
-        trimmed["selfcheck"] = {
-            k: v for k, v in sc.items() if k != "results"
-        }
-        trimmed["selfcheck"]["record_path"] = "selfcheck_record.json"
-        if _pretty_len(trimmed) <= max_bytes:
-            return trimmed
-
-    cr = trimmed.get("change_records")
-    if isinstance(cr, dict):
-        for list_k in ("applied", "refused", "dangling_connectors"):
-            lv = cr.get(list_k)
-            if isinstance(lv, list) and len(lv) > 25:
-                cr[list_k] = lv[:25]
-                trimmed.setdefault("_truncated", {})[f"change_records.{list_k}"] = {
-                    "shown": 25, "total": len(lv), "full_file": "edit_record.json",
-                }
-        if _pretty_len(trimmed) <= max_bytes:
-            return trimmed
-
-    # Step 1c: Deduplicate verbose inline content_map fields (hoist unique sentences into `source_excerpts`,
-    # drop redundant single-item `sources == [source_id]`, compact `export_check` keys) so 100% of schematic
-    # content_map AND 100% full-schema compliance_checks fit in <= 32 KB pretty indent=2 JSON!
-    cm_now = trimmed.get("content_map")
-    if isinstance(cm_now, list) and cm_now:
-        compacted_cm: list[Any] = []
-        source_excerpts: dict[str, str] = {}
-        changed_cm = False
-        for it in cm_now:
-            if not isinstance(it, dict):
-                compacted_cm.append(it)
-                continue
-            cit = dict(it)
-            for opt_k in ("cond", "why", "locator"):
-                if opt_k in cit and not cit[opt_k]:
-                    cit.pop(opt_k, None)
-                    changed_cm = True
-            sid = str(cit.get("source_id") or "").strip()
-            srcs = cit.get("sources")
-            if sid and isinstance(srcs, list) and srcs == [sid]:
-                cit.pop("sources", None)
-                changed_cm = True
-            sent = cit.get("sentence")
-            if sid and isinstance(sent, str) and sent.strip():
-                if sid not in source_excerpts:
-                    s_clean = sent.strip()
-                    source_excerpts[sid] = (s_clean[:137] + "...") if len(s_clean) > 140 else s_clean
-                cit.pop("sentence", None)
-                changed_cm = True
-            elif isinstance(sent, str) and len(sent) > 84:
-                cit["sentence"] = sent[:81] + "..."
-                changed_cm = True
-            ec = cit.get("export_check")
-            if isinstance(ec, dict) and ("pdf_text_found" in ec or "png_ink_present" in ec):
-                cit["export_check"] = {
-                    k_short: v
-                    for k_short, v in (
-                        ("pdf", ec.get("pdf_text_found")),
-                        ("png", ec.get("png_ink_present")),
-                    )
-                    if v is not None
-                }
-                changed_cm = True
-            compacted_cm.append(cit)
-        if changed_cm:
-            trimmed["content_map"] = compacted_cm
-            if source_excerpts:
-                trimmed["source_excerpts"] = source_excerpts
-            if _pretty_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 2: Trim secondary lists (keep human_confirmation up to 20 to avoid circular REPORT.md truncation)
-    sec_trim_targets = (
+    # 1. Trim bulky list fields progressively while retaining counts and side-file pointers
+    trim_targets = (
+        ("content_map", "content_map.json", 12),
+        ("compliance_checks", "compliance_report.json", 22),
+        ("sources", "evidence_units.json", 12),
         ("build_history", "build_history.json", 6),
-        ("human_confirmation", "REPORT.md", 20),
-        ("sources", "content_map.json", 24),
-        ("change_records", "edit_record.json", 16),
+        ("change_records", "edit_record.json", 10),
+        ("human_confirmation", "REPORT.md", 10),
     )
-    for key, ptr, head_n in sec_trim_targets:
+    for key, ptr, head_n in trim_targets:
         val = trimmed.get(key)
         if isinstance(val, list) and len(val) > head_n:
-            trimmed[key] = val[:head_n]
+            if key == "compliance_checks":
+                trimmed[key] = _prioritize_checks(val, head_n)
+                trimmed["check_summary"] = {
+                    "pass": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "pass"),
+                    "warn": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "warn"),
+                    "fail": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "fail"),
+                    "not_run": sum(1 for c in val if isinstance(c, dict) and c.get("verdict") == "not_run"),
+                    "failed_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "fail"],
+                    "warn_ids": [c.get("id") for c in val if isinstance(c, dict) and c.get("verdict") == "warn"],
+                }
+            else:
+                trimmed[key] = val[:head_n]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": len(val),
                 "full_file": ptr,
             }
-            if _pretty_len(trimmed) <= max_bytes:
+            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= max_bytes:
                 return trimmed
 
-    def _ind1_len(obj: dict[str, Any]) -> int:
-        return len((json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
-
-    # Before evicting source_excerpts, content_map rows, or full-schema compliance_checks,
-    # accept indent=1 multi-line JSON (~20-25% smaller than indent=2, still fully readable!).
-    if _ind1_len(trimmed) <= max_bytes:
+    # 2. Switch to compact JSON formatting if still above cap
+    encoded_compact = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded_compact) <= max_bytes:
         return trimmed
 
-    # Step 2a: Compact repeated workorder path+SHA-256 inside run_record.workorder_audit.stages while KEEPING dict schema (~0.7 KB saved)
-    rr_now = trimmed.get("run_record")
-    if isinstance(rr_now, dict) and isinstance(rr_now.get("workorder_audit"), dict):
-        wa = dict(rr_now["workorder_audit"])
-        stgs = wa.get("stages")
-        if isinstance(stgs, dict) and stgs:
-            slim_stgs = {}
-            for sk, sv in stgs.items():
-                if isinstance(sv, dict):
-                    ssha = str(sv.get("sha256") or sv.get("workorder_sha256") or "")
-                    slim_stgs[sk] = {"sha256": ssha[:16], "ok": bool(sv.get("ok", True))} if ssha else dict(sv)
-                else:
-                    slim_stgs[sk] = sv
-            wa["stages"] = slim_stgs
-            trimmed["run_record"] = {**rr_now, "workorder_audit": wa}
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 2b: Trim verbose export_artifact.artifacts attempt logs (NEVER strip directory prefix from `path`! CT2 relies on real paths)
-    # and drop redundant default "target_source": "default" on compliance_checks.
-    ea_now = trimmed.get("export_artifact")
-    if isinstance(ea_now, dict) and isinstance(ea_now.get("artifacts"), dict):
-        slim_arts = {}
-        changed_ea = False
-        for ak, av in ea_now["artifacts"].items():
-            if isinstance(av, dict):
-                sav = dict(av)
-                if "attempts" in sav:
-                    sav.pop("attempts", None)
-                    changed_ea = True
-                if "error" in sav and not sav["error"]:
-                    sav.pop("error", None)
-                    changed_ea = True
-                slim_arts[ak] = sav
-            else:
-                slim_arts[ak] = av
-        if changed_ea:
-            trimmed["export_artifact"] = {**ea_now, "artifacts": slim_arts}
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-
-    chks_def = trimmed.get("compliance_checks")
-    if isinstance(chks_def, list):
-        chks_clean = []
-        changed_def = False
-        for c in chks_def:
-            if isinstance(c, dict) and c.get("target_source") == "default":
-                cc = dict(c)
-                cc.pop("target_source", None)
-                chks_clean.append(cc)
-                changed_def = True
-            else:
-                chks_clean.append(c)
-        if changed_def:
-            trimmed["compliance_checks"] = chks_clean
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 2c: Drop inline "locator" / default "version": "v1" on content_map FIRST so ALL compliance_checks
-    # retain their complete 6-key schema ({id, target, method, expected, observed, verdict} + DT5 provenance).
-    # IMPORTANT: always keep `export_check` as a dict (never mutate dict -> str).
-    cm_loc = trimmed.get("content_map")
-    if isinstance(cm_loc, list):
-        cm_slim = []
-        changed_loc = False
-        for it in cm_loc:
-            if isinstance(it, dict):
-                cit = dict(it)
-                if "locator" in cit:
-                    cit.pop("locator", None)
-                    changed_loc = True
-                if cit.get("version") == "v1":
-                    cit.pop("version", None)
-                    changed_loc = True
-                cm_slim.append(cit)
-            else:
-                cm_slim.append(it)
-        if changed_loc:
-            trimmed["content_map"] = cm_slim
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 2e: Stratify very large schematic content_map (> 28 rows) before dropping source_excerpts
-    cm_val = trimmed.get("content_map")
-    if isinstance(cm_val, list) and len(cm_val) > 28:
-        trimmed["content_map"] = _stratify_content_map(cm_val, 28)
-        trimmed.setdefault("_truncated", {})["content_map"] = {
-            "shown": len(trimmed["content_map"]),
-            "total": len(cm_val),
-            "full_file": "content_map.json",
-        }
-        if _ind1_len(trimmed) <= max_bytes:
-            return trimmed
-
-    if "source_excerpts" in trimmed:
-        se_map = trimmed.get("source_excerpts") or {}
-        if isinstance(se_map, dict) and len(se_map) > 12:
-            kept_keys = list(se_map.keys())[:12]
-            trimmed["source_excerpts"] = {k: se_map[k] for k in kept_keys}
-            trimmed.setdefault("_truncated", {})["source_excerpts"] = {
-                "shown": len(kept_keys), "total": len(se_map), "full_file": "content_map.json",
-            }
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-        n_exc = trimmed.get("_truncated", {}).get("source_excerpts", {}).get("total", len(se_map))
-        trimmed.pop("source_excerpts", None)
-        trimmed.setdefault("_truncated", {})["source_excerpts"] = {
-            "shown": 0, "total": n_exc, "full_file": "content_map.json",
-        }
-        if _ind1_len(trimmed) <= max_bytes:
-            return trimmed
-
-    # Step 3: Further tighten secondary list head counts while checking indent=1 budget
-    trim_targets = (
-        ("build_history", "build_history.json", 6),
-        ("human_confirmation", "REPORT.md", 12),
-        ("sources", "content_map.json", 16),
-        ("content_map", "content_map.json", 24),
-        ("change_records", "edit_record.json", 10),
-    )
+    # 3. Further trim head counts down to 3 entries (still prioritizing fail/warn checks)
     for key, ptr, _ in trim_targets:
         val = trimmed.get(key)
-        if isinstance(val, list) and len(val) > 6:
+        if isinstance(val, list) and len(val) > 3:
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
-            if key == "content_map":
-                trimmed[key] = _stratify_content_map(val, 12)
-            else:
-                trimmed[key] = val[:6]
+            trimmed[key] = _prioritize_checks(val, 6) if key == "compliance_checks" else val[:3]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": total,
                 "full_file": ptr,
             }
-            if _ind1_len(trimmed) <= max_bytes:
-                return trimmed
-
-    # Step 4: Compact-JSON fallback BEFORE touching full-schema compliance_checks (preserves 100% of 6-key checks)
-    if _compact_len(trimmed) <= max_bytes:
-        return trimmed
-
-    # Step 4b: Only if compact JSON still exceeds max_bytes, trim verbose static keys on PASSING non-DT5 checks
-    chks_now = trimmed.get("compliance_checks")
-    if isinstance(chks_now, list) and chks_now:
-        trimmed["compliance_checks"] = [
-            (
-                {k: c[k] for k in ("id", "verdict", "observed") if k in c}
-                if isinstance(c, dict) and c.get("verdict") == "pass" and c.get("id") != "DT5"
-                else c
-            )
-            for c in chks_now
-        ]
-        trimmed.setdefault("_full_sidecars", {})["compliance_checks"] = "compliance_report.json"
-        if _compact_len(trimmed) <= max_bytes:
-            return trimmed
-
-    # Step 5: Extreme fallback — slice compliance_checks only if even compact JSON exceeds max_bytes
-    if isinstance(trimmed.get("compliance_checks"), list) and len(trimmed["compliance_checks"]) > 24:
-        full_len = len(trimmed["compliance_checks"])
-        trimmed["compliance_checks"] = _prioritize_checks(trimmed["compliance_checks"], 24)
-        trimmed.setdefault("_truncated", {})["compliance_checks"] = {
-            "shown": len(trimmed["compliance_checks"]),
-            "total": full_len,
-            "full_file": "compliance_report.json",
-        }
     return trimmed
 
 
@@ -726,11 +398,7 @@ def write_result_json(
     if len(raw_pretty.encode("utf-8")) <= max_bytes:
         text = raw_pretty
     else:
-        raw_ind1 = json.dumps(bounded, ensure_ascii=False, indent=1) + "\n"
-        if len(raw_ind1.encode("utf-8")) <= max_bytes:
-            text = raw_ind1
-        else:
-            text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
+        text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
 
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_path.write_bytes(text.encode("utf-8"))

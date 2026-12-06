@@ -2,7 +2,7 @@
   "case_id": "SYN-CASE02-STRUCTURE",
   "kind": "synthetic-benchmark",
   "figure_kind": "structure",
-  "description": "Layered photovoltaic device stack with explicitly labeled layer thicknesses (not to scale) and interface modifier (synthetic).",
+  "description": "Layered photovoltaic device stack with proportional layer thicknesses and interface modifier (synthetic).",
   "materials": {
     "material.txt": "The solar device stack consists of an Ag electrode (100 nm) over a Spiro hole transport layer (HTL, 140 nm).\nThe CH3NH3PbI3 absorber (420 nm; Eg=1.5 eV) transfers holes into the Spiro HTL and electrons into SnO2.\nThe SnO2 electron transport layer (ETL, 30 nm) sits atop an ITO glass front contact (150 nm).\nA Ti3C2 additive decreases interface recombination and increases power conversion efficiency from 18.2% to 21.4%."
   },
@@ -25,7 +25,7 @@
     "node    etl   \"SnO2 ETL (30 nm)\" type=layer in=stack at=4,1 qty=30 unit=\"nm\" @A:p1.s3",
     "node    ito   \"ITO Glass Contact (150 nm)\" type=electrode in=stack at=5,1 qty=150 unit=\"nm\" @A:p1.s3",
     "node    rec   \"Interface Recombination\" type=phenotype at=2,2 @A:p1.s4",
-    "node    add   \"Ti3C2 Additive\" type=modifier at=3,2 @A:p1.s4",
+    "node    add   \"Ti3C2 Additive\" type=drug at=3,2 @A:p1.s4",
     "node    pce   \"Efficiency (18.2% -> 21.4%)\" type=output at=4,2 @A:p1.s4",
     "edge    abs   => htl verb=\"transfers\" basis=direct @A:p1.s2",
     "edge    htl   => ag  verb=\"over\" basis=figure @A:p1.s1",

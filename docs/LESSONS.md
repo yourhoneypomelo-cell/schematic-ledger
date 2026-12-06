@@ -25,9 +25,3 @@ Re-serializing a third-party SVG through `ElementTree.tostring()` rewrites names
 
 ## 8. Keep Tool Output Short with Conclusions & Next Action Last
 Agent harnesses truncate long stdout to its tail. Capping command output to `<= 40` lines (`<= 80` for `scan`), writing detailed tables to disk (`/app/work/brief.md`, `/app/output/REPORT.md`), and printing `Elapsed:` and `Next:` in the final line prevents critical failures from being clipped.
-
-## 9. Flatten SVG Gradients Before PyMuPDF Fallback & Prefer `indent=1` Multi-Line JSON
-When headless Chromium is absent on minimal Linux containers, PyMuPDF (`fitz`) parses SVG `<linearGradient>` fills inconsistently, turning cards dark/black and tripping `EX2`. Flattening `<defs>` gradients to crisp solid editorial colors strictly in-memory for the PyMuPDF route preserves bright, legible fallback exports without altering `figure.svg`. Similarly, trying `indent=1` multi-line JSON (~22% smaller than `indent=2`, still human-readable) BEFORE offloading `source_excerpts` or stratifying `content_map` keeps full-schema `compliance_checks` and readable inline excerpts intact under the 32 KB ceiling.
-
-## 10. Keep `SKILL.md` & `brief.md` Under 8 KB to Prevent Tool Truncation
-Agent harnesses often cap single tool responses at `8,192 B`. Keeping `SKILL.md` (`<= 7.2 KB`, `< 60` lines), `docs/GRAMMAR.md` (`~6.7 KB`, 5 runnable recipes), `work/brief.md` (`<= 7.4 KB`, with full overflow in `brief_full.md`), and `scan` stdout (`<= 5.5 KB`) comfortably beneath that boundary ensures pacing rules, `gap` exception syntax, and copy-paste table hints are never clipped, while optional incremental drafting (`ledger_a.txt` + `ledger_b.txt`) avoids 16,384-token output stalls on large figures.

@@ -94,21 +94,11 @@ def _split_sources(line: str) -> tuple[str, list[str]]:
     in_q: Optional[str] = None
     at_idx = -1
     for i, ch in enumerate(line):
-        if ch in ('"', "'"):
-            if in_q == "'":
-                if ch == "'":
-                    in_q = None
-            else:
-                _bs = 0
-                _j = i - 1
-                while _j >= 0 and line[_j] == "\\":
-                    _bs += 1
-                    _j -= 1
-                if _bs % 2 == 0:
-                    if in_q is None:
-                        in_q = ch
-                    elif in_q == ch:
-                        in_q = None
+        if ch in ('"', "'") and (i == 0 or line[i - 1] != "\\"):
+            if in_q is None:
+                in_q = ch
+            elif in_q == ch:
+                in_q = None
         elif ch == "@" and in_q is None:
             at_idx = i
             break
@@ -254,153 +244,38 @@ def _is_linebreak_tspan_open(open_tag: str) -> bool:
 
 
 def _visible_text_of_fragment(fragment: str) -> str:
-    """Linear O(n) visible-text extractor preserving `<![CDATA[...]]>` body, skipping comments and `_NON_RENDERED_TAGS`."""
-    parts: list[str] = []
-    skip_stack: list[str] = []
-    just_closed_tspan = False
-    n = len(fragment)
-    i = 0
-    while i < n:
-        lt = fragment.find("<", i)
-        if lt < 0:
-            if not skip_stack and i < n:
-                parts.append(_html.unescape(fragment[i:]))
-            break
-        if lt > i and not skip_stack:
-            seg = fragment[i:lt]
-            if seg.strip():
-                just_closed_tspan = False
-            parts.append(_html.unescape(seg))
-        if fragment.startswith("<!--", lt):
-            ec = fragment.find("-->", lt + 4)
-            if ec < 0:
-                break
-            i = ec + 3
-            continue
-        if fragment.startswith("<![CDATA[", lt):
-            ec = fragment.find("]]>", lt + 9)
-            if ec < 0:
-                break
-            if not skip_stack:
-                parts.append(fragment[lt + 9 : ec])
-                just_closed_tspan = False
-            i = ec + 3
-            continue
-        if fragment.startswith("<?", lt):
-            ec = fragment.find("?>", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 2
-            continue
-        if fragment.startswith("<!", lt):
-            ec = fragment.find(">", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 1
-            continue
-        if fragment.startswith("</", lt):
-            mc = _CLOSE_TAG_RE.match(fragment, lt)
-            if not mc:
-                i = lt + 2
-                continue
-            loc = mc.group(1).rsplit(":", 1)[-1].lower()
-            if skip_stack:
-                if skip_stack[-1] == loc:
-                    skip_stack.pop()
-            elif loc == "tspan":
-                just_closed_tspan = True
-            i = mc.end()
-            continue
-        mo = _TAG_NAME_RE.match(fragment, lt + 1)
-        if not mo:
-            if not skip_stack:
-                parts.append("<")
-            i = lt + 1
-            continue
-        gt = _find_tag_gt(fragment, lt)
-        if gt < 0:
-            break
-        loc = mo.group(1).rsplit(":", 1)[-1].lower()
-        self_close = fragment[gt - 1] == "/"
-        if skip_stack:
-            if not self_close and loc == skip_stack[-1]:
-                skip_stack.append(loc)
-            i = gt + 1
-            continue
-        if loc in _NON_RENDERED_TAGS:
-            if not self_close:
-                skip_stack.append(loc)
-            i = gt + 1
-            continue
-        if loc == "tspan" and not self_close:
-            if just_closed_tspan and _is_linebreak_tspan_open(fragment[lt : gt + 1]):
-                parts.append(" ")
-            just_closed_tspan = False
-        i = gt + 1
-    return " ".join("".join(parts).split())
+    # Insert a space ONLY between adjacent </tspan><tspan> when the next <tspan> starts a new line (keep inline CO<sub>2</sub> contiguous!)
+    def _maybe_space(m: re.Match[str]) -> str:
+        open_ts = m.group(1)
+        return ("</tspan> " + open_ts) if _is_linebreak_tspan_open(open_ts) else ("</tspan>" + open_ts)
+
+    spaced = re.sub(r"</tspan>\s*(<tspan\b[^>]*>)", _maybe_space, fragment, flags=re.I | re.S)
+    inner = re.sub(r"<[^>]+>", "", spaced)
+    return " ".join(_html.unescape(inner).split())
 
 
 def _find_top_level_tspans(frag: str) -> list[tuple[int, int, int, int]]:
-    """Return `(start, open_end, close_start, end)` for top-level `<tspan>...</tspan>` spans inside `frag` (quote/comment/CDATA-aware)."""
+    """Return `(start, open_end, close_start, end)` for top-level `<tspan>...</tspan>` spans inside `frag`."""
     out: list[tuple[int, int, int, int]] = []
-    n = len(frag)
-    gt0 = _find_tag_gt(frag, 0) if frag.startswith("<") else -1
-    i = (gt0 + 1) if gt0 >= 0 else 0
+    tag_re = re.compile(r"<(/?)tspan\b[^>]*?(/?)>", flags=re.S | re.I)
     depth = 0
     cur_start = cur_open_end = -1
-    while i < n:
-        lt = frag.find("<", i)
-        if lt < 0:
-            break
-        if frag.startswith("<!--", lt):
-            ec = frag.find("-->", lt + 4)
-            if ec < 0:
-                break
-            i = ec + 3
-            continue
-        if frag.startswith("<![CDATA[", lt):
-            ec = frag.find("]]>", lt + 9)
-            if ec < 0:
-                break
-            i = ec + 3
-            continue
-        if frag.startswith("<?", lt):
-            ec = frag.find("?>", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 2
-            continue
-        if frag.startswith("<!", lt):
-            ec = frag.find(">", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 1
-            continue
-        if frag.startswith("</", lt):
-            mc = _CLOSE_TAG_RE.match(frag, lt)
-            if not mc:
-                i = lt + 2
+    for m in tag_re.finditer(frag):
+        is_close = bool(m.group(1))
+        is_self = bool(m.group(2))
+        if not is_close:
+            if is_self:
                 continue
-            if mc.group(1).rsplit(":", 1)[-1].lower() == "tspan" and depth > 0:
+            if depth == 0:
+                cur_start = m.start()
+                cur_open_end = m.end()
+            depth += 1
+        else:
+            if depth > 0:
                 depth -= 1
                 if depth == 0 and cur_start >= 0:
-                    out.append((cur_start, cur_open_end, lt, mc.end()))
+                    out.append((cur_start, cur_open_end, m.start(), m.end()))
                     cur_start = cur_open_end = -1
-            i = mc.end()
-            continue
-        mo = _TAG_NAME_RE.match(frag, lt + 1)
-        if not mo:
-            i = lt + 1
-            continue
-        gt = _find_tag_gt(frag, lt)
-        if gt < 0:
-            break
-        if mo.group(1).rsplit(":", 1)[-1].lower() == "tspan" and frag[gt - 1] != "/":
-            if depth == 0:
-                cur_start = lt
-                cur_open_end = gt + 1
-            depth += 1
-        i = gt + 1
     return out
 
 
@@ -465,24 +340,21 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
         else:
             line_slots = [new_text]
 
-        # Check whether visible text sits directly outside top-level <tspan>s (ignore comments & self-closing <tspan/>)
-        _o_gt = _find_tag_gt(frag, 0) if frag.startswith("<") else -1
-        _c_lt = frag.rfind("</")
-        if _o_gt >= 0 and _c_lt > _o_gt and frag.endswith(">"):
-            outer_open = frag[: _o_gt + 1]
-            outer_close = frag[_c_lt:]
-            inner_start = _o_gt + 1
-            inner_end = _c_lt
+        # Check whether non-whitespace text sits directly outside top-level <tspan>s (e.g. "Prefix <tspan>mid</tspan> suffix")
+        m_outer = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
+        if m_outer:
+            inner_start = len(m_outer.group(1))
+            inner_end = len(frag) - len(m_outer.group(3))
             outside_parts = []
             cur_o = inner_start
             for st, _, _, en in top_tspans:
                 outside_parts.append(frag[cur_o:st])
                 cur_o = en
             outside_parts.append(frag[cur_o:inner_end])
-            has_outside_txt = bool(_visible_text_of_fragment("".join(outside_parts)).strip())
+            has_outside_txt = bool("".join(outside_parts).strip())
             if has_outside_txt:
                 # Never wrap full replacement inside a subscript/superscript child <tspan> — keep parent <text> styling!
-                return _strip_stale_text_length(outer_open, new_text=new_text, strip_tl=lengthened) + escape(new_text) + outer_close
+                return _strip_stale_text_length(m_outer.group(1), new_text=new_text, strip_tl=lengthened) + escape(new_text) + m_outer.group(3)
 
         pieces: list[str] = []
         cursor = 0
@@ -500,12 +372,11 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
         pieces.append(frag[cursor:])
         return "".join(pieces)
 
-    # Case 2: direct text inside <text ...>OLD</text> (quote-aware open tag via _find_tag_gt)
+    # Case 2: direct text inside <text ...>OLD</text>
     esc_new = escape(new_text)
-    _o_gt2 = _find_tag_gt(frag, 0) if frag.startswith("<") else -1
-    _c_lt2 = frag.rfind("</")
-    if _o_gt2 >= 0 and _c_lt2 > _o_gt2 and frag.endswith(">"):
-        return _strip_stale_text_length(frag[: _o_gt2 + 1], new_text=new_text, strip_tl=lengthened) + esc_new + frag[_c_lt2:]
+    m_open = re.match(r"(<[^>]+>)(.*)(</[^>]+>)$", frag, flags=re.S)
+    if m_open:
+        return _strip_stale_text_length(m_open.group(1), new_text=new_text, strip_tl=lengthened) + esc_new + m_open.group(3)
     return frag
 
 
@@ -516,513 +387,22 @@ _CSS_VISUAL_PROPS = {
 }
 
 
-_CSS_VAL_PAT = r"(?:[^;&]|&[A-Za-z0-9_#]+;|&(?!#?\w+;))"
-_NON_RENDERED_TAGS = frozenset({
-    "title", "desc", "metadata", "defs", "clippath", "mask",
-    "pattern", "marker", "symbol", "style", "script", "foreignobject",
-})
-_BAR_DRAW_TAGS = frozenset({
-    "path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "text", "image", "use",
-})
-_TAG_NAME_RE = re.compile(r"([A-Za-z_][\w:.-]*)(?=[\s/>])")
-_CLOSE_TAG_RE = re.compile(r"</([A-Za-z_][\w:.-]*)\s*>")
-_RECT_PATH_TOK_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
-
-
-def _find_tag_gt(text: str, start: int) -> int:
-    """Find closing `>` of an XML open tag starting at `<` (quote-aware for `>` and `/>` inside attribute values)."""
-    n = len(text)
-    k = start + 1
-    in_q = ""
-    while k < n:
-        ch = text[k]
-        if in_q:
-            if ch == in_q:
-                in_q = ""
-        elif ch in ('"', "'"):
-            in_q = ch
-        elif ch == ">":
-            return k
-        k += 1
-    return -1
-
-
-def _scan_rendered_elements(
-    frag: str,
-    *,
-    start_off: int,
-    target_tags: frozenset[str],
-    skip_self_closing: bool = False,
-) -> list[tuple[str, int, int]]:
-    """Linear, quote/comment/CDATA-aware scanner returning (local_tag, start, end) outside non-rendered containers."""
-    out: list[tuple[str, int, int]] = []
-    skip_stack: list[str] = []
-    n = len(frag)
-    i = start_off
-    while i < n:
-        lt = frag.find("<", i)
-        if lt < 0:
-            break
-        if frag.startswith("<!--", lt):
-            end_c = frag.find("-->", lt + 4)
-            if end_c < 0:
-                break
-            i = end_c + 3
-            continue
-        if frag.startswith("<![CDATA[", lt):
-            end_c = frag.find("]]>", lt + 9)
-            if end_c < 0:
-                break
-            i = end_c + 3
-            continue
-        if frag.startswith("<?", lt):
-            end_c = frag.find("?>", lt + 2)
-            if end_c < 0:
-                break
-            i = end_c + 2
-            continue
-        if frag.startswith("<!", lt):
-            end_c = frag.find(">", lt + 2)
-            if end_c < 0:
-                break
-            i = end_c + 1
-            continue
-        if frag.startswith("</", lt):
-            mc = _CLOSE_TAG_RE.match(frag, lt)
-            if not mc:
-                i = lt + 2
-                continue
-            loc = mc.group(1).rsplit(":", 1)[-1].lower()
-            if skip_stack and skip_stack[-1] == loc:
-                skip_stack.pop()
-            i = mc.end()
-            continue
-        mo = _TAG_NAME_RE.match(frag, lt + 1)
-        if not mo:
-            i = lt + 1
-            continue
-        raw_tag = mo.group(1)
-        loc = raw_tag.rsplit(":", 1)[-1].lower()
-        gt = _find_tag_gt(frag, lt)
-        if gt < 0:
-            break
-        self_close = frag[gt - 1] == "/"
-        if skip_stack:
-            if not self_close and loc == skip_stack[-1]:
-                skip_stack.append(loc)
-            i = gt + 1
-            continue
-        if loc in _NON_RENDERED_TAGS:
-            if not self_close:
-                skip_stack.append(loc)
-            i = gt + 1
-            continue
-        if loc in target_tags:
-            if self_close:
-                if not skip_self_closing:
-                    out.append((loc, lt, gt + 1))
-                i = gt + 1
-                continue
-            # Scan forward to matching closing tag with exact raw_tag prefix match (skipping comments/CDATA/quoted attrs)
-            raw_l = raw_tag.lower()
-            depth = 1
-            j = gt + 1
-            matched_end = -1
-            while j < n:
-                lt2 = frag.find("<", j)
-                if lt2 < 0:
-                    break
-                if frag.startswith("<!--", lt2):
-                    ec = frag.find("-->", lt2 + 4)
-                    if ec < 0:
-                        break
-                    j = ec + 3
-                    continue
-                if frag.startswith("<![CDATA[", lt2):
-                    ec = frag.find("]]>", lt2 + 9)
-                    if ec < 0:
-                        break
-                    j = ec + 3
-                    continue
-                if frag.startswith("<?", lt2):
-                    ec = frag.find("?>", lt2 + 2)
-                    if ec < 0:
-                        break
-                    j = ec + 2
-                    continue
-                if frag.startswith("<!", lt2):
-                    ec = frag.find(">", lt2 + 2)
-                    if ec < 0:
-                        break
-                    j = ec + 1
-                    continue
-                if frag.startswith("</", lt2):
-                    mc2 = _CLOSE_TAG_RE.match(frag, lt2)
-                    if not mc2:
-                        j = lt2 + 2
-                        continue
-                    if mc2.group(1).lower() == raw_l:
-                        depth -= 1
-                        if depth == 0:
-                            matched_end = mc2.end()
-                            break
-                    j = mc2.end()
-                    continue
-                mo2 = _TAG_NAME_RE.match(frag, lt2 + 1)
-                if not mo2:
-                    j = lt2 + 1
-                    continue
-                gt2 = _find_tag_gt(frag, lt2)
-                if gt2 < 0:
-                    break
-                if mo2.group(1).lower() == raw_l and frag[gt2 - 1] != "/":
-                    depth += 1
-                j = gt2 + 1
-            if matched_end < 0:
-                break
-            out.append((loc, lt, matched_end))
-            i = matched_end
-            continue
-        i = gt + 1
-    return out
-
-
-_ANY_ENT_RE = re.compile(r"&[A-Za-z0-9_#]+;")
-_VALID_XML_ENT_LOOKAHEAD_RE = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)")
-_XML_ATTR_ITER_RE = re.compile(r'([A-Za-z_][\w:.-]*)\s*=\s*(["\'])(.*?)\2', flags=re.S)
-
-
-def _split_css_decl_spans(style_body: str) -> list[tuple[int, int]]:
-    """Split CSS style declarations on `;` ignoring entities, quotes (`'`, `\"`, `&quot;`, `&apos;`, `&#34;`, `&#39;`, `&#x22;`, `&#x27;`), and CSS comments."""
-    spans: list[tuple[int, int]] = []
-    n = len(style_body)
-    start = 0
-    i = 0
-    in_q = ""
-    while i < n:
-        ch = style_body[i]
-        if in_q == "" and ch == "/" and i + 1 < n and style_body[i + 1] == "*":
-            ec = style_body.find("*/", i + 2)
-            i = (ec + 2) if ec >= 0 else n
-            continue
-        if in_q in ('"', "'") and ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "&":
-            m_ent = _ANY_ENT_RE.match(style_body, i)
-            if m_ent:
-                ent_l = m_ent.group(0).lower()
-                if ent_l in ("&quot;", "&#34;", "&#x22;"):
-                    if in_q == "":
-                        in_q = "&quot;"
-                    elif in_q == "&quot;":
-                        in_q = ""
-                elif ent_l in ("&apos;", "&#39;", "&#x27;"):
-                    if in_q == "":
-                        in_q = "&apos;"
-                    elif in_q == "&apos;":
-                        in_q = ""
-                i = m_ent.end()
-                continue
-        if in_q in ('"', "'"):
-            if ch == in_q:
-                in_q = ""
-        elif in_q == "" and ch in ('"', "'"):
-            in_q = ch
-        elif in_q == "" and ch == ";":
-            spans.append((start, i))
-            start = i + 1
-        i += 1
-    if start <= n:
-        spans.append((start, n))
-    return spans
-
-
-def _split_css_decls(style_body: str) -> list[str]:
-    return [style_body[s:e] for s, e in _split_css_decl_spans(style_body)]
-
-
-def _ancestor_open_tags_with_transform(frag: str, leaf_start: int, leaf_open: str) -> Optional[str]:
-    """Return the first active XML `transform=` or CSS `transform:` (excluding `none`) on ancestor open tags or `leaf_open`."""
-    stack: list[tuple[str, str]] = []
-    i = 0
-    while i < leaf_start:
-        lt = frag.find("<", i)
-        if lt < 0 or lt >= leaf_start:
-            break
-        if frag.startswith("<!--", lt):
-            ec = frag.find("-->", lt + 4)
-            if ec < 0:
-                break
-            i = ec + 3
-            continue
-        if frag.startswith("<![CDATA[", lt):
-            ec = frag.find("]]>", lt + 9)
-            if ec < 0:
-                break
-            i = ec + 3
-            continue
-        if frag.startswith("<?", lt):
-            ec = frag.find("?>", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 2
-            continue
-        if frag.startswith("<!", lt):
-            ec = frag.find(">", lt + 2)
-            if ec < 0:
-                break
-            i = ec + 1
-            continue
-        if frag.startswith("</", lt):
-            mc = _CLOSE_TAG_RE.match(frag, lt)
-            if mc:
-                loc = mc.group(1).rsplit(":", 1)[-1].lower()
-                if stack and stack[-1][0] == loc:
-                    stack.pop()
-                i = mc.end()
-            else:
-                i = lt + 2
-            continue
-        mo = _TAG_NAME_RE.match(frag, lt + 1)
-        if not mo:
-            i = lt + 1
-            continue
-        gt = _find_tag_gt(frag, lt)
-        if gt < 0 or gt >= leaf_start:
-            break
-        if frag[gt - 1] != "/":
-            stack.append((mo.group(1).rsplit(":", 1)[-1].lower(), frag[lt : gt + 1]))
-        i = gt + 1
-    tags_to_check = [ot for _, ot in stack] + [leaf_open]
-    for ot in tags_to_check:
-        mo_hdr = _TAG_NAME_RE.match(ot, 1)
-        attr_body = ot[mo_hdr.end() : (-2 if ot.endswith("/>") else -1)] if mo_hdr else ""
-        css_tr = ""
-        for am in _XML_ATTR_ITER_RE.finditer(attr_body):
-            ak = am.group(1).lower()
-            av = am.group(3)
-            if ak == "transform" and av.strip():
-                return av.strip()
-            if ak == "style":
-                for decl in _split_css_decls(av):
-                    if ":" in decl:
-                        dk, dv = decl.split(":", 1)
-                        if dk.strip().lower() == "transform":
-                            css_tr = dv.strip()
-        if css_tr and css_tr.lower() != "none":
-            return css_tr
-    return None
-
-
-def _find_inner_text_spans(frag: str) -> list[tuple[int, int]]:
-    """Return byte spans of non-self-closing rendered `<text>...</text>` descendants inside a `<g>`."""
-    gt0 = _find_tag_gt(frag, 0) if frag.startswith("<") else -1
-    if gt0 < 0:
-        return []
-    return [(s, e) for _, s, e in _scan_rendered_elements(frag, start_off=gt0 + 1, target_tags=frozenset({"text"}), skip_self_closing=True)]
-
-
-def _parse_rect_path_d(d_str: str, *, allow_degenerate: bool = False) -> Optional[tuple[float, float, float, float]]:
-    """Parse a closed, single-subpath, axis-aligned 4-vertex rectangular SVG path `d` into (x_min, y_min, w, h)."""
-    raw_d = d_str or ""
-    if re.sub(r"[\s,]+", "", _RECT_PATH_TOK_RE.sub("", raw_d)):
-        return None
-    toks = _RECT_PATH_TOK_RE.findall(raw_d)
-    if not toks:
-        return None
-    pts: list[tuple[float, float]] = []
-    cmd = ""
-    i = 0
-    cx = cy = sx = sy = 0.0
-    m_count = 0
-    closed = False
-    while i < len(toks):
-        tk = toks[i]
-        if tk.isalpha():
-            if closed and tk not in ("Z", "z"):
-                return None
-            cmd = tk
-            i += 1
-            if cmd in ("Z", "z"):
-                closed = True
-                cx, cy = sx, sy
-                continue
-            if cmd in ("M", "m"):
-                m_count += 1
-                if m_count > 1:
-                    return None
-            elif cmd not in ("L", "l", "H", "h", "V", "v"):
-                return None
-            continue
-        if not cmd or closed:
-            return None
-        try:
-            if cmd in ("M", "m", "L", "l"):
-                if i + 1 >= len(toks):
-                    return None
-                vx, vy = float(toks[i]), float(toks[i + 1])
-                i += 2
-                if cmd in ("m", "l"):
-                    cx, cy = cx + vx, cy + vy
-                else:
-                    cx, cy = vx, vy
-                if cmd in ("M", "m"):
-                    sx, sy = cx, cy
-                    cmd = "l" if cmd == "m" else "L"
-                pts.append((cx, cy))
-            elif cmd in ("H", "h"):
-                vx = float(toks[i]); i += 1
-                cx = (cx + vx) if cmd == "h" else vx
-                pts.append((cx, cy))
-            elif cmd in ("V", "v"):
-                vy = float(toks[i]); i += 1
-                cy = (cy + vy) if cmd == "v" else vy
-                pts.append((cx, cy))
-            else:
-                return None
-        except ValueError:
-            return None
-    if not closed or m_count != 1:
-        return None
-    clean: list[tuple[float, float]] = []
-    for px, py in pts:
-        if not (math.isfinite(px) and math.isfinite(py)):
-            return None
-        if not clean or abs(px - clean[-1][0]) > 1e-3 or abs(py - clean[-1][1]) > 1e-3:
-            clean.append((px, py))
-    if len(clean) >= 2 and abs(clean[-1][0] - clean[0][0]) <= 1e-3 and abs(clean[-1][1] - clean[0][1]) <= 1e-3:
-        clean.pop()
-    if len(clean) != 4:
-        if allow_degenerate and pts:
-            xs_d = [p[0] for p in pts]
-            ys_d = [p[1] for p in pts]
-            dx_d, dy_d = max(xs_d) - min(xs_d), max(ys_d) - min(ys_d)
-            if len(clean) == 2 and ((dx_d <= 1e-3 and dy_d > 1e-3) or (dy_d <= 1e-3 and dx_d > 1e-3)):
-                return min(xs_d), min(ys_d), (0.0 if dx_d <= 1e-3 else dx_d), (0.0 if dy_d <= 1e-3 else dy_d)
-            if len(clean) == 1 and dx_d <= 1e-3 and dy_d <= 1e-3:
-                return min(xs_d), min(ys_d), 0.0, 0.0
-        return None
-    dirs: list[str] = []
-    for k in range(4):
-        x1, y1 = clean[k]
-        x2, y2 = clean[(k + 1) % 4]
-        dx, dy = abs(x2 - x1), abs(y2 - y1)
-        if dx <= 1e-3 and dy > 1e-3:
-            dirs.append("v")
-        elif dy <= 1e-3 and dx > 1e-3:
-            dirs.append("h")
-        else:
-            return None
-    if dirs[0] == dirs[1] or dirs[0] != dirs[2] or dirs[1] != dirs[3]:
-        return None
-    xs = [p[0] for p in clean]
-    ys = [p[1] for p in clean]
-    return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
-
-
-def _unwrap_single_bar_child(frag: str) -> Optional[tuple[str, int, int]]:
-    """For a `<g>` wrapper containing exactly 1 rendered `<rect>` or `<path>` and 0 other rendered draw primitives, return (tag, start, end)."""
-    gt0 = _find_tag_gt(frag, 0) if frag.startswith("<") else -1
-    if gt0 < 0:
-        return None
-    hits = _scan_rendered_elements(frag, start_off=gt0 + 1, target_tags=_BAR_DRAW_TAGS, skip_self_closing=False)
-    if len(hits) != 1 or hits[0][0] not in ("rect", "path"):
-        return None
-    return hits[0]
-
-
-def _iter_rendered_et(node: ET.Element, target_tags: frozenset[str]) -> list[ET.Element]:
-    """Recursively collect rendered descendant ET elements matching `target_tags`, skipping `_NON_RENDERED_TAGS` subtrees."""
-    found: list[ET.Element] = []
-    for ch in list(node):
-        if not isinstance(ch.tag, str):
-            continue
-        loc = ch.tag.rsplit("}", 1)[-1].lower()
-        if loc in _NON_RENDERED_TAGS:
-            continue
-        if loc in target_tags:
-            found.append(ch)
-        else:
-            found.extend(_iter_rendered_et(ch, target_tags))
-    return found
-
-
-def _et_bar_leaf(el: ET.Element) -> Optional[ET.Element]:
-    tag = el.tag.rsplit("}", 1)[-1].lower()
-    if tag == "g":
-        draw_kids = _iter_rendered_et(el, _BAR_DRAW_TAGS)
-        if len(draw_kids) != 1:
-            return None
-        return draw_kids[0]
-    return el
-
-
-def _et_bar_geom(el: ET.Element, *, allow_degenerate: bool = False) -> Optional[tuple[float, float, float, float]]:
-    """Decode (x, y, width, height) from a `<rect>`, rectangular `<path>`, or single-child `<g>` (e.g. Matplotlib patch_N)."""
-    leaf = _et_bar_leaf(el)
-    if leaf is None:
-        return None
-    tag = leaf.tag.rsplit("}", 1)[-1].lower()
-    if tag == "rect":
-        try:
-            xv = float(re.sub(r"[a-zA-Z%]+$", "", str(leaf.attrib.get("x", "0")).strip()) or 0.0)
-            yv = float(re.sub(r"[a-zA-Z%]+$", "", str(leaf.attrib.get("y", "0")).strip()) or 0.0)
-            wv = float(re.sub(r"[a-zA-Z%]+$", "", str(leaf.attrib.get("width", "")).strip()))
-            hv = float(re.sub(r"[a-zA-Z%]+$", "", str(leaf.attrib.get("height", "")).strip()))
-            if not all(math.isfinite(v) for v in (xv, yv, wv, hv)):
-                return None
-            return xv, yv, wv, hv
-        except ValueError:
-            return None
-    if tag == "path":
-        return _parse_rect_path_d(str(leaf.attrib.get("d", "")), allow_degenerate=allow_degenerate)
-    return None
-
-
-def _escape_style_attr_val(value: str, quote_ch: str) -> str:
-    """Escape raw `&` (preserving only valid XML entities), `<`, `>`, and the enclosing XML quote delimiter."""
-    out = _VALID_XML_ENT_LOOKAHEAD_RE.sub("&amp;", value).replace("<", "&lt;").replace(">", "&gt;")
-    if quote_ch == '"':
-        out = out.replace('"', "&quot;")
-    elif quote_ch == "'":
-        out = out.replace("'", "&apos;")
-    return out
-
-
 def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
     """Update CSS property inside `style="..."` (beating `<style>` class rules!) or XML presentation attr."""
     prop_l = prop.strip().lower().replace("_", "-")
     m_st = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
     if m_st:
-        q_ch = m_st.group(1)
         style_body = m_st.group(2)
-        esc_v = _escape_style_attr_val(value, q_ch)
-        spans = _split_css_decl_spans(style_body)
-        rebuilt: list[str] = []
-        matched = False
-        prev = 0
-        for ds, de in spans:
-            chunk = style_body[ds:de]
-            if ":" in chunk:
-                k_part, _ = chunk.split(":", 1)
-                if k_part.strip().lower() == prop_l:
-                    m_lead = re.match(r"^(\s*[^:]+:\s*)", chunk, flags=re.S)
-                    prefix_k = m_lead.group(1) if m_lead else f"{prop_l}:"
-                    rebuilt.append(style_body[prev:ds] + prefix_k + esc_v)
-                    prev = de
-                    matched = True
-        if matched:
-            rebuilt.append(style_body[prev:])
-            new_body = "".join(rebuilt)
+        prop_re = re.compile(rf"(^\s*|;\s*)({re.escape(prop_l)}\s*:\s*)([^;]*)", flags=re.I)
+        if prop_re.search(style_body):
+            new_body = prop_re.sub(lambda m: f"{m.group(1)}{m.group(2)}{value}", style_body)
         else:
-            has_trailing_semi = bool(spans) and style_body[spans[-1][0] : spans[-1][1]].strip() == ""
-            sep = "" if (not style_body.strip() or has_trailing_semi) else ";"
-            new_body = f"{style_body}{sep}{prop_l}:{esc_v}"
+            sep = "" if (not style_body or style_body.rstrip().endswith(";")) else ";"
+            new_body = f"{style_body}{sep}{prop_l}:{value}"
         return open_tag[: m_st.start(2)] + new_body + open_tag[m_st.end(2) :]
 
-    # If element has a CSS class="..." (Illustrator/CorelDRAW), inline style="..." beats .st0 rules!
-    has_class = bool(re.search(r'(?<=\s)class=(["\'])(.+?)\1', open_tag, flags=re.S))
+    # If element has a CSS class="..." (Illustrator/BioRender/CorelDRAW), inline style="..." beats .st0 rules!
+    has_class = bool(re.search(r'(?<=\s)class=(["\'])[^"\']+\1', open_tag))
     if has_class and prop_l in _CSS_VISUAL_PROPS:
         return _update_attr_in_open_tag(open_tag, "style", f"{prop_l}:{value}")
 
@@ -1031,9 +411,9 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
 
 
 def _update_attr_in_open_tag(open_tag: str, attr_name: str, value: str) -> str:
-    esc_val = _escape_style_attr_val(value, '"')
+    esc_val = escape(value, {'"': "&quot;"})
     # Require leading whitespace so fill-opacity="..." never matches opacity="..."
-    attr_re = re.compile(rf'((?<=\s){re.escape(attr_name)}=)(["\'])(.*?)\2', flags=re.S)
+    attr_re = re.compile(rf'((?<=\s){re.escape(attr_name)}=)(["\'])([^"\']*)\2')
     if attr_re.search(open_tag):
         return attr_re.sub(lambda m: f'{m.group(1)}"{esc_val}"', open_tag, count=1)
     # Insert before closing '>' or '/>'
@@ -1246,7 +626,7 @@ def _infer_workorder_edit_op(item: dict[str, Any]) -> tuple[str, str]:
 
     raw_prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip().lower()
     prop = _norm_css_prop_name(raw_prop)
-    css_inline_keys = ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "font-family", "font_family", "opacity", "color", "stroke-width", "stroke_width")
+    css_inline_keys = ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color", "stroke-width", "stroke_width")
     if not op_raw:
         if raw_prop in ("text", "label", "content", "textcontent", "innertext"):
             op_raw = "set_text"
@@ -1303,7 +683,7 @@ def classify_applied_edits(
             elif prop:
                 req_slots.append((idx, eid, "style", prop))
             else:
-                found_k = [_norm_css_prop_name(k) for k in ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "font-family", "font_family", "stroke-width", "stroke_width", "opacity", "color") if item.get(k) is not None]
+                found_k = [_norm_css_prop_name(k) for k in ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color") if item.get(k) is not None]
                 for fk in (found_k or ["*"]):
                     req_slots.append((idx, eid, "style", fk))
         elif op_raw in ("move", "add", "remove", "swap-marker", "rebar"):
@@ -1323,11 +703,11 @@ def classify_applied_edits(
 
         if op_k == "style":
             # Style ops may contain multiple semicolon-separated `prop:val` pairs; classify each property
-            pairs = [p.strip() for p in _split_css_decls(after) if ":" in p]
+            pairs = [p.strip() for p in after.split(";") if ":" in p]
             if not pairs:
                 pairs = [f"*:{after}"]
             bef_map: dict[str, str] = {}
-            for bp in _split_css_decls(before):
+            for bp in before.split(";"):
                 if ":" in bp:
                     bk, bv = bp.split(":", 1)
                     bef_map[bk.strip().lower()] = bv.strip()
@@ -1397,7 +777,7 @@ def classify_applied_edits(
                 if op_k == "swap-marker" and rop == "style":
                     return rprop in ("*", "marker-start", "marker-end")
                 if op_k == "rebar" and rop == "style":
-                    return rprop in ("*", "height", "width", "y", "x", "d", "data-value")
+                    return rprop in ("*", "height", "width", "y", "x", "data-value")
                 return False
 
             hit_idx = next(
@@ -1657,23 +1037,10 @@ def _swap_markers_in_open_tag(
     style_body = m_style.group(2) if m_style else ""
     non_style = (open_tag[: m_style.start()] + (" " * (m_style.end() - m_style.start())) + open_tag[m_style.end() :]) if m_style else open_tag
 
-    ms_xml_m = re.search(r'(?<=\s)marker-start\s*=\s*(["\'])(.*?)\1', non_style, flags=re.S)
-    me_xml_m = re.search(r'(?<=\s)marker-end\s*=\s*(["\'])(.*?)\1', non_style, flags=re.S)
-    ms_css_val = ""
-    me_css_val = ""
-    has_ms_css = False
-    has_me_css = False
-    if style_body:
-        for _decl in _split_css_decls(style_body):
-            if ":" in _decl:
-                _dk, _dv = _decl.split(":", 1)
-                _dkl = _dk.strip().lower()
-                if _dkl == "marker-start":
-                    ms_css_val = _dv.strip()
-                    has_ms_css = True
-                elif _dkl == "marker-end":
-                    me_css_val = _dv.strip()
-                    has_me_css = True
+    ms_xml_m = re.search(r'(?<=\s)marker-start\s*=\s*(["\'])([^"\']*)\1', non_style)
+    me_xml_m = re.search(r'(?<=\s)marker-end\s*=\s*(["\'])([^"\']*)\1', non_style)
+    ms_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-start\s*:\s*([^;]+)', style_body)
+    me_css_m = re.search(r'(?<![A-Za-z0-9_-])marker-end\s*:\s*([^;]+)', style_body)
 
     ms_cls_val = ""
     me_cls_val = ""
@@ -1685,8 +1052,8 @@ def _swap_markers_in_open_tag(
             if "marker-end" in rules:
                 me_cls_val = rules["marker-end"].strip()
 
-    ms_val = (ms_css_val if has_ms_css else (ms_cls_val if ms_cls_val else (ms_xml_m.group(2).strip() if ms_xml_m else "")))
-    me_val = (me_css_val if has_me_css else (me_cls_val if me_cls_val else (me_xml_m.group(2).strip() if me_xml_m else "")))
+    ms_val = (ms_css_m.group(1).strip() if ms_css_m else (ms_cls_val if ms_cls_val else (ms_xml_m.group(2).strip() if ms_xml_m else "")))
+    me_val = (me_css_m.group(1).strip() if me_css_m else (me_cls_val if me_cls_val else (me_xml_m.group(2).strip() if me_xml_m else "")))
     ms_active = bool(ms_val and ms_val.lower() != "none")
     me_active = bool(me_val and me_val.lower() != "none")
     if not ms_active and not me_active:
@@ -1696,7 +1063,7 @@ def _swap_markers_in_open_tag(
     after_desc = f"marker-start={me_val or 'none'};marker-end={ms_val or 'none'}"
 
     # Class-only markers (no inline or XML marker attrs): write explicit inline style override for both sides
-    has_direct_marker = bool(ms_xml_m or me_xml_m or has_ms_css or has_me_css)
+    has_direct_marker = bool(ms_xml_m or me_xml_m or ms_css_m or me_css_m)
     if not has_direct_marker:
         new_open = _update_style_in_open_tag(open_tag, "marker-start", me_val or "none")
         new_open = _update_style_in_open_tag(new_open, "marker-end", ms_val or "none")
@@ -1840,7 +1207,7 @@ def apply_svg_patch(
             if pspan is None:
                 continue
             p_st, _, p_en, _ = pspan
-            if (p_st <= start and end <= p_en) or (op.op in ("remove", "set", "rebar") and start <= p_st and p_en <= end):
+            if (p_st <= start and end <= p_en) or (op.op == "remove" and start <= p_st and p_en <= end):
                 nested_prot = pid
                 break
         if nested_prot:
@@ -1861,49 +1228,17 @@ def apply_svg_patch(
             if old_req is None or new_val is None:
                 refused.append({"line_no": op.line_no, "op": "set", "id": op.target_id, "reason": "set requires old= and new="})
                 continue
-            if _tname.rsplit(":", 1)[-1].lower() == "g":
-                t_spans = _find_inner_text_spans(frag)
-                if not t_spans:
-                    refused.append({
-                        "line_no": op.line_no, "op": "set", "id": op.target_id,
-                        "reason": "no_text_in_group: <g> contains no editable <text> element",
-                        "sources": op.sources,
-                    })
-                    continue
-                if len(t_spans) > 1:
-                    refused.append({
-                        "line_no": op.line_no, "op": "set", "id": op.target_id,
-                        "reason": f"multi_text_group: <g> contains {len(t_spans)} <text> elements; target one directly",
-                        "sources": op.sources,
-                    })
-                    continue
-                ts, te = t_spans[0]
-                inner_t = frag[ts:te]
-                cur_txt = _visible_text_of_fragment(inner_t)
-                cur_raw_contig = " ".join(_html.unescape(re.sub(r"<[^>]+>", "", inner_t)).split())
-                old_norm = " ".join(old_req.split())
-                old_norm_u = " ".join(_html.unescape(old_req).split())
-                if cur_txt not in (old_norm, old_norm_u) and cur_raw_contig not in (old_norm, old_norm_u):
-                    refused.append({
-                        "line_no": op.line_no, "op": "set", "id": op.target_id,
-                        "reason": f"old_mismatch: expected {old_req!r}, found {cur_txt!r}",
-                        "sources": op.sources,
-                    })
-                    continue
-                new_frag = frag[:ts] + _replace_text_in_element_fragment(inner_t, new_val) + frag[te:]
-            else:
-                cur_txt = _visible_text_of_fragment(frag)
-                cur_raw_contig = " ".join(_html.unescape(re.sub(r"<[^>]+>", "", frag)).split())
-                old_norm = " ".join(old_req.split())
-                old_norm_u = " ".join(_html.unescape(old_req).split())
-                if cur_txt not in (old_norm, old_norm_u) and cur_raw_contig not in (old_norm, old_norm_u):
-                    refused.append({
-                        "line_no": op.line_no, "op": "set", "id": op.target_id,
-                        "reason": f"old_mismatch: expected {old_req!r}, found {cur_txt!r}",
-                        "sources": op.sources,
-                    })
-                    continue
-                new_frag = _replace_text_in_element_fragment(frag, new_val)
+            cur_txt = _visible_text_of_fragment(frag)
+            cur_raw_contig = " ".join(_html.unescape(re.sub(r"<[^>]+>", "", frag)).split())
+            old_norm = " ".join(old_req.split())
+            if cur_txt != old_norm and cur_raw_contig != old_norm:
+                refused.append({
+                    "line_no": op.line_no, "op": "set", "id": op.target_id,
+                    "reason": f"old_mismatch: expected {old_req!r}, found {cur_txt!r}",
+                    "sources": op.sources,
+                })
+                continue
+            new_frag = _replace_text_in_element_fragment(frag, new_val)
             # Check strict byte preservation outside [start:end]
             nxt = prefix + new_frag + suffix
             if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
@@ -1932,18 +1267,14 @@ def apply_svg_patch(
             rest_frag = current[open_end:end]
             # Capture original style/attr values cleanly for audit trail
             before_vals: list[str] = []
-            m_st0 = re.search(r'(?<=\s)style=(["\'])(.*?)\1', open_tag, flags=re.S)
+            m_st0 = re.search(r'(?<=\s)style=(["\'])([^"\']*)\1', open_tag)
             st_str0 = m_st0.group(2) if m_st0 else ""
-            st_map0: dict[str, str] = {}
-            for _d0 in _split_css_decls(st_str0):
-                if ":" in _d0:
-                    _dk0, _dv0 = _d0.split(":", 1)
-                    st_map0[_dk0.strip().lower()] = _dv0.strip()
             for p_k, _ in pairs:
                 pk_n = _norm_css_prop_name(p_k)
-                m_at = re.search(rf'(?<=\s){re.escape(pk_n)}=(["\'])(.*?)\1', open_tag, flags=re.S)
-                if pk_n in st_map0 and st_map0[pk_n]:
-                    before_vals.append(f"{pk_n}:{st_map0[pk_n]}")
+                m_css = re.search(rf"(?:^|;)\s*{re.escape(pk_n)}\s*:\s*([^;]+)", st_str0)
+                m_at = re.search(rf'(?<=\s){re.escape(pk_n)}=(["\'])([^"\']*)\1', open_tag)
+                if m_css:
+                    before_vals.append(f"{pk_n}:{m_css.group(1).strip()}")
                 elif m_at:
                     before_vals.append(f"{pk_n}:{m_at.group(2).strip()}")
                 else:
@@ -2203,35 +1534,17 @@ def apply_svg_patch(
 
         elif op.op == "rebar":
             open_tag = current[start:open_end]
-            rb_tag = _tname.rsplit(":", 1)[-1].lower()
-            child_span: Optional[tuple[int, int]] = None
-            rb_open = open_tag
-            if rb_tag == "g":
-                unw = _unwrap_single_bar_child(frag)
-                if unw is None:
-                    refused.append({
-                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                        "reason": f"non_rect_element: rebar requires <rect>, rectangular <path>, or single-bar <g>, found <{_tname}>",
-                    })
-                    continue
-                rb_tag, cs_rel, ce_rel = unw
-                child_span = (cs_rel, ce_rel)
-                ch_gt = _find_tag_gt(frag, cs_rel)
-                if ch_gt < 0 or ch_gt >= ce_rel:
-                    refused.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "reason": "non_rect_element: malformed child open tag"})
-                    continue
-                rb_open = frag[cs_rel : ch_gt + 1]
-            elif rb_tag not in ("rect", "path"):
+            if _tname.lower() != "rect":
                 refused.append({
                     "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                    "reason": f"non_rect_element: rebar requires <rect>, rectangular <path>, or single-bar <g>, found <{_tname}>",
+                    "reason": f"non_rect_element: rebar requires <rect>, found <{_tname}>",
                 })
                 continue
-            tr_val = _ancestor_open_tags_with_transform(frag, child_span[0] if child_span else 0, rb_open)
-            if tr_val is not None:
+            m_tr_rb = re.search(r'(?<=\s)transform=(["\'])([^"\']*)\1', open_tag)
+            if m_tr_rb and m_tr_rb.group(2).strip():
                 refused.append({
                     "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                    "reason": f"transformed_rect_unsupported: {tr_val!r}",
+                    "reason": f"transformed_rect_unsupported: {m_tr_rb.group(2)!r}",
                 })
                 continue
             try:
@@ -2265,50 +1578,9 @@ def apply_svg_patch(
                 continue
             ratio = new_v / old_v
             _unit_re = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)\s*$")
-            if rb_tag == "path":
-                m_d = re.search(r'(?<=\s)d=(["\'])([^"\']*)\1', rb_open, flags=re.S)
-                pg = _parse_rect_path_d(m_d.group(2)) if m_d else None
-                if pg is None:
-                    refused.append({
-                        "line_no": op.line_no, "op": "rebar", "id": op.target_id,
-                        "reason": "non_rect_element: <path> is not a closed axis-aligned rectangle",
-                    })
-                    continue
-                px0, py0, pw, ph = pg
-                if orient in ("v", "vertical"):
-                    if ph <= 0.0:
-                        refused.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "reason": f"non_positive_bar_height: height={ph}"})
-                        continue
-                    if min(abs(py0 - base_v), abs((py0 + ph) - base_v)) > max(8.0, 0.5 * ph):
-                        refused.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "reason": f"baseline_detached: baseline={base_v} must be SVG y-coord near top ({py0}) or bottom ({py0 + ph}), not data-zero"})
-                        continue
-                    h_new = max(0.0, abs(ph * ratio))
-                    upward = abs((py0 + ph) - base_v) <= abs(py0 - base_v)
-                    y_new = ((base_v - h_new) if ratio >= 0 else base_v) if upward else (base_v if ratio >= 0 else (base_v - h_new))
-                    nx0, ny0, nx1, ny1 = px0, y_new, px0 + pw, y_new + h_new
-                    before_rb = f"y={_fmt_coord(py0)},height={_fmt_coord(ph)} (old={op.params['old']})"
-                    after_rb = f"y={_fmt_coord(y_new)},height={_fmt_coord(h_new)} (new={op.params['new']})"
-                else:
-                    if pw <= 0.0:
-                        refused.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "reason": f"non_positive_bar_width: width={pw}"})
-                        continue
-                    if min(abs(px0 - base_v), abs((px0 + pw) - base_v)) > max(8.0, 0.5 * pw):
-                        refused.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "reason": f"baseline_detached: baseline={base_v} must be SVG x-coord near left ({px0}) or right ({px0 + pw}), not data-zero"})
-                        continue
-                    w_new = max(0.0, abs(pw * ratio))
-                    rightward = abs(px0 - base_v) <= abs((px0 + pw) - base_v)
-                    x_new = (base_v if ratio >= 0 else (base_v - w_new)) if rightward else ((base_v - w_new) if ratio >= 0 else base_v)
-                    nx0, ny0, nx1, ny1 = x_new, py0, x_new + w_new, py0 + ph
-                    before_rb = f"x={_fmt_coord(px0)},width={_fmt_coord(pw)} (old={op.params['old']})"
-                    after_rb = f"x={_fmt_coord(x_new)},width={_fmt_coord(w_new)} (new={op.params['new']})"
-                new_d = (
-                    f"M {_fmt_coord(nx0)} {_fmt_coord(ny0)} L {_fmt_coord(nx1)} {_fmt_coord(ny0)} "
-                    f"L {_fmt_coord(nx1)} {_fmt_coord(ny1)} L {_fmt_coord(nx0)} {_fmt_coord(ny1)} Z"
-                )
-                new_rb_open = _update_attr_in_open_tag(rb_open, "d", new_d)
-            elif orient in ("v", "vertical"):
-                my = re.search(r'(?<=\s)y=(["\'])([^"\']*)\1', rb_open)
-                mh = re.search(r'(?<=\s)height=(["\'])([^"\']*)\1', rb_open)
+            if orient in ("v", "vertical"):
+                my = re.search(r'(?<=\s)y=(["\'])([^"\']*)\1', open_tag)
+                mh = re.search(r'(?<=\s)height=(["\'])([^"\']*)\1', open_tag)
                 if not my or not mh:
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
@@ -2349,13 +1621,13 @@ def apply_svg_patch(
                     y_new = (base_v - h_new) if ratio >= 0 else base_v
                 else:
                     y_new = base_v if ratio >= 0 else (base_v - h_new)
-                new_rb_open = _update_attr_in_open_tag(rb_open, "y", f"{_fmt_coord(y_new)}{u_y}")
-                new_rb_open = _update_attr_in_open_tag(new_rb_open, "height", f"{_fmt_coord(h_new)}{u_h}")
+                new_open = _update_attr_in_open_tag(open_tag, "y", f"{_fmt_coord(y_new)}{u_y}")
+                new_open = _update_attr_in_open_tag(new_open, "height", f"{_fmt_coord(h_new)}{u_h}")
                 before_rb = f"y={_fmt_coord(y_old)}{u_y},height={_fmt_coord(h_old)}{u_h} (old={op.params['old']})"
                 after_rb = f"y={_fmt_coord(y_new)}{u_y},height={_fmt_coord(h_new)}{u_h} (new={op.params['new']})"
             else:
-                mx = re.search(r'(?<=\s)x=(["\'])([^"\']*)\1', rb_open)
-                mw = re.search(r'(?<=\s)width=(["\'])([^"\']*)\1', rb_open)
+                mx = re.search(r'(?<=\s)x=(["\'])([^"\']*)\1', open_tag)
+                mw = re.search(r'(?<=\s)width=(["\'])([^"\']*)\1', open_tag)
                 if not mx or not mw:
                     refused.append({
                         "line_no": op.line_no, "op": "rebar", "id": op.target_id,
@@ -2396,21 +1668,13 @@ def apply_svg_patch(
                     x_new = base_v if ratio >= 0 else (base_v - w_new)
                 else:
                     x_new = (base_v - w_new) if ratio >= 0 else base_v
-                new_rb_open = _update_attr_in_open_tag(rb_open, "x", f"{_fmt_coord(x_new)}{u_x}")
-                new_rb_open = _update_attr_in_open_tag(new_rb_open, "width", f"{_fmt_coord(w_new)}{u_w}")
+                new_open = _update_attr_in_open_tag(open_tag, "x", f"{_fmt_coord(x_new)}{u_x}")
+                new_open = _update_attr_in_open_tag(new_open, "width", f"{_fmt_coord(w_new)}{u_w}")
                 before_rb = f"x={_fmt_coord(x_old)}{u_x},width={_fmt_coord(w_old)}{u_w} (old={op.params['old']})"
                 after_rb = f"x={_fmt_coord(x_new)}{u_x},width={_fmt_coord(w_new)}{u_w} (new={op.params['new']})"
-            if re.search(r'(?<=\s)data-value=(["\'])', new_rb_open):
-                new_rb_open = _update_attr_in_open_tag(new_rb_open, "data-value", op.params["new"].strip())
-            if child_span is not None:
-                cs_rel, ce_rel = child_span
-                new_child = new_rb_open + frag[cs_rel + len(rb_open) : ce_rel]
-                new_frag = frag[:cs_rel] + new_child + frag[ce_rel:]
-                if re.search(r'(?<=\s)data-value=(["\'])', open_tag):
-                    upd_outer = _update_attr_in_open_tag(open_tag, "data-value", op.params["new"].strip())
-                    new_frag = upd_outer + new_frag[len(open_tag) :]
-            else:
-                new_frag = new_rb_open + current[open_end:end]
+            if re.search(r'(?<=\s)data-value=(["\'])', new_open):
+                new_open = _update_attr_in_open_tag(new_open, "data-value", op.params["new"].strip())
+            new_frag = new_open + current[open_end:end]
             nxt = prefix + new_frag + suffix
             if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
                 byte_preserved = False
@@ -2582,7 +1846,7 @@ _CSS_NAMED_COLORS: dict[str, str] = {
 def _norm_css_val(prop: str, val: str) -> str:
     """Normalize CSS color/style values (named/rgb/rgba -> #rrggbb, font-weight, font-size px)."""
     p_l = _norm_css_prop_name(prop)
-    v = _html.unescape(val or "").strip().lower()
+    v = (val or "").strip().lower()
     if v in _CSS_NAMED_COLORS and p_l in ("fill", "stroke", "color"):
         return _CSS_NAMED_COLORS[v]
     m_rgb = re.match(r"^rgba?\(\s*([0-9.]+)(%?)\s*,\s*([0-9.]+)(%?)\s*,\s*([0-9.]+)(%?)", v)
@@ -2613,7 +1877,7 @@ def _read_effective_svg_prop(el: Any, prop: str, css_classes: Optional[dict[str,
         st_raw = node.attrib.get("style", "")
         found_v = ""
         if st_raw:
-            for part in _split_css_decls(st_raw):
+            for part in st_raw.split(";"):
                 if ":" in part:
                     k, v = part.split(":", 1)
                     if k.strip().lower() == p_low:
@@ -2653,13 +1917,9 @@ def _el_visible_text(el: Any) -> str:
         if node.text:
             parts.append(node.text)
         for idx_c, ch in enumerate(list(node)):
-            tag_c = ch.tag.split("}", 1)[-1] if isinstance(ch.tag, str) else ""
-            if tag_c.lower() in _NON_RENDERED_TAGS:
-                if ch.tail:
-                    parts.append(ch.tail)
-                continue
             sub = _collect(ch)
             if sub:
+                tag_c = ch.tag.split("}", 1)[-1] if isinstance(ch.tag, str) else ""
                 role_c = ch.attrib.get("{http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd}role") or ch.attrib.get("sodipodi:role") or ""
                 has_bshift = ("baseline-shift" in ch.attrib) or ("baseline-shift" in str(ch.attrib.get("style", "")).lower())
                 is_new_line = (
@@ -2779,15 +2039,10 @@ def verify_workorder_edits_on_svg(
                 if not eid or eid not in el_by_id:
                     unmet.append(f"edit#{idx} set_text {eid}: element missing in saved SVG")
                     continue
-                t_el = el_by_id[eid]
-                if isinstance(t_el.tag, str) and t_el.tag.rsplit("}", 1)[-1].lower() == "g":
-                    _g_texts = _iter_rendered_et(t_el, frozenset({"text"}))
-                    if len(_g_texts) == 1:
-                        t_el = _g_texts[0]
-                obs_txt = _el_visible_text(t_el)
-                obs_raw = obs_txt
+                obs_txt = _el_visible_text(el_by_id[eid])
+                obs_raw = " ".join("".join(el_by_id[eid].itertext()).split())
                 exp_txt = " ".join(str(new_v or "").split())
-                if obs_txt != exp_txt and obs_raw.replace(" ", "") != exp_txt.replace(" ", ""):
+                if obs_txt != exp_txt and obs_raw != exp_txt and obs_raw.replace(" ", "") != exp_txt.replace(" ", ""):
                     unmet.append(f"edit#{idx} set_text {eid}: expected {exp_txt!r}, observed {obs_txt!r}")
             elif op_raw == "hide":
                 if not eid or eid not in el_by_id:
@@ -2806,7 +2061,7 @@ def verify_workorder_edits_on_svg(
                 if prop and new_v is not None:
                     pairs.append((prop, str(new_v)))
                 else:
-                    for k_p in ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "font-family", "font_family", "opacity", "color", "stroke-width", "stroke_width"):
+                    for k_p in ("fill", "stroke", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color", "stroke-width", "stroke_width"):
                         if item.get(k_p) is not None:
                             pairs.append((_norm_css_prop_name(k_p), str(item[k_p])))
                 if not pairs:
@@ -2859,43 +2114,41 @@ def verify_workorder_edits_on_svg(
             elif op_raw == "rebar":
                 if not eid or eid not in el_by_id:
                     unmet.append(f"edit#{idx} rebar {eid}: element missing in saved SVG")
+                elif el_by_id[eid].tag.rsplit("}", 1)[-1].lower() != "rect":
+                    unmet.append(f"edit#{idx} rebar {eid}: target element is not <rect>")
                 elif eid not in orig_by_id:
                     unmet.append(f"edit#{idx} rebar {eid}: original SVG unavailable to verify bar recalibration")
                 else:
                     e_now, e_org = el_by_id[eid], orig_by_id[eid]
-                    g_now = _et_bar_geom(e_now, allow_degenerate=True)
-                    g_org = _et_bar_geom(e_org, allow_degenerate=False)
-                    if g_now is None or g_org is None:
-                        unmet.append(f"edit#{idx} rebar {eid}: target element is not <rect> or rectangular <path>")
-                    elif all(abs(a - b) <= 1e-4 for a, b in zip(g_now, g_org)):
+                    g_keys = ("x", "y", "width", "height")
+                    if all(e_now.attrib.get(k) == e_org.attrib.get(k) for k in g_keys):
                         unmet.append(f"edit#{idx} rebar {eid}: bar geometry unchanged from original SVG")
                     else:
-                        if new_v is not None:
-                            _leaf_now = _et_bar_leaf(e_now)
-                            _dv_els = [e_now] + ([_leaf_now] if (_leaf_now is not None and _leaf_now is not e_now) else [])
-                            for _dve in _dv_els:
-                                if "data-value" in _dve.attrib:
-                                    try:
-                                        if abs(float(_dve.attrib["data-value"]) - float(str(new_v))) > 1e-6:
-                                            unmet.append(f"edit#{idx} rebar {eid}: data-value={_dve.attrib['data-value']!r} != {new_v!r}")
-                                    except ValueError:
-                                        pass
+                        if new_v is not None and "data-value" in e_now.attrib:
+                            try:
+                                if abs(float(e_now.attrib["data-value"]) - float(str(new_v))) > 1e-6:
+                                    unmet.append(f"edit#{idx} rebar {eid}: data-value={e_now.attrib['data-value']!r} != {new_v!r}")
+                            except ValueError:
+                                pass
+                        # When old & new are specified in workorder item, verify rendered bar length matches |new/old| ratio
                         old_w = item.get("old") if item.get("old") is not None else item.get("from")
                         if old_w is not None and new_v is not None:
                             try:
                                 f_old, f_new = float(str(old_w)), float(str(new_v))
                                 if abs(f_old) >= 1e-12:
                                     orient_raw = str(item.get("orientation") or item.get("orient") or "").strip().lower()
-                                    w_o, h_o = g_org[2], g_org[3]
-                                    w_n, h_n = g_now[2], g_now[3]
                                     if orient_raw in ("h", "horizontal"):
-                                        dim_k, d_org, d_now = "width", w_o, w_n
+                                        dim_k = "width"
                                     elif orient_raw in ("v", "vertical"):
-                                        dim_k, d_org, d_now = "height", h_o, h_n
-                                    elif abs(w_n - w_o) > 0.1 and abs(h_n - h_o) <= 0.1:
-                                        dim_k, d_org, d_now = "width", w_o, w_n
+                                        dim_k = "height"
                                     else:
-                                        dim_k, d_org, d_now = "height", h_o, h_n
+                                        h_o = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get("height", "0")).strip()) or 0)
+                                        h_n = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get("height", "0")).strip()) or 0)
+                                        w_o = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get("width", "0")).strip()) or 0)
+                                        w_n = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get("width", "0")).strip()) or 0)
+                                        dim_k = "width" if (abs(w_n - w_o) > 0.1 and abs(h_n - h_o) <= 0.1) else "height"
+                                    d_org = float(re.sub(r"[a-zA-Z%]+$", "", str(e_org.attrib.get(dim_k, "")).strip()))
+                                    d_now = float(re.sub(r"[a-zA-Z%]+$", "", str(e_now.attrib.get(dim_k, "")).strip()))
                                     exp_d = abs(d_org * (f_new / f_old))
                                     if abs(d_now - exp_d) > max(0.5, 0.025 * max(exp_d, d_org)):
                                         unmet.append(f"edit#{idx} rebar {eid}: expected {dim_k}={exp_d:.2f}, observed {d_now:.2f}")

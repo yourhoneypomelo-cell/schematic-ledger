@@ -1361,7 +1361,6 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         target_source=("workorder" if wo_exp else "default"),
         format_paths=format_paths,
         orig_duplicate_ids=orig_dup_ids,
-        allow_zero_ids=(bool(orig_svg_info.get("valid")) and int(orig_svg_info.get("total_ids") or orig_svg_info.get("id_count") or 0) == 0),
     )
     edit_rec_pre = edit_rec_disk
     svg_edit_audit = verify_workorder_edits_on_svg(
@@ -2247,11 +2246,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     svg_live = measure_svg(svg_p, require_standard_layers=req_std_layers)
     orig_svg_copy_chk = out_dir / "versions" / "original.svg"
     orig_dup_ids_c: Optional[set[str]] = None
-    allow_zero_ids_c = False
     if run_rec.get("stage") == "patch" and orig_svg_copy_chk.is_file():
-        _orig_info_c = measure_svg(orig_svg_copy_chk, require_standard_layers=False)
-        orig_dup_ids_c = set(_orig_info_c.get("duplicate_ids") or ())
-        allow_zero_ids_c = bool(_orig_info_c.get("valid")) and int(_orig_info_c.get("total_ids") or _orig_info_c.get("id_count") or 0) == 0
+        orig_dup_ids_c = set(measure_svg(orig_svg_copy_chk, require_standard_layers=False).get("duplicate_ids") or ())
     png_dirty = ("png" in req_formats) and _changed_or_uncached(png_p)
     pdf_dirty = ("pdf" in req_formats) and (_changed_or_uncached(pdf_p) or target_width_mm is not None or target_max_height_mm is not None)
     png_live = measure_png(png_p, expected_width_mm=target_width_mm, target_dpi=target_dpi) if png_dirty else None
@@ -2283,7 +2279,6 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         target_source=("workorder" if wo_exp else (f"preset:{j_preset_name_c}" if j_preset_c else "default")),
         format_paths=live_paths,
         orig_duplicate_ids=orig_dup_ids_c,
-        allow_zero_ids=allow_zero_ids_c,
     )
     for mc in meas_live:
         cid = mc["id"]

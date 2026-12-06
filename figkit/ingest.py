@@ -125,12 +125,6 @@ def split_sentences(text: str) -> list[str]:
     masked = cleaned
     for ab in _ABBREVS:
         masked = masked.replace(ab, ab.replace(".", "<D>"))
-    masked = re.sub(
-        r"\bSupp\.(?=\s*(?:Figs?\.?|Figure|Tables?|Scheme|Data|Info|Text|Note|File|Mat|S?\d))",
-        "Supp<D>",
-        masked,
-        flags=re.IGNORECASE,
-    )
     # Protect decimal points (e.g. "0.5 M", "31.93 W m-2", "1.2e-5") so citation-digit regex never eats decimals
     masked = re.sub(r"(?<=\d)\.(?=\d)", "<D>", masked)
     # Handle Nature/Springer superscript citation digits AND Chinese full-width sentence punctuation (no space after 。！？)
@@ -138,34 +132,9 @@ def split_sentences(text: str) -> list[str]:
         r"(?:(?<=[.!?])(?:\d+(?:[–,\-]\d+)*)?\s+(?=[A-Z0-9(\u4e00-\u9fff])|(?<=[。！？])\s*)",
         masked,
     )
-    # Re-attach standalone caption headers (e.g. "Figure 1.", "Fig. 1. a.", "Figure 1.1.", "Supp. Fig. 1.", "图 1。")
-    _cap_hdr_only_re = re.compile(
-        r"^(?:"
-        r"(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:figs?\.?|figure|scheme)\s*s?\d+(?:\.\d+)?(?:\s*[–\-]\s*s?\d+(?:\.\d+)?)?(?:[a-z](?:\s*[,–\-]\s*(?:s?\d+)?[a-z])*)?(?:\.\s*[a-z](?:\s*[,–\-]\s*[a-z])*)?\."
-        r"|(?:补充|附)?图\s*s?\d+(?:\.\d+)?(?:\s*[–\-]\s*s?\d+(?:\.\d+)?)?(?:[a-z](?:\s*[,–\-]\s*(?:s?\d+)?[a-z])*)?[.。]"
-        r")$",
-        re.IGNORECASE,
-    )
-    _subpanel_tok_re = re.compile(r"^[A-Za-z](?:\s*[,–\-]\s*[A-Za-z])*\.$")
-    merged_parts: list[str] = []
-    i_p = 0
-    while i_p < len(parts):
-        cur_p = parts[i_p].replace("<D>", ".").strip()
-        if _cap_hdr_only_re.match(cur_p) and (i_p + 1) < len(parts):
-            i_p += 1
-            acc = cur_p
-            while i_p < len(parts):
-                nxt_p = parts[i_p].replace("<D>", ".").strip()
-                acc = f"{acc}{nxt_p}".strip() if acc.endswith("。") else f"{acc} {nxt_p}".strip()
-                i_p += 1
-                if not _subpanel_tok_re.match(nxt_p):
-                    break
-            merged_parts.append(acc)
-            continue
-        merged_parts.append(cur_p)
-        i_p += 1
     out: list[str] = []
-    for ps in merged_parts:
+    for p in parts:
+        ps = p.replace("<D>", ".").strip()
         min_len = 5 if re.search(r"[\u4e00-\u9fff]", ps) else 12
         if len(ps) >= min_len:
             out.append(ps)
@@ -418,19 +387,19 @@ def _ocr_pdf_page(
 
 
 _FIG_REF_RE = re.compile(
-    r"(?:\b(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\b"
-    r"|(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?)",
+    r"(?:\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\b"
+    r"|(?:补充|附)?图\s*S?\d+[a-z]?)",
     re.IGNORECASE,
 )
 
 _CAPTION_RE = re.compile(
-    r"(?:^\s*(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|[A-Z](?![a-z]*\s+(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?)\b))"
-    r"|^\s*(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?\s*(?:[\|:：。\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|[\u4e00-\u9fffA-Z])"
-    r"|\b(?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Fig\.?\s*S?\d+(?:\.\d+)?\s*(?:[\|\u2014\u2022\xb7]|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Figure\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Scheme\s*\d+(?:\.\d+)?(?:\s*[–\-]\s*\d+(?:\.\d+)?)?\s*(?:[\|:\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d)))|Fig\.\s*S?\d+(?:\.\d+)?\s+[A-Z]))"
+    r"(?:^\s*(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[A-Z](?![a-z]*\s+(?:shows?|depicts?|illustrates?|summarizes?|presents?|demonstrates?|compares?|indicates?|reveals?|confirms?|plots?|lists?)\b))"
+    r"|^\s*(?:补充|附)?图\s*S?\d+[a-z]?\s*(?:[\|:：.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|[\u4e00-\u9fffA-Z])"
+    r"|\b(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig\.?\s*S?\d+\s*[\|\u2014\u2013\u2022\xb7]|Figure\s*S?\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Scheme\s*\d+\s*(?:[\|:.\u2014\u2013\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d)))|Fig\.\s*S?\d+\s+[A-Z]))"
 )
 
 _RAW_CAP_LINE_RE = re.compile(
-    r"(?m)^\s*((?:(?:Extended\s+Data|Supplementary|Supp\.?)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?|(?:补充|附)?图\s*S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?[a-z]?)\s*(?:[\|:：。\u2014\u2022\xb7]|\.(?!\d)|[\u2013-](?!\s*(?:[a-zA-Z]\b|S?\d))|$)",
+    r"(?m)^\s*((?:(?:Extended\s+Data|Supplementary)\s+)?(?:Figs?\.?|Figure|Scheme)\s*S?\d+[a-z]?|(?:补充|附)?图\s*S?\d+[a-z]?)\s*(?:[\|:：.\u2013\u2014\u2022\xb7]|-(?!\s*(?:[a-z]\b|\d))|$)",
     re.IGNORECASE,
 )
 
@@ -906,84 +875,6 @@ def extract_json_units(obj: dict[str, Any], prefix: str, rel_name: str) -> list[
     return units
 
 
-def _collect_named_svg_texts(svg_inv: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return deduplicated named SVG text items aligned to `find_element_span` first-DOM-ID semantics."""
-    texts = svg_inv.get("texts") or []
-    groups = svg_inv.get("groups") or []
-    has_dom_meta = any("_is_first_dom_id" in g for g in groups) or any("_is_first_dom_id" in t for t in texts)
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    if has_dom_meta:
-        # 1. Explicit <text id> when it is the first DOM element with that ID
-        for t in texts:
-            tid = str(t.get("id") or "").strip()
-            if not tid or tid in seen or not t.get("_is_first_dom_id", True):
-                continue
-            seen.add(tid)
-            out.append({**t, "id": tid, "_from_group": False})
-        # 2. Single-text <g id> wrappers when that exact <g> is the first DOM element with that ID and has text_descendants == 1
-        for g in groups:
-            gid = str(g.get("id") or "").strip()
-            if not gid or gid in seen or not g.get("_is_first_dom_id", False):
-                continue
-            if int(g.get("text_descendants") or 0) != 1:
-                continue
-            sole = g.get("_sole_anon_text")
-            if not isinstance(sole, dict):
-                continue
-            seen.add(gid)
-            out.append({
-                "id": gid,
-                "text": str(sole.get("text") or ""),
-                "x": sole.get("x", 0.0),
-                "y": sole.get("y", 0.0),
-                "fill": sole.get("fill", ""),
-                "group": gid,
-                "_from_group": True,
-                "_group_label": g.get("label", gid),
-                "_group_children": g.get("children", 0),
-            })
-        return out
-    # Legacy fallback for synthetic inventory dicts without `_is_first_dom_id`
-    grp_info: dict[str, dict[str, Any]] = {}
-    for g in groups:
-        gid = str(g.get("id") or "").strip()
-        if gid and gid not in grp_info:
-            grp_info[gid] = g
-    nearest_cnt: dict[str, int] = {}
-    explicit_ids: set[str] = set()
-    for t in texts:
-        tid = str(t.get("id") or "").strip()
-        if tid:
-            explicit_ids.add(tid)
-        tg = str(t.get("group") or "").strip()
-        if tg:
-            nearest_cnt[tg] = nearest_cnt.get(tg, 0) + 1
-    for t in texts:
-        tid = str(t.get("id") or "").strip()
-        if not tid or tid in seen:
-            continue
-        seen.add(tid)
-        out.append({**t, "id": tid, "_from_group": False})
-    for t in texts:
-        if str(t.get("id") or "").strip():
-            continue
-        tg = str(t.get("group") or "").strip()
-        if not tg or tg in explicit_ids or tg in seen:
-            continue
-        g_rec = grp_info.get(tg)
-        total_desc = int(g_rec["text_descendants"]) if (g_rec is not None and "text_descendants" in g_rec) else nearest_cnt.get(tg, 0)
-        if total_desc != 1:
-            continue
-        seen.add(tg)
-        out.append({
-            **t, "id": tg, "_from_group": True,
-            "_group_label": (g_rec.get("label", tg) if g_rec else tg),
-            "_group_children": (g_rec.get("children", 0) if g_rec else 0),
-        })
-    return out
-
-
 def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[EvidenceUnit]:
     """Extract searchable SVG evidence units for <text>, <marker>, named <g>, connectors, and shapes."""
     from .svgin import inspect_svg
@@ -995,23 +886,20 @@ def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[Eviden
         return units
 
     seen_ids: set[str] = set()
-    for t in _collect_named_svg_texts(inv):
+
+    for t in inv.get("texts") or []:
         eid = str(t.get("id") or "").strip()
         txt = str(t.get("text") or "").strip()
         if not eid or not txt or eid in seen_ids:
             continue
         seen_ids.add(eid)
-        if t.get("_from_group"):
-            u_text = f'<g id="{eid}" label="{t.get("_group_label", eid)}" children={t.get("_group_children", 0)}> <text>{txt}</text>'
-        else:
-            u_text = f'<text id="{eid}"> {txt}'
         units.append(
             EvidenceUnit(
                 id=f"{prefix}:#{eid}",
                 source_file=rel_name,
                 kind="svg",
                 locator=f"#{eid}",
-                text=u_text,
+                text=f'<text id="{eid}"> {txt}',
                 page=0,
             )
         )
@@ -1621,8 +1509,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
             # Pre-generate comment-guided stubs for workorder.required_edits using exact svg_inv text
-            named_texts_p = _collect_named_svg_texts(svg_inv)
-            inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in named_texts_p}
+            inv_txt_map = {str(t.get("id") or ""): str(t.get("text") or "") for t in (svg_inv.get("texts") or [])}
             req_eds = wo.get("required_edits")
             if isinstance(req_eds, list) and req_eds:
                 p_lines.append("# Workorder required_edits stubs (verify values & uncomment or edit):")
@@ -1653,21 +1540,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f"#   move  {eid} dx={dx_v} dy={dy_v}{ra} @W:/required_edits/{r_i}")
                     elif eid and op_s in ("remove", "delete", "drop"):
                         p_lines.append(f"#   remove {eid} @W:/required_edits/{r_i}")
-                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "font-family", "font_family", "opacity", "color")):
+                    elif eid and (op_s in ("style", "set_style", "recolor") or prop_s in ("fill", "stroke", "stroke-width", "stroke_width", "font-weight", "font_weight", "font-size", "font_size", "opacity", "color")):
                         pk = "fill" if prop_s in ("", "color") else prop_s.replace("_", "-")
-                        nv = (
-                            new_v
-                            if new_v is not None
-                            else (
-                                item[pk]
-                                if item.get(pk) is not None
-                                else (item[prop_s] if (prop_s and item.get(prop_s) is not None) else "")
-                            )
-                        )
-                        nv_s = _esc_stub(nv)
-                        if not nv_s or re.search(r"[\s(),;'\"@]", str(nv)):
-                            nv_s = f'"{nv_s}"'
-                        p_lines.append(f"#   style {eid} {pk}={nv_s} @W:/required_edits/{r_i}")
+                        nv = new_v if new_v is not None else (item[pk] if item.get(pk) is not None else "")
+                        p_lines.append(f"#   style {eid} {pk}={_esc_stub(nv)} @W:/required_edits/{r_i}")
                     elif eid and (op_s in ("attr", "set_attr") or (prop_s and prop_s not in ("text", "label"))):
                         ak = prop_s or str(item.get("name") or "data-value")
                         nv_esc = _esc_stub(new_v if new_v is not None else "")
@@ -1676,9 +1552,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                         p_lines.append(f'#   set   {eid} old="{_esc_stub(old_v)}" new="{_esc_stub(new_v)}" @W:/required_edits/{r_i}')
             p_lines.append("# Detected live <text> IDs (workorder-mentioned first; full list in svg_inventory.json):")
             wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
+            named_texts_p = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
             texts_sorted = sorted(
                 named_texts_p,
-                key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, 1 if t.get("_from_group") else 0, t["id"]),
+                key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
             )
             for t in texts_sorted[:18]:
                 p_lines.append(f"#   #{t['id']}: \"{t['text'][:70]}\"")
@@ -2188,10 +2065,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         full_lines.extend(["", inv_hdr])
         wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
 
-        named_texts_b = _collect_named_svg_texts(svg_inv)
+        named_texts_b = [t for t in (svg_inv.get("texts") or []) if str(t.get("id") or "").strip()]
         texts_pri = sorted(
             named_texts_b,
-            key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, 1 if t.get("_from_group") else 0, t["id"]),
+            key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
         )
         markers_all = svg_inv.get("markers") or []
         groups_pri = sorted(
@@ -2305,7 +2182,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     b_gen: list[EvidenceUnit] = []
     for u in ranked:
         low_u = u.text.lower()
-        if getattr(u, "is_caption", False) or re.match(r"^(?:(?:extended\s+data\s+|supplementary\s+|supp\.?\s+)?(?:figs?\.?|figure|scheme)\s*s?\d|(?:补充|附)?图\s*s?\d)", u.text.strip(), re.I):
+        if getattr(u, "is_caption", False) or re.match(r"^(?:(?:extended\s+data\s+|supplementary\s+)?(?:fig(?:ure)?\.?|scheme)\s*s?\d|(?:补充|附)?图\s*s?\d)", u.text.strip(), re.I):
             b_cap.append(u)
         elif any(pc in low_u for pc in _PERTURB_CUES):
             b_pert.append(u)

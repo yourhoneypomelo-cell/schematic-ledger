@@ -911,7 +911,6 @@ def build_compliance_checks(
     png_degraded: bool = False,
     pdf_degraded: bool = False,
     orig_duplicate_ids: Optional[set[str]] = None,
-    allow_zero_ids: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Optional[bool]]]]:
     """Produce structured LY1-LY7, ED1-ED4, EX1-EX7 compliance checks and per-element export_check."""
     checks: list[dict[str, Any]] = []
@@ -1068,18 +1067,12 @@ def build_compliance_checks(
             ed2_verdict = "pass"
             n_ids = int(svg_info.get("total_ids") or svg_info.get("id_count") or 0)
             ed2_obs = f"{n_ids} unique IDs (0 duplicates)" if n_ids > 0 else "0 duplicate IDs"
-        elif dup_list and orig_dups and not new_dups:
+        elif orig_dups and not new_dups:
             ed2_verdict = "warn"
             ed2_obs = f"0 new duplicates (pre-existing untouched author duplicates={dup_list[:5]})"
-        elif not dup_list and allow_zero_ids and int(svg_info.get("total_ids") or svg_info.get("id_count") or 0) == 0:
-            ed2_verdict = "warn"
-            ed2_obs = "0 explicit element IDs (0 duplicate IDs; pre-existing in original SVG)"
         else:
             ed2_verdict = "fail"
-            if not dup_list and int(svg_info.get("total_ids") or svg_info.get("id_count") or 0) == 0:
-                ed2_obs = "0 explicit element IDs (need >= 1 unique ID)"
-            else:
-                ed2_obs = f"duplicates={new_dups[:5] if new_dups else dup_list[:5]}"
+            ed2_obs = f"duplicates={new_dups[:5] if new_dups else dup_list[:5]}"
         checks.append({
             "id": "ED2", "target": "unique element IDs", "target_source": target_source,
             "method": "svg_xml_parse", "expected": "0 duplicate IDs",

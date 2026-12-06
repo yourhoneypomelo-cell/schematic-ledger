@@ -88,10 +88,7 @@ def _eff_prop(
     return (el.attrib.get(prop) or el.attrib.get(pl) or "").strip()
 
 
-_DEFS_CONTAINER_TAGS = frozenset({
-    "defs", "marker", "clippath", "mask", "pattern", "symbol",
-    "foreignobject", "metadata", "title", "desc", "style", "script",
-})
+_DEFS_CONTAINER_TAGS = frozenset({"defs", "marker", "clipPath", "mask", "pattern", "symbol"})
 
 
 def _parse_path_points(d: str) -> list[tuple[float, float]]:
@@ -203,10 +200,6 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
     shapes: list[dict[str, Any]] = []
     images: list[dict[str, Any]] = []
     all_ids: list[str] = []
-    first_el_by_id: dict[str, int] = {}
-    group_els: list[tuple[ET.Element, dict[str, Any]]] = []
-    grp_text_desc: dict[int, int] = {}
-    grp_sole_text: dict[int, dict[str, Any]] = {}
 
     parent_map = {c: p for p in root.iter() for c in p}
 
@@ -221,7 +214,7 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
     def _in_defs(el: ET.Element) -> bool:
         cur = parent_map.get(el)
         while cur is not None:
-            if _ltag(cur.tag).lower() in _DEFS_CONTAINER_TAGS:
+            if _ltag(cur.tag) in _DEFS_CONTAINER_TAGS:
                 return True
             cur = parent_map.get(cur)
         return False
@@ -235,8 +228,6 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
         eid = el.attrib.get("id", "")
         if eid:
             all_ids.append(eid)
-            if eid not in first_el_by_id:
-                first_el_by_id[eid] = id(el)
 
         if tag == "marker":
             if eid:
@@ -259,9 +250,7 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                 or el.attrib.get("data-label")
                 or eid
             )
-            _grec = {"id": eid, "label": lbl, "children": len(list(el))}
-            groups.append(_grec)
-            group_els.append((el, _grec))
+            groups.append({"id": eid, "label": lbl, "children": len(list(el))})
         elif tag == "text":
             txt = " ".join("".join(el.itertext()).split())
             x = _parse_float(el.attrib.get("x"))
@@ -273,23 +262,10 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                         y = _parse_float(ts.attrib.get("y"), y)
                         break
             fill = _eff_prop(el, "fill", st, css_classes)
-            t_rec = {
+            texts.append({
                 "id": eid, "text": txt, "x": round(x, 2), "y": round(y, 2),
                 "fill": fill, "group": _parent_group_id(el),
-                "_is_first_dom_id": (bool(eid) and first_el_by_id.get(eid) == id(el)),
-            }
-            _anc = parent_map.get(el)
-            while _anc is not None:
-                if _ltag(_anc.tag) == "g" and _anc.attrib.get("id"):
-                    _akey = id(_anc)
-                    _nc = grp_text_desc.get(_akey, 0) + 1
-                    grp_text_desc[_akey] = _nc
-                    if _nc == 1:
-                        grp_sole_text[_akey] = t_rec
-                    else:
-                        grp_sole_text.pop(_akey, None)
-                _anc = parent_map.get(_anc)
-            texts.append(t_rec)
+            })
         elif tag == "image":
             images.append({
                 "id": eid,
@@ -374,18 +350,6 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                 "data-value": el.attrib.get("data-value", ""),
                 "group": _parent_group_id(el),
             })
-
-    for _gel, _grec in group_els:
-        _gkey = id(_gel)
-        _cnt = grp_text_desc.get(_gkey, 0)
-        _grec["text_descendants"] = _cnt
-        _grec["_is_first_dom_id"] = (first_el_by_id.get(_grec["id"]) == _gkey)
-        if _cnt == 1 and _gkey in grp_sole_text:
-            _st = grp_sole_text[_gkey]
-            if not _st.get("id"):
-                _grec["_sole_anon_text"] = {
-                    "text": _st["text"], "x": _st["x"], "y": _st["y"], "fill": _st["fill"],
-                }
 
     return {
         "file": str(svg_path),

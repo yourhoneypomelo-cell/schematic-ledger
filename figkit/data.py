@@ -983,17 +983,28 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     for _ in range(20):
         if cur > y_max + step * 1e-6:
             break
-        ticks.append(round(cur, 6))
+        ticks.append(float(f"{cur:.10g}"))
         cur += step
     return y_min, y_max, ticks
 
 
+def _f_exact(v: float) -> str:
+    if abs(v) < 1e-12:
+        return "0"
+    return f"{v:.10g}"
+
+
 def _format_num(v: float) -> str:
-    if abs(v - round(v)) < 1e-6:
+    if abs(v) < 1e-12:
+        return "0"
+    if abs(v) >= 0.5 and abs(v - round(v)) < 1e-6:
         return str(int(round(v)))
     if abs(v) >= 100:
         return f"{v:.1f}"
-    return f"{v:.2f}".rstrip("0").rstrip(".")
+    if abs(v) < 0.01:
+        return f"{v:.2g}"
+    s = f"{v:.2f}".rstrip("0").rstrip(".")
+    return s if s not in ("", "-") else f"{v:.2g}"
 
 
 def _format_sci_label(raw: str) -> str:
@@ -1163,14 +1174,14 @@ def render_data_panel_svg(
         f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
         f'data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" '
         f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" '
-        f'data-y-min="{_f(y_min)}" data-y-max="{_f(y_max)}" '
+        f'data-y-min="{_f_exact(y_min)}" data-y-max="{_f_exact(y_max)}" '
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
         f'data-zero-y="{_f(zero_y_pt)}" '
         f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
         f'data-expected-legend="{len(categories)}">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
         f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
+        f'fill="#FFFFFF" stroke="none"/>',
         "      "
         + _render_multiline_text(
             f"letter-panel-{letter}",
@@ -1246,16 +1257,11 @@ def render_data_panel_svg(
             out.append("        </g>")
         out.append("      </g>")
 
-    # Horizontal gridlines & Y ticks
+    # Y ticks (clean gridless CNS styling)
     for t_idx, tv in enumerate(ticks):
         ty = y_to_pt(tv)
         if ty < plot_y1 - 0.5 or ty > plot_y2 + 0.5:
             continue
-        if abs(tv - y_min) > 1e-6:
-            out.append(
-                f'      <line id="grid-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1)}" y1="{_f(ty)}" '
-                f'x2="{_f(plot_x2)}" y2="{_f(ty)}" stroke="#E2E8F0" stroke-width="0.60" stroke-dasharray="3,2"/>'
-            )
         out.append(
             f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" '
             f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>'
@@ -1398,12 +1404,12 @@ def render_data_panel_svg(
                 by = min(val_y, zero_y)
                 bh = max(0.5, abs(zero_y - val_y))
                 mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                err_attr = f' data-err="{_f(ev)}"' if ev is not None else ""
+                err_attr = f' data-err="{_f_exact(ev)}"' if ev is not None else ""
                 out.append(
                     f'      <rect id="{_esc(mark_id)}" class="data-mark bar-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f(fv)}"{err_attr} '
+                    f'data-value="{_f_exact(fv)}"{err_attr} '
                     f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.80" '
                     f'fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>'
                 )
@@ -1418,7 +1424,7 @@ def render_data_panel_svg(
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
                         f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
                         f'stroke="#1E293B" stroke-width="0.90"/>'
                     )
@@ -1531,7 +1537,7 @@ def render_data_panel_svg(
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
                         f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
                         f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
                     )
@@ -1547,7 +1553,7 @@ def render_data_panel_svg(
                     f'      <circle id="{_esc(mark_id)}" class="data-mark line-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
+                    f'data-value="{_f_exact(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
                     f'fill="{_esc(stroke_hex)}" stroke="none"/>'
                 )
 
@@ -2073,10 +2079,24 @@ _ERR_COL_HINT_RE = re.compile(
 )
 
 
+_UNIT_PAREN_RE = re.compile(
+    r"\(\s*(?:%|pct|mv|ma|nm|um|µm|μm|mm|cm|ev|mev|kev|k|c|°c|s|ms|min|h|hr|mg|ug|µg|ng|g|kg|mol|mmol|m|mm|um|nm|l|ml|pa|kpa|mpa|bar|atm|w|mw|v|a|hz|khz|mhz|rpm|wt|wt%|vol|vol%|at%|au|a\.u\.|deg|kda|da)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
 def _col_qualifiers(col_name: str) -> set[str]:
     """Extract lowercase discriminating qualifiers from a column header (generic across English/Chinese/camelCase)."""
     s = re.sub(r"([a-z])([A-Z])", r"\1 \2", col_name or "")
-    s = re.sub(r"\([A-Za-z]+\)\s*$", "", s).strip()
+    s_stripped = _UNIT_PAREN_RE.sub("", s).strip()
+    if s_stripped != s:
+        # Only drop a trailing unit (...) when non-generic qualifiers still remain outside parentheses
+        rem_toks = [
+            t for t in re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,4}", s_stripped.lower())
+            if t not in _COL_GENERIC_TOKS and not t.isdigit() and (len(t) >= 2 or ("\u4e00" <= t[0] <= "\u9fff"))
+        ]
+        if rem_toks:
+            s = s_stripped
     toks = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,4}", s.lower())
     out: set[str] = set()
     for t in toks:
@@ -2103,18 +2123,26 @@ def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Opt
     if err_col not in err_like_cols:
         err_like_cols.append(err_col)
 
-    # 1. Check if another error column in the table shares strictly stronger qualifiers with y_col
+    # 1. Check if another error column in the table shares strictly stronger qualifiers with y_col (exact > Jaccard > overlap)
+    def _qual_score(ct: set[str]) -> tuple[int, float, int]:
+        ov = len(y_toks & ct)
+        union = len(y_toks | ct)
+        exact = 1 if (y_toks and ct == y_toks) else 0
+        jacc = (ov / union) if union else 0.0
+        return (exact, jacc, ov)
+
     ov_self = len(y_toks & e_toks)
+    sc_self = _qual_score(e_toks)
     best_alt_err = ""
-    best_alt_ov = ov_self
+    best_alt_sc = sc_self
     for cand in err_like_cols:
         if cand == err_col:
             continue
-        ov_c = len(y_toks & _col_qualifiers(cand))
-        if ov_c > best_alt_ov:
-            best_alt_ov = ov_c
+        sc_c = _qual_score(_col_qualifiers(cand))
+        if sc_c > best_alt_sc and sc_c[2] > 0:
+            best_alt_sc = sc_c
             best_alt_err = cand
-    if best_alt_err and best_alt_ov > ov_self:
+    if best_alt_err and best_alt_sc > sc_self:
         return (
             f"mismatched error column: value column {y_col!r} paired with {err_col!r}, "
             f"expected {best_alt_err!r}"
@@ -3174,6 +3202,7 @@ def run_propagation_proof(
     new_error: Optional[float] = None,
     edits: Optional[list[dict[str, Any]]] = None,
     error_reason: str = "",
+    include_layout: bool = False,
 ) -> dict[str, Any]:
     """Prove DT5: changing one or more target cells (and optional paired SD) updates ONLY those marks & error bars."""
     if error_reason:
@@ -3429,7 +3458,7 @@ def run_propagation_proof(
         }
         for rt in resolved_targets
     ]
-    return {
+    res_dt5: dict[str, Any] = {
         "id": "DT5",
         "target": "single-cell data change propagation",
         "method": "copy_mutate_rebuild_geom_diff",
@@ -3450,3 +3479,7 @@ def run_propagation_proof(
         "edits": edits_public,
         "svg_after": svg_after,
     }
+    if include_layout:
+        res_dt5["_layout_after"] = layout_base
+        res_dt5["_bound_panels_after"] = mut_bound
+    return res_dt5

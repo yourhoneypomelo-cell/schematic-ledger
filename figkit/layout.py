@@ -1247,7 +1247,7 @@ def layout_figure(
                     and (r + 1) not in group_starts_at
                 )
                 if both_slabs_same_grp:
-                    gap = 6.0
+                    gap = 0.5
                 else:
                     gap = base_row_gap
                     if r in group_ends_at:
@@ -1987,7 +1987,14 @@ def _route_edges(
                         border_overlap += 1
                 for g in placed_groups:
                     tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
-                    ht_rect = Rect(g.header_rect.x + 6.0, g.header_rect.y, min(g.header_rect.w - 12.0, tw + 6.0), g.header_rect.h)
+                    hw = min(g.header_rect.w - 12.0, tw + 6.0)
+                    if g.header_align == "end":
+                        hx0 = g.header_rect.x2 - 6.0 - hw
+                    elif g.header_align == "middle":
+                        hx0 = g.header_rect.cx - hw * 0.5
+                    else:
+                        hx0 = g.header_rect.x + 6.0
+                    ht_rect = Rect(hx0, g.header_rect.y, hw, g.header_rect.h)
                     if _seg_intersects_rect(a, b, ht_rect):
                         header_hits += 1
             bends = max(0, len(pts) - 2)

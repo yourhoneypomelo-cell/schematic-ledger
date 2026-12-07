@@ -12,23 +12,17 @@ Read the target panel, its caption, and the source data before drawing. For each
 
 For a data edit, resolve the exact table, row key, value column, paired error column, and requested new value. Read the resulting mark and error-bar endpoints back from the saved figure. For an SVG edit, compare every requested element, property, and final value with the saved SVG. List each unmet requirement and return partial when a required item is missing, ambiguous, or incorrect.
 
-## Execution Discipline (Quality First, Within 64-Request / 900 s Cap)
-- **Start with `fig.py scan`**, then read `/app/work/brief.md` (work order, Excel blocks, SVG IDs, ranked sentences; full dump `brief_full.md`, crops `source_pages/`). Run `fig.py find TERMS` for missing items.
-- **Verify tables first**: on multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
-- **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) so printed PDF keeps `>= 6.0 pt` font (`LY6`), 0 orphans (`LY8`), 0 header crossings (`LY9`), clean arrowheads (`LY10`).
-- **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/`; fix every `FAIL`/`UNMET`, run `fig.py check` (disk audit + `CT1`-`CT3` + 20-defect `selfcheck`), and list unmet items.
-
-## 5-Step Workflow
-1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (read `/input/task.md` if clipped).
-2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions (`source_pages/` if unclear).
-3. **Author ONE complete file**: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations.
-4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
-5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) when available and fix defects. Once verified, deliver immediately — do NOT write extra ad-hoc scripts.
+## 5-Step Workflow (Quality First, Within 64-Request / 900 s Cap)
+1. **Scan**: run `python3 /skills/weekly-skill/fig.py scan`, then read `/app/work/brief.md` (work order, ranked Excel blocks, SVG IDs, evidence sentences; full dump `brief_full.md`, crops `source_pages/`, read `/input/task.md` if clipped). Do NOT read `figkit/*.py` or `examples/`.
+2. **Lookup & verify tables**: run `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions. On multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
+3. **Author ONE complete file concisely (first build by request <= 8)**: draft `/app/work/ledger.txt` (compact grids `<= 4` cols double / `<= 2` cols single for `>= 5.0 pt` printed font, `0` orphans/header crossings; add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations. Keep reasoning concise in any single turn to avoid hitting the 16,384-token `max-tokens` cap before building.
+4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`; use `--no-export` on intermediate fix rounds if needed, then full export on final pass). While any `FAIL`, `UNMET`, `PARSE_ERRORS`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
+5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) when an image inspection tool (`read_image`) is available and fix any visual defects; if image inspection is unavailable/unsupported after `READY_TO_FINISH`, deliver immediately without writing OCR/PIL or ad-hoc scripts.
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
 - `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] font=Arial title="..." scale=none|proportional`
 - `group   <id> "Label" [in=<pgid>] at=1-2,1-3 @<unit_id>`
-- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
+- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|site|condition|pathway|metric|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
 - `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
 - `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" map=fill legend="..."`

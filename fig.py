@@ -314,7 +314,7 @@ def cmd_find(args: argparse.Namespace, t0: float) -> int:
     hits = find_units(units, args.terms, limit=min(max(1, args.limit), 25))
     lines = [f"FIND terms={args.terms} matches={len(hits)} (of {len(units)} units)"]
     for sc, u in hits[:20]:
-        snippet = u.text[:180] + ("..." if len(u.text) > 180 else "")
+        snippet = u.text[:300] + ("..." if len(u.text) > 300 else "")
         lines.append(f"  {u.id} [{u.source_file} {u.locator}] (s={sc:.0f}): {snippet}")
     elapsed = _elapsed_seconds(work_dir, t0)
     lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: cite unit IDs in ledger.txt and run `fig.py build`")
@@ -616,8 +616,11 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             new_error=er_resolved.get("new_error"),
             edits=er_resolved.get("edits") or None,
             error_reason=str(er_resolved.get("error") or ""),
+            include_layout=True,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
+        dt5_layout_after = dt5_raw.pop("_layout_after", None)
+        dt5_bound_after = dt5_raw.pop("_bound_panels_after", None)
         dt_checks.append(dt5_raw)
         if dt5_svg_after:
             v2_data_svg = versions_dir / "v2_data_update.svg"
@@ -675,15 +678,16 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         if edit_record is not None and "png" in format_paths:
             if edit_record.get("mode") == "data_cell_propagation_proof" and (versions_dir / "v2_data_update.svg").is_file():
                 v2_bundle = export_figure(
-                    versions_dir / "v2_data_update.svg", versions_dir, layout=None, formats=["png"],
-                    dpi=min(150, target_dpi), stem="v2_data_preview",
+                    versions_dir / "v2_data_update.svg", versions_dir,
+                    layout=dt5_layout_after, bound_panels=dt5_bound_after,
+                    formats=["png"], dpi=min(150, target_dpi), stem="v2_data_preview",
                 )
                 v2_png = v2_bundle.path_of("png")
                 if v2_png is not None:
                     make_before_after_png(format_paths["png"], v2_png, before_after_path)
             else:
                 v1_bundle = export_figure(
-                    v1_svg, versions_dir, layout=layout_v1, formats=["png"],
+                    v1_svg, versions_dir, layout=layout_v1, bound_panels=bound_panels, formats=["png"],
                     dpi=min(150, target_dpi), stem="v1_preview",
                 )
                 v1_png = v1_bundle.path_of("png")
@@ -949,9 +953,9 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     fail_lines: list[str] = []
     if failed_items:
         fail_lines.append(f"FAILED_CHECKS ({len(failed_items)}):")
-        for fc in failed_items[:8]:
+        for fc in failed_items[:12]:
             fail_lines.append(_fmt_fail_line(fc))
-    budget_map = max(4, 34 - len(out_lines) - len(fail_lines))
+    budget_map = 4 if (failed_items or ledger.errors) else max(4, 34 - len(out_lines) - len(fail_lines))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
     out_lines.extend(fail_lines)
@@ -1087,7 +1091,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             if b_png is not None:
                 make_before_after_png(b_png, format_paths["png"], before_after_path)
 
-    svg_info = measure_svg(patched_svg, require_standard_layers=False)
+    svg_info = measure_svg(patched_svg, require_standard_layers=False, baseline_svg=orig_copy)
     inv_after = inspect_svg(patched_svg)
     expected_labels = {t["id"]: t["text"] for t in inv_after["texts"] if t["id"] and t["text"]}
     png_info = (
@@ -1234,12 +1238,16 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         f"PATCH: orig={orig_svg.name} applied={len(pres.applied)} refused={len(pres.refused)} byte_preserved={pres.untouched_bytes_identical}",
         f"Status: {status} | pass={passes_n} warn={warns_n} fail={fails_n} | before_after={before_after_path.is_file()}",
     ]
+    if parse_errs:
+        out_lines.append(f"PARSE_ERRORS ({len(parse_errs)}):")
+        for pe in parse_errs[:8]:
+            out_lines.append(f"  {pe}")
     for r in pres.refused[:5]:
         out_lines.append(f"  REFUSED L{r['line_no']} {r['op']} #{r['id']}: {r['reason']}")
     failed_patch_items = [c for c in all_checks if c.get("verdict") == "fail"]
     if failed_patch_items:
         out_lines.append(f"FAILED_CHECKS ({len(failed_patch_items)}):")
-        for fc in failed_patch_items[:4]:
+        for fc in failed_patch_items[:8]:
             out_lines.append(_fmt_fail_line(fc))
     nxt = "fix refused/FAIL lines and re-run `fig.py patch`" if (pres.refused or parse_errs or failed_patch_items) else "run `fig.py check`"
     footer_p = f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}"
@@ -1307,7 +1315,12 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         return _file_sha256(fp) != str(prev["sha256"])
 
     # Always inspect figure.svg on disk (fast <20ms) + re-measure PNG/PDF whenever changed/missing/0-byte/width-target
-    svg_live = measure_svg(svg_p, require_standard_layers=req_std_layers)
+    orig_base_p = out_dir / "versions" / "original.svg"
+    svg_live = measure_svg(
+        svg_p,
+        require_standard_layers=req_std_layers,
+        baseline_svg=(orig_base_p if (not req_std_layers and orig_base_p.is_file()) else None),
+    )
     png_dirty = ("png" in req_formats) and _changed_or_uncached(png_p)
     pdf_dirty = ("pdf" in req_formats) and (_changed_or_uncached(pdf_p) or target_width_mm is not None)
     png_live = measure_png(png_p, expected_width_mm=target_width_mm, target_dpi=target_dpi) if png_dirty else None
@@ -1341,7 +1354,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             live_overrides[cid] = mc
         elif cid in ("EX1", "EX2") and png_dirty:
             live_overrides[cid] = mc
-        elif cid in ("EX3", "EX4", "EX5") and pdf_dirty:
+        elif cid in ("EX3", "EX4", "EX4b", "EX5") and pdf_dirty:
             live_overrides[cid] = mc
 
     # Load saved ledger on disk if present (for live RL3-RL5/RL7, DT4 paired-error/table audit, and CP5 data-edit audit)

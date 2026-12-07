@@ -875,7 +875,14 @@ def extract_docx_units(path: Path, prefix: str, rel_name: str) -> list[EvidenceU
     return units
 
 
-def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[EvidenceUnit], dict[str, Any]]:
+def extract_table_units(
+    path: Path,
+    prefix: str,
+    rel_name: str,
+    *,
+    fig_re: Optional[re.Pattern[str]] = None,
+    query_terms: Optional[list[str]] = None,
+) -> tuple[list[EvidenceUnit], dict[str, Any]]:
     """Extract row & cell evidence units from CSV, TSV, or multi-sheet/multi-block XLSX tables with cell coordinates."""
     from .data import extract_xlsx_blocks, list_xlsx_sheets, load_table
 
@@ -894,20 +901,31 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
         if path.suffix.lower() == ".xlsx":
             sheets = list_xlsx_sheets(path)
             meta["sheets"] = sheets
+            qterms = [t.lower() for t in (query_terms or []) if len(t) >= 2]
+            ranked_sheets = sorted(
+                enumerate(sheets),
+                key=lambda iv: (
+                    0 if (fig_re is not None and fig_re.search(iv[1])) else 1,
+                    -sum(1 for t in qterms if t in iv[1].lower()),
+                    iv[0],
+                ),
+            )
+            selected_sheets = ranked_sheets[:10]
             first_blk_set = False
-            for s_idx, sname in enumerate(sheets[:8], 1):
+            for rank_pos, (orig_i, sname) in enumerate(selected_sheets, 1):
+                orig_s_idx = orig_i + 1
                 try:
                     blocks = extract_xlsx_blocks(path, sheet_name=sname, max_rows=120)
                 except Exception:
                     continue
                 for b_idx, blk in enumerate(blocks[:12], 1):
-                    # Preserve backward-compatible `B:r1` IDs for sheet 1 / block 1
-                    if s_idx == 1 and b_idx == 1:
+                    # Preserve backward-compatible `B:r1` IDs for workbook sheet 1 / block 1
+                    if orig_s_idx == 1 and b_idx == 1:
                         upref = prefix
                     elif len(blocks) == 1:
-                        upref = f"{prefix}s{s_idx}"
+                        upref = f"{prefix}s{orig_s_idx}"
                     else:
-                        upref = f"{prefix}s{s_idx}b{b_idx}"
+                        upref = f"{prefix}s{orig_s_idx}b{b_idx}"
 
                     hdr_desc = [f"{c}({blk.col_letters.get(c, '')})" for c in blk.columns[:8]]
                     sample_keys = [r.get(blk.columns[0], "") for r in blk.rows[:5] if blk.columns and r.get(blk.columns[0], "")]
@@ -943,8 +961,9 @@ def extract_table_units(path: Path, prefix: str, rel_name: str) -> tuple[list[Ev
                                 pairs.append(f"{cref}[{c}]={v}" if cref else f"{c}={v}")
                         if not pairs:
                             continue
-                        if s_idx == 1 and b_idx == 1 and len(meta["preview"]) < 5:
-                            meta["preview"].append("; ".join(pairs[:6]))
+                        if len(meta["preview"]) < 6 and r_pos < 2:
+                            tag_pv = f"[{sname}!{blk.block_id}] " if (rank_pos > 1 or b_idx > 1) else ""
+                            meta["preview"].append(tag_pv + "; ".join(pairs[:6]))
                         ttl_tag = f"{blk.title} | " if blk.title else ""
                         loc = f"{sname}!{blk.block_id} (row {ex_row})"
                         units.append(
@@ -1153,9 +1172,11 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
     raw_fig = str(wo.get("figure_id") or wo.get("target_figure") or wo.get("figure") or "").strip()
     if raw_fig.lower().endswith(".svg"):
         raw_fig = ""
-    search_blob = " ".join(x for x in (raw_fig, contract.case_id, contract.task_text[:600]) if x)
+    req_blob = " ".join(str(r) for r in (wo.get("required_elements") or []) if str(r).strip())[:800]
+    er_blob = str(wo.get("edit_request") or "")[:1000]
+    search_blob = " ".join(x for x in (raw_fig, contract.case_id, er_blob, contract.task_text[:2000], req_blob) if x)
     nums: list[str] = []
-    want_supp = bool(re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+)\b", raw_fig, re.IGNORECASE))
+    want_supp = bool(re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+)\b", search_blob, re.IGNORECASE))
     for m in re.finditer(r"(?:\bfigs?\.?|\bfigure|图)[\s_\-]*0*(\d+)", search_blob, re.IGNORECASE):
         n = str(int(m.group(1)))
         if n not in nums:
@@ -1164,9 +1185,9 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
         return None
     n_alt = "|".join(re.escape(n) for n in nums[:3])
     if want_supp:
-        pat = rf"(?:\b(?:supplementary\s+figs?\.?|extended\s+data\s+figs?\.?|figs?\.?|figure)\s*0*(?:{n_alt})[a-z]?\b|图\s*0*(?:{n_alt}))"
+        pat = rf"(?:\b(?:supplementary[\s_\-]+figs?\.?|extended[\s_\-]+data[\s_\-]+figs?\.?|figs?\.?|figure)[\s_\-]*0*(?:{n_alt})[a-z]?(?![a-z0-9])|图\s*0*(?:{n_alt}))"
     else:
-        pat = rf"(?:(?<!supplementary\s)(?<!extended\sdata\s)\b(?:figs?\.?|figure)\s*0*(?:{n_alt})[a-z]?\b|图\s*0*(?:{n_alt}))"
+        pat = rf"(?:(?<!supplementary\s)(?<!extended\sdata\s)\b(?:figs?\.?|figure)[\s_\-]*0*(?:{n_alt})[a-z]?(?![a-z0-9])|图\s*0*(?:{n_alt}))"
     return re.compile(pat, re.IGNORECASE)
 
 
@@ -1426,10 +1447,14 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     tables_ordered = list(inventory["tables"])
     wo_sources = [str(s).replace("\\", "/") for s in (contract.workorder.get("source_files") or [])]
     tables_ordered.sort(key=lambda r: (wo_sources.index(r) if r in wo_sources else 999, r))
+    early_fig_re = _compile_fig_ref_regex(contract.workorder, contract)
+    early_qterms = _tokenize_query(" ".join(_workorder_items(contract.workorder, contract.task_text)))
     table_metas: list[dict[str, Any]] = []
     for idx, rel in enumerate(tables_ordered):
         pref = "B" if idx == 0 else f"B{idx + 1}"
-        t_units, t_meta = extract_table_units(input_dir / rel, pref, rel)
+        t_units, t_meta = extract_table_units(
+            input_dir / rel, pref, rel, fig_re=early_fig_re, query_terms=early_qterms,
+        )
         units.extend(t_units)
         table_metas.append(t_meta)
         if t_meta.get("error"):
@@ -2170,13 +2195,22 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         for tm in table_metas:
             cols = tm.get("columns") or []
             if len(cols) >= 2 and tm.get("row_count", 0) > 0:
+                sh_part = ""
+                cite_pref = tm["id"]
+                if tm.get("blocks"):
+                    b0 = tm["blocks"][0]
+                    sh_part = f' sheet="{b0["sheet"]}" cols="{b0["cols"]}"'
+                    cite_pref = b0.get("prefix") or tm["id"]
                 extra_hints.append(
-                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}" key={cols[0]} value={cols[1]} unit="" map=fill legend="{cols[0]}"'
+                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}"{sh_part} key={cols[0]} value={cols[1]} unit="" map=fill legend="{cols[0]}"'
                 )
                 extra_hints.append(
-                    f'# Panel hint: panel b chart=bar data={tm["id"]} x={cols[0]} y={cols[1]} unit="" title="{cols[1]} by {cols[0]}" @{tm["id"]}:r1-r{tm["row_count"]}'
+                    f'# Panel hint: panel b chart=bar data={tm["id"]} x={cols[0]} y={cols[1]} unit="" title="{cols[1]} by {cols[0]}" @{cite_pref}:r1-r{tm["row_count"]}'
                 )
-        if wo.get("edit_request"):
+        er_raw = wo.get("edit_request")
+        er_str = json.dumps(er_raw, ensure_ascii=False) if isinstance(er_raw, (dict, list)) else str(er_raw or "")
+        is_numeric_data_edit = bool(case_mode == "schematic_plus_data" and re.search(r"\d", er_str))
+        if er_raw and not is_numeric_data_edit:
             extra_hints.append(
                 f'# Edit hint (`W:/edit_request`): edit rename <node_id> "<new_label>" @W:/edit_request'
             )

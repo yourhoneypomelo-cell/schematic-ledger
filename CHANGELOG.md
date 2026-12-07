@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.8 (2026-12-07)
+
+- Cliff-immunity, multi-sheet/precision/patch P0 cures, PDF glyph-ID proof, audit-ready report upgrades, and Tier-A open-canvas polish cleanly built on `v0.4.7`:
+  - **Multi-sheet Excel & CLI clarity (`ingest.py`, `fig.py`, `SKILL.md`)**: ranks `.xlsx` sheets by target figure & workorder terms before slicing so sheets `#9+` are never invisible, previews non-first blocks, emits accurate `sheet=`/`cols=` starter hints without bogus `edit rename` bait, prints `PARSE_ERRORS` in `cmd_patch`, expands `FAILED_CHECKS` & `cmd_find` snippets, and deduplicates `SKILL.md` (`7.1 KB` LF verbatim core standard) with concise-turn `max-tokens` pacing & vision-unavailable delivery rule.
+  - **Data precision, patch safety & PyMuPDF/Matplotlib parity (`data.py`, `evidence.py`, `patch.py`, `measure.py`, `export.py`)**: serializes exact `:.10g` `data-value`/`data-err`/`data-y-min/max` & `<0.01` scientific tick formatting, Jaccard error-column tie-break, `JD3` nominalization guard, differential `ED2` duplicate-ID check on external SVGs, multi-`<tspan>` preservation, composite-`<g>` `translate()` move, quote-safe CSS style edits, non-text/unwrapped `content_map.json` provenance, PyMuPDF `<path>` dashed Bezier + CSS-first markers + marker-before-dash order, `black_frac > 0.55` rejection, `EX4b` PDF `gid==0` zero-tofu audit, and `layout`/`bound_panels` parity on `before_after.png`.
+  - **Contract, report & Tier-A visual polish (`contract.py`, `report.py`, `layout.py`, `svgout.py`)**: edge-preserving `content_map` compaction with output-dir-only `_truncated` pointers, `CP1` bound-data metadata, `Liberation Sans` `FN1` parity, 160-char evidence quotes + `LG1`/`WO1` matrix + Source-to-SVG & `caught->fixed` rows in `REPORT.md`, header-align routing fix, flush `0.5 pt` structure slabs, inset workflow accent bar, inline arrow/formula typesetting, and open-canvas gridless styling across all 3 routes.
+
 ## 0.4.7 (2026-12-07)
 
 - Scientific judgement accuracy, provenance traceability, and safe grouped-SVG text patching cleanly built on `v0.4.4` (`lexicon.json`, `evidence.py`, `layout.py`, `ledger.py`, `data.py`, `contract.py`, `measure.py`, `svgin.py`, `patch.py`, `fig.py`, `__init__.py`, `SKILL.md`, `templates/chart.ledger.txt`):

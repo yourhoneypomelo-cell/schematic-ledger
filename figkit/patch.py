@@ -18,6 +18,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, unescape
 
 from .svgin import _split_css_decls, extract_svg_element_text, inspect_svg, parse_svg_css_classes
@@ -235,15 +236,76 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
         has_outer_text = bool(
             (open_end > 0 and frag[open_end : matches[0].start()].strip())
             or (close_start > matches[-1].end() and frag[matches[-1].end() : close_start].strip())
+            or any(frag[matches[i].end() : matches[i + 1].start()].strip() for i in range(len(matches) - 1))
         )
         if not has_nested_tspan and not has_outer_text:
             use_tspan = True
-            first = matches[0]
-            pieces: list[str] = [frag[: first.start()], first.group(1), esc_new, first.group(3)]
-            cursor = first.end()
-            for m in matches[1:]:
-                pieces.append(frag[cursor : m.start()])
-                pieces.append(m.group(1) + m.group(3))
+            n_slots = len(matches)
+
+            def _is_multiline_tspans() -> bool:
+                if n_slots < 2:
+                    return False
+                tags = [m.group(1) for m in matches]
+                # Never split across sub/superscript or differently sized inline styled spans
+                if any(re.search(r"baseline-shift", t, flags=re.I) for t in tags):
+                    return False
+                fs_vals: list[float] = []
+                for t in tags:
+                    mfs = re.search(r'font-size\s*(?:=\s*["\']|:\s*)([0-9.]+)', t, flags=re.I)
+                    if mfs:
+                        fs_vals.append(float(mfs.group(1)))
+                if len(fs_vals) >= 1 and min(fs_vals) < max(fs_vals + [0.0]) * 0.92:
+                    return False
+                # If a single tspan explicitly shrinks font-size (e.g. subscript without parent size), treat as inline
+                if fs_vals and len(fs_vals) < n_slots:
+                    return False
+                prev_y: Optional[float] = None
+                my0 = re.search(r'\by\s*=\s*["\']([-+]?[0-9.]+)', tags[0])
+                if my0:
+                    prev_y = float(my0.group(1))
+                for t in tags[1:]:
+                    is_line = bool(re.search(r'sodipodi:role\s*=\s*["\']line["\']', t, flags=re.I))
+                    mdy = re.search(r'\bdy\s*=\s*["\']([-+]?[0-9.]+)\s*(em|rem)?', t, flags=re.I)
+                    if mdy:
+                        dy_v = float(mdy.group(1))
+                        if (dy_v >= 0.8) if mdy.group(2) else (dy_v >= 4.0):
+                            is_line = True
+                    my = re.search(r'\by\s*=\s*["\']([-+]?[0-9.]+)', t)
+                    if my:
+                        cur_y = float(my.group(1))
+                        if prev_y is not None and abs(cur_y - prev_y) >= 3.0:
+                            is_line = True
+                        prev_y = cur_y
+                    if not is_line:
+                        return False
+                return True
+
+            multi_line = _is_multiline_tspans()
+            slot_texts: list[str]
+            if multi_line and "\n" in new_text:
+                raw_lines = [ln.strip() for ln in new_text.splitlines() if ln.strip()]
+                slot_texts = [escape(ln) for ln in raw_lines[:n_slots]]
+                if len(raw_lines) > n_slots:
+                    slot_texts[-1] = escape(" ".join(raw_lines[n_slots - 1 :]))
+                while len(slot_texts) < n_slots:
+                    slot_texts.append("")
+            elif multi_line and len(new_text.split()) >= n_slots:
+                words = new_text.split()
+                q_w, r_w = divmod(len(words), n_slots)
+                slot_texts = []
+                w_idx = 0
+                for s_i in range(n_slots):
+                    cnt = q_w + (1 if s_i < r_w else 0)
+                    slot_texts.append(escape(" ".join(words[w_idx : w_idx + cnt])))
+                    w_idx += cnt
+            else:
+                slot_texts = [esc_new] + [""] * (n_slots - 1)
+            pieces: list[str] = [frag[: matches[0].start()]]
+            cursor = matches[0].start()
+            for idx_m, m in enumerate(matches):
+                if m.start() > cursor:
+                    pieces.append(frag[cursor : m.start()])
+                pieces.append(m.group(1) + slot_texts[idx_m] + m.group(3))
                 cursor = m.end()
             pieces.append(frag[cursor:])
             out = "".join(pieces)
@@ -264,6 +326,8 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
     prop_l = prop.strip().lower()
     m_st = re.search(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", open_tag, flags=re.S | re.I)
     if m_st:
+        q_st = m_st.group(1)
+        safe_val = escape(value, {q_st: "&quot;" if q_st == '"' else "&apos;"})
         style_body = m_st.group(2)
         decls = _split_css_decls(style_body)
         found = False
@@ -273,7 +337,7 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
                 k_part, _ = raw_d.split(":", 1)
                 if k_part.strip().lower() == prop_l:
                     lead_ws = raw_d[: len(raw_d) - len(raw_d.lstrip())]
-                    rebuilt.append(f"{lead_ws}{k_part.strip()}:{value}")
+                    rebuilt.append(f"{lead_ws}{k_part.strip()}:{safe_val}")
                     found = True
                     continue
             rebuilt.append(raw_d)
@@ -281,7 +345,7 @@ def _update_style_in_open_tag(open_tag: str, prop: str, value: str) -> str:
             new_body = ";".join(rebuilt)
         else:
             sep = "" if (not style_body or style_body.rstrip().endswith(";")) else ";"
-            new_body = f"{style_body}{sep}{prop_l}:{value}"
+            new_body = f"{style_body}{sep}{prop_l}:{safe_val}"
         return open_tag[: m_st.start(2)] + new_body + open_tag[m_st.end(2) :]
 
     # CSS class rules override XML presentation attributes in browsers; use inline style= when class= is present!
@@ -415,9 +479,12 @@ def _update_attr_in_open_tag(open_tag: str, attr_name: str, value: str) -> str:
 
 
 def _shift_xy_in_fragment(frag: str, dx: float, dy: float) -> str:
-    """Shift numeric `x="..."` and `y="..."` attributes inside element & child tspans, or apply translate()."""
+    """Shift numeric `x`/`y` on simple text/rect elements, or apply outer translate() on <g> / composite shapes to prevent tearing."""
+    m_tag = re.match(r"<\s*([A-Za-z0-9_:-]+)\b", frag)
+    root_tag = m_tag.group(1).split(":")[-1].lower() if m_tag else ""
+    has_non_xy_geom = bool(re.search(r"<\s*(?:[A-Za-z0-9_-]+:)?(?:circle|ellipse|path|polygon|polyline|line)\b", frag, flags=re.I))
     has_xy = bool(re.search(r'\b[xy]="[-+]?[0-9.]+"', frag))
-    if has_xy:
+    if has_xy and root_tag != "g" and not has_non_xy_geom:
         def _repl_x(m: re.Match[str]) -> str:
             return f'x="{float(m.group(1)) + dx:.2f}"'
 
@@ -432,10 +499,10 @@ def _shift_xy_in_fragment(frag: str, dx: float, dy: float) -> str:
     if not m_open:
         return frag
     ot = m_open.group(1)
-    m_tr = re.search(r'\btransform="([^"]*)"', ot)
+    m_tr = re.search(r"""\btransform\s*=\s*(["'])(.*?)\1""", ot, flags=re.S)
     if m_tr:
-        new_tr = f"{m_tr.group(1)} translate({dx:.2f},{dy:.2f})".strip()
-        ot_new = ot[: m_tr.start(1)] + new_tr + ot[m_tr.end(1) :]
+        new_tr = f"translate({dx:.2f},{dy:.2f}) {m_tr.group(2)}".strip()
+        ot_new = ot[: m_tr.start(2)] + new_tr + ot[m_tr.end(2) :]
     else:
         ot_new = _update_attr_in_open_tag(ot, "transform", f"translate({dx:.2f},{dy:.2f})")
     return ot_new + frag[len(ot) :]
@@ -934,28 +1001,47 @@ def build_patched_content_map(
     unit_map: dict[str, Any],
     export_checks: dict[str, dict[str, Optional[bool]]],
 ) -> list[dict[str, Any]]:
-    """Map every text element of the patched SVG to either its original `#id` or the justifying patch source (AC8, DF5)."""
+    """Map every text element & edited non-text element of the patched SVG to its original `#id` or patch source (AC8, DF5)."""
     inv = inspect_svg(patched_svg_path)
     edited_by_id: dict[str, list[dict[str, Any]]] = {}
     for a in patch_result.applied:
         edited_by_id.setdefault(a["id"], []).append(a)
+        if a.get("unwrapped_text_id"):
+            edited_by_id.setdefault(str(a["unwrapped_text_id"]), []).append(a)
+
+    # Also resolve single-text <g id="g1"><text id="t1"> wrappers so inner <text> inherits parent <g> edit status
+    text_to_group: dict[str, str] = {}
+    try:
+        root_cm = ET.fromstring(patched_svg_path.read_text(encoding="utf-8", errors="replace"))
+        for el_g in root_cm.iter():
+            gid = el_g.attrib.get("id", "")
+            if gid and gid in edited_by_id and el_g.tag.split("}")[-1] == "g":
+                t_kids = [c for c in el_g.iter() if c.tag.split("}")[-1] == "text"]
+                if len(t_kids) == 1 and t_kids[0].attrib.get("id"):
+                    text_to_group[t_kids[0].attrib["id"]] = gid
+    except Exception:
+        pass
 
     entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for t in inv["texts"]:
         tid = t["id"]
         if not tid:
             continue
-        if tid in edited_by_id:
+        seen_ids.add(tid)
+        eff_key = tid if tid in edited_by_id else text_to_group.get(tid, "")
+        if eff_key and eff_key in edited_by_id:
+            seen_ids.add(eff_key)
             srcs: list[str] = []
-            for a in edited_by_id[tid]:
+            for a in edited_by_id[eff_key]:
                 srcs.extend(a.get("sources") or [])
-            sid = srcs[0] if srcs else f"S:#{tid}"
+            sid = srcs[0] if srcs else f"S:#{eff_key}"
             u = unit_map.get(sid)
             entries.append({
                 "id": tid, "kind": "text", "label": t["text"],
                 "source_id": sid,
-                "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched from S:#{tid}",
-                "sentence": u.text[:220] if u else f"Patched element #{tid}",
+                "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched from S:#{eff_key}",
+                "sentence": u.text[:220] if u else f"Patched element #{eff_key}",
                 "version": "v2-patched",
                 "export_check": export_checks.get(tid, {}),
             })
@@ -968,6 +1054,25 @@ def build_patched_content_map(
                 "version": "v1-original",
                 "export_check": export_checks.get(tid, {}),
             })
+
+    # Include applied non-text edits (style/attr/move/add/remove/unwrapped anonymous text) so provenance is 100% lossless
+    for a in patch_result.applied:
+        aid = str(a.get("id") or "")
+        if not aid or aid in seen_ids:
+            continue
+        seen_ids.add(aid)
+        srcs = list(a.get("sources") or [])
+        sid = srcs[0] if srcs else f"S:#{aid}"
+        u = unit_map.get(sid)
+        lbl = str(a.get("after") or f"{a.get('op', 'edit')} #{aid}")[:120]
+        entries.append({
+            "id": aid, "kind": str(a.get("op") or "element"), "label": lbl,
+            "source_id": sid,
+            "locator": f"{u.source_file} {u.locator}".strip() if u else f"patched element #{aid}",
+            "sentence": u.text[:220] if u else f"Patched {a.get('op', 'element')} #{aid}",
+            "version": "v2-patched",
+            "export_check": export_checks.get(aid, {}),
+        })
     return entries
 
 

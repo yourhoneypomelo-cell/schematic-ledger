@@ -978,8 +978,14 @@ def _detect_direction_conflict(
                         continue
                     if re.search(r"\b(?:by|from)\b", after_v):
                         continue
-                    # Ensure active verb form (not bare past participle preceded by preposition)
+                    # Ensure active verb form (not nominalization or past participle preceded by preposition)
                     v_word = vm.group(0)
+                    _active_nom_stems = {
+                        "enhance", "influence", "silence", "augment", "fragment",
+                        "advance", "balance", "supplement", "partition", "position", "condition",
+                    }
+                    if v_word not in _active_nom_stems and v_word.endswith(("tion", "tions", "sion", "sions", "ment", "ments", "sis", "ity", "ance", "ence")):
+                        continue
                     if not re.search(r"(?:of|for|in|at|with)\s+$", before_v):
                         return (
                             f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"

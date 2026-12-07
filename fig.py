@@ -365,6 +365,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 locked_positions=layout_v1.node_positions(),
                 locked_canvas_w=layout_v1.width_pt,
                 locked_schematic_y2=layout_v1.schematic_rect.y2,
+                locked_schematic_rect=layout_v1.schematic_rect,
             )
             extra_panel_svgs_v2, bound_panels, _ = build_data_panels(
                 layout_v2, input_dir=data_in_dir, work_dir=work_dir
@@ -462,6 +463,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             new_error=er_resolved.get("new_error"),
             edits=er_resolved.get("edits") or None,
             error_reason=str(er_resolved.get("error") or ""),
+            base_layout=layout,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt_checks.append(dt5_raw)

@@ -1605,122 +1605,15 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             p_lines = [
                 "# Byte-preserving SVG patch operations (one op per line; protect untouched IDs).",
                 "# Exact syntax (do NOT inspect patch.py):",
-                "#   protect     <id1> <id2>",
-                "#   set         <id> old=\"<exact_old>\" new=\"<new_text>\" @W:/required_edits",
-                "#   style       <id> fill=#HEX stroke=#HEX font-weight=bold @W:/required_edits",
-                "#   attr        <id> k=v @W:/required_edits",
-                "#   move        <id> dx=10 dy=0 [reattach=true] @W:/required_edits",
-                "#   swap-marker <id> [marker-start=url(#m1) marker-end=none] @W:/required_edits",
-                "#   rebar       <rect_id> from=<v0> to=<v1> [axis=y|x] [baseline=<px>] @W:/required_edits",
-                "#   add         <new_id> tag=text text=\"...\" x=10 y=20 @W:/required_edits",
-                "#   remove      <id> @W:/required_edits",
+                "#   protect <id1> <id2>",
+                "#   set   <id> old=\"<exact_old>\" new=\"<new_text>\" @W:/required_edits",
+                "#   style <id> fill=#HEX stroke=#HEX font-weight=bold @W:/required_edits",
+                "#   move  <id> dx=10 dy=0 @W:/required_edits",
+                "#   add   <new_id> tag=text text=\"...\" x=10 y=20 @W:/required_edits",
             ]
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
-
-            def _q_pv(val: Any) -> str:
-                s = str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
-                if not s or any(ch.isspace() or ch in ("'", '"', "\\", "(", ")", ";", ",", "@", "=") for ch in s):
-                    return f'"{s}"'
-                return s
-
-            req_eds = wo.get("required_edits")
-            if isinstance(req_eds, list) and any(isinstance(it, dict) for it in req_eds):
-                shapes_by_id = {s["id"]: s for s in (svg_inv.get("shapes") or []) if s.get("id")}
-                texts_by_id = {t["id"]: t["text"] for t in (svg_inv.get("texts") or []) if t.get("id")}
-                _style_stub_keys = (
-                    "fill", "stroke", "stroke-width", "stroke-dasharray", "fill-opacity", "stroke-opacity",
-                    "font-weight", "font-size", "font-family", "font-style", "opacity", "visibility",
-                    "display", "text-anchor", "marker-start", "marker-end",
-                )
-                stubs: list[str] = []
-                for it in req_eds:
-                    if not isinstance(it, dict):
-                        continue
-                    eid_r = str(it.get("id") or it.get("target") or it.get("element_id") or "").strip()
-                    if not eid_r:
-                        continue
-                    op_r = str(it.get("op") or it.get("action") or "").strip().lower()
-                    prop_r = str(it.get("attr") or it.get("prop") or it.get("property") or it.get("style_prop") or "").strip()
-                    prop_rl = prop_r.lower()
-                    o_val = it.get("from") if it.get("from") is not None else it.get("old")
-                    n_val = next((it[k] for k in ("to", "new", "value", "after") if it.get(k) is not None), None)
-                    ax_r = str(it.get("axis") or it.get("orientation") or it.get("orient") or "").strip().lower()
-                    is_rebar_implicit = (
-                        not op_r
-                        and o_val is not None
-                        and n_val is not None
-                        and (it.get("baseline") is not None or ax_r in ("x", "y", "h", "v", "horizontal", "vertical"))
-                    )
-                    if op_r in ("swap_marker", "flip-marker", "flip_marker", "reverse-arrow", "reverse_arrow", "swap-marker"):
-                        parts_s = [f"swap-marker {eid_r}"]
-                        for mk_k in ("marker-start", "marker_start", "start", "marker-end", "marker_end", "end"):
-                            if it.get(mk_k) is not None:
-                                norm_k = "marker-start" if "start" in mk_k else "marker-end"
-                                parts_s.append(f"{norm_k}={_q_pv(it[mk_k])}")
-                        stubs.append("#   " + " ".join(parts_s) + " @W:/required_edits")
-                    elif op_r in ("rebar", "resize-bar", "resize_bar", "scale-bar", "scale_bar", "rescale-bar", "rescale_bar") or is_rebar_implicit:
-                        ax_tok = "x" if ax_r in ("x", "h", "horizontal") else "y"
-                        base_tok = ""
-                        if it.get("baseline") is not None:
-                            base_tok = f" baseline={it['baseline']}"
-                        elif eid_r in shapes_by_id:
-                            sh_b = shapes_by_id[eid_r]
-                            try:
-                                ov_f = float(str(o_val)) if o_val is not None else 1.0
-                            except ValueError:
-                                ov_f = 1.0
-                            if ax_tok == "x":
-                                b_px = sh_b["x"] if ov_f >= 0 else (sh_b["x"] + sh_b["w"])
-                            else:
-                                b_px = (sh_b["y"] + sh_b["h"]) if ov_f >= 0 else sh_b["y"]
-                            base_tok = f" baseline={b_px:g}"
-                        if o_val is not None and n_val is not None:
-                            stubs.append(f"#   rebar {eid_r} from={o_val} to={n_val} axis={ax_tok}{base_tok} @W:/required_edits")
-                    elif op_r in ("move", "translate", "shift") or it.get("dx") is not None or it.get("dy") is not None:
-                        dx_s = it.get("dx", 0)
-                        dy_s = it.get("dy", 0)
-                        re_s = " reattach=true" if str(it.get("reattach", "")).strip().lower() in ("1", "true", "yes", "on") else ""
-                        stubs.append(f"#   move {eid_r} dx={dx_s} dy={dy_s}{re_s} @W:/required_edits")
-                    elif op_r in ("remove", "delete", "del", "remove_element"):
-                        stubs.append(f"#   remove {eid_r} @W:/required_edits")
-                    else:
-                        nv_low = str(n_val).strip().lower() if n_val is not None else ""
-                        looks_style_val = bool(
-                            nv_low
-                            and (re.fullmatch(r"#[0-9a-f]{3,6}", nv_low) or nv_low.startswith(("rgb(", "url(#")))
-                        )
-                        is_text_prop = prop_rl in ("text", "label", "content", "inner_text", "textcontent")
-                        has_style_prop = bool(prop_r and not is_text_prop)
-                        kv_toks: list[str] = []
-                        if has_style_prop and n_val is not None:
-                            kv_toks.append(f"{prop_r}={_q_pv(n_val)}")
-                        else:
-                            for sk in _style_stub_keys:
-                                if it.get(sk) is not None:
-                                    kv_toks.append(f"{sk}={_q_pv(it[sk])}")
-                            if not kv_toks and not op_r and looks_style_val:
-                                inferred_k = "marker-end" if nv_low.startswith("url(#") else "fill"
-                                kv_toks.append(f"{inferred_k}={_q_pv(n_val)}")
-
-                        wants_text = (
-                            op_r in ("set", "set_text", "rename", "relabel", "replace_text")
-                            or is_text_prop
-                            or it.get("text") is not None
-                            or (not op_r and not has_style_prop and not kv_toks and eid_r in texts_by_id and n_val is not None)
-                        )
-                        if wants_text:
-                            o_t = it.get("old") if it.get("old") is not None else texts_by_id.get(eid_r, "")
-                            n_t = it.get("text") if it.get("text") is not None else (n_val if n_val is not None else "")
-                            if o_t != "" and n_t != "":
-                                stubs.append(f"#   set {eid_r} old={_q_pv(o_t)} new={_q_pv(n_t)} @W:/required_edits")
-                        if kv_toks:
-                            stubs.append(f"#   style {eid_r} {' '.join(kv_toks)} @W:/required_edits")
-                if stubs:
-                    p_lines.append("# Suggested stubs from W:/required_edits (verify & uncomment):")
-                    p_lines.extend(stubs[:20])
-
             p_lines.append("# Detected live <text> IDs (required_edits IDs first; full list in svg_inventory.json):")
             texts_sorted = sorted(
                 [t for t in (svg_inv.get("texts") or []) if t.get("id")],

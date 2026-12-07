@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.4.5"
+__version__ = "0.4.6"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
@@ -14,6 +14,7 @@ EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
 BASIS_VALUES = ("direct", "perturbation", "hedged", "figure", "workorder")
 GAP_KINDS = ("missing", "conflict", "undecidable")
+VALID_CHARTS = ("bar", "hbar", "line", "scatter")
 
 # Journal width presets in mm (final print width).
 SIZE_WIDTH_MM = {

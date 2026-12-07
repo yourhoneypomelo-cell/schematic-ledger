@@ -277,13 +277,6 @@ def _parse_path_points(d: str) -> list[tuple[float, float]]:
                 cx += _next_num()
                 cy += _next_num()
                 pts.append((cx, cy))
-            elif cmd == "T":
-                cx, cy = _next_num(), _next_num()
-                pts.append((cx, cy))
-            elif cmd == "t":
-                cx += _next_num()
-                cy += _next_num()
-                pts.append((cx, cy))
             elif cmd == "A":
                 for _ in range(5):
                     _next_num()

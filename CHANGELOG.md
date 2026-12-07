@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.4.5 (2026-12-07)
+## 0.4.6 (2026-12-07)
 
-- Provided-SVG patch depth (`patch.py`, `svgin.py`, `ingest.py`, `SKILL.md`, `docs/USAGE.md`) on `v0.4.4`:
-  - **Byte-preserving `swap-marker`, `rebar`, and `move reattach=true` (`patch.py`, `svgin.py`)**: CSS-shadow-proof & `&quot;`-safe `swap-marker` (reverse/explicit + PyMuPDF XML sync), linear-axis `rebar` for `<rect>` and strict 4-corner `<path>` bars (4-quadrant sign-flip, SVG default `x/y=0`, shape-derived omitted baseline + tight guard, `data-value` sync), `move reattach=true` for `<line>`, `<polyline>`, and absolute `<path>` (Bezier `C`/`S` tangent shift, `<g>` interior skip, protected-connector guard), `verify_raw_byte_preservation`, `T`/`t` endpoints, and non-text `content_map` provenance.
-  - **`CP5` & starter hygiene (`patch.py`, `ingest.py`, `SKILL.md`)**: `CP5` audit for `swap-marker`/`rebar` and `_own_xml` protected checks, multi-panel schematic `edit_request` fix after synthetic `DT5`, quoted/shape-derived `work/patch.txt` stubs (unchanged `brief.md`/`svg_inventory.json`), and concise `SKILL.md` (`<= 7,200 B` LF).
+- Data-chart depth, 2D multi-panel layout, and 3-route visual parity (`ledger.py`, `layout.py`, `svgout.py`, `data.py`, `patch.py`, `export.py`, `fig.py`, `SKILL.md`, `docs/GRAMMAR.md`) cleanly rebased on `v0.4.4`:
+  - **Charts & log axes (`data.py`, `ledger.py`, `patch.py`, `export.py`)**: adds `scale=log` (`10^k` superscript ticks, step-guarded minor decade ticks, positive-only guard, log-safe error clipping, sub-picomolar `1e-300` floor, log-aware `DT4`/`DT5`/`CP5` readback), `scatter` (grouped `color_by`, distinct shapes, duplicate-X `row_id` `CP5`, Liang-Barsky clipped `fit=ols` + `R^2` halo badge), and `hbar` (categorical-Y without `data-y-min/max`, wrapped/ellipsized category labels, signed & log X, horizontal error bars + `CP5` parity).
+  - **2D panels, reference lines & `map=fill` legend (`layout.py`, `svgout.py`, `data.py`, `fig.py`)**: adds `panels="a/(b|c)"` / `a|b` 2D layouts with locked Panel `a` on `v2_data_update` and `b|a` locked edits, explicit-only `map=fill` swatch legends with unique rect IDs, and top-z `hline`/`vline` dashed reference lines with white halo pills and zero-line deduplication, mirrored across Chromium, PyMuPDF, and matplotlib.
 
 ## 0.4.4 (2026-12-07)
 

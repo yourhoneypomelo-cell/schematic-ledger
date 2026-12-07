@@ -4,7 +4,7 @@ description: "Generate, edit, and verify editable_relationship_schematic, mechan
 ---
 # Schematic Ledger Skill
 
-Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` (and `before_after.png`) after `fig.py check` if an image tool exists.
+Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows).
 
 ## Core Verification Standard
 
@@ -26,13 +26,13 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) if an image tool exists and fix defects. Once verified, deliver immediately — do NOT write extra custom OCR or ad-hoc verification scripts.
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
-- `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] font=Arial title="..." scale=none|proportional`
+- `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] [panels="a/(b|c)"] font=Arial title="..." scale=none|proportional`
 - `group   <id> "Label" at=1-2,1-3 @<unit_id>`
 - `node    <id> "Label" type=protein|kinase|drug|ligand|gene|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
 - `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
-- `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" map=fill legend="..."`
-- `panel   b chart=bar|line data=<id> x=<col> y="<c1[,c2]>" [err=<err_col>] [xlabel="..."] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
+- `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" [map=fill] legend="..."`
+- `panel   b chart=bar|hbar|line|scatter data=<id> x=<col> y="<c1[,c2]>" [err=<err_col>] [scale=log] [fit=ols] [color_by=<c>] [hline="y:L"] [vline="x:L"] [xlabel="..."] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
 - `calc    <id> op=diff|ratio|fold|pct_change|pct_decrease|pp a=<B:r1.col|num> b=<B:r2.col|num> value=<num> @<s1>,<s2>`
 - `caption "Text ... Schematic, not to scale." @<unit_id>`
 - `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
@@ -40,9 +40,9 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **Modeling**: concise noun-phrase node labels (not sentences); model abnormal excess inhibiting Y as a separate condition node instead of `-|` on active X; for >10:1 structure stacks use `scale=none` with explicit thicknesses and `"not to scale"`.
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
-- `protect <id1> ...` | `set <id> old="<old>" new="<new>" @<src>,W:/required_edits` | `remove <id>`
-- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `add <id> tag=text text="..." x=10 y=20`
-- `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id>` | `rebar <id> from=V0 to=V1 [axis=y|x] [baseline=PX]` (`svg_inventory.json`)
+- `protect <id1> <id2> ...`
+- `set   <id> old="<exact_old>" new="<new_text>" [reason="..."] @<src>,W:/required_edits`
+- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when the cited sentence states the relation directly.

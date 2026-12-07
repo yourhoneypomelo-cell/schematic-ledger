@@ -40,9 +40,9 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **Modeling**: concise noun-phrase node labels (not sentences); model abnormal excess inhibiting Y as a separate condition node instead of `-|` on active X; for >10:1 structure stacks use `scale=none` with explicit thicknesses and `"not to scale"`.
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
-- `protect <id1> <id2> ...`
-- `set   <id> old="<exact_old>" new="<new_text>" [reason="..."] @<src>,W:/required_edits`
-- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
+- `protect <id1> ...` | `set <id> old="<old>" new="<new>" @<src>,W:/required_edits` | `remove <id>`
+- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `add <id> tag=text text="..." x=10 y=20`
+- `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id>` | `rebar <id> from=V0 to=V1 [axis=y|x] [baseline=PX]` (`svg_inventory.json`)
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when the cited sentence states the relation directly.

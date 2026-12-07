@@ -1,6 +1,6 @@
-"""Fast in-run 12-defect self-check (`fig.py check`) and package self-test (`fig.py selftest`) (W8 / T19, AC6, DF7, D13).
+"""Fast in-run 20-defect self-check (`fig.py check`) and package self-test (`fig.py selftest`).
 
-Runs strictly without emitting self-scores: injects all 12 defects named in design.md into a tiny
+Runs strictly without emitting self-scores: injects all 20 defects into a tiny
 synthetic figure in a temporary directory and records the exact check IDs and verdicts observed
 in the live sandbox environment (< 10 s).
 """
@@ -248,7 +248,7 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
 
 
 def run_package_selftest(package_root: Path) -> dict[str, Any]:
-    """Run bundled self-tests: 12-defect check + minimal example deterministic rebuild in temp dir."""
+    """Run bundled self-tests: 20-defect check + minimal example deterministic rebuild in temp dir."""
     sc = run_inrun_selfcheck()
     ex_min = package_root / "examples" / "minimal"
     minimal_ok = False

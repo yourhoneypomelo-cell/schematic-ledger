@@ -451,7 +451,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     if isinstance(sc, dict) and isinstance(sc.get("results"), list) and len(sc["results"]) > 4:
         trimmed["selfcheck"] = {k: v for k, v in sc.items() if k != "results"}
         trimmed["selfcheck"]["results_omitted"] = len(sc["results"])
-        trimmed["selfcheck"]["full_file"] = "selfcheck.json"
+        trimmed["selfcheck"]["full_file"] = "selfcheck_record.json"
         if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
             return trimmed
 

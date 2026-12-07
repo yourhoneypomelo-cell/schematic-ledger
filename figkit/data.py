@@ -1258,7 +1258,7 @@ def render_data_panel_svg(
             )
         out.append(
             f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" '
-            f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.80"/>'
+            f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>'
         )
         out.append(
             "      "
@@ -1278,16 +1278,16 @@ def render_data_panel_svg(
     # Axes (+ crisp solid y=0 reference line whenever bars cross zero)
     out.append(
         f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" '
-        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>'
     )
     out.append(
         f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" '
-        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.95"/>'
+        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>'
     )
     if y_min < 0.0 < y_max:
         out.append(
             f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(zero_y_pt)}" '
-            f'x2="{_f(plot_x2)}" y2="{_f(zero_y_pt)}" stroke="#475569" stroke-width="0.85"/>'
+            f'x2="{_f(plot_x2)}" y2="{_f(zero_y_pt)}" stroke="#475569" stroke-width="0.70"/>'
         )
 
     # Rotated Y-axis label positioned tightly beside Y tick labels + X-axis label
@@ -1548,7 +1548,7 @@ def render_data_panel_svg(
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
                     f'data-value="{_f(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
-                    f'fill="{_esc(stroke_hex)}" stroke="#FFFFFF" stroke-width="0.55"/>'
+                    f'fill="{_esc(stroke_hex)}" stroke="none"/>'
                 )
 
     out.append("    </g>")
@@ -1784,6 +1784,13 @@ def verify_derived_values(
                 issues.append(f"{c.id}: division by zero in pct_change")
                 continue
             comp = ((a_val - b_val) / b_val) * 100.0
+        elif c.op == "pct_decrease":
+            if abs(b_val) < 1e-12:
+                issues.append(f"{c.id}: division by zero in pct_decrease")
+                continue
+            comp = ((b_val - a_val) / b_val) * 100.0
+        elif c.op == "pp":
+            comp = a_val - b_val
         else:
             issues.append(f"{c.id}: unsupported op {c.op}")
             continue
@@ -1800,7 +1807,7 @@ def verify_derived_values(
     return (
         {
             "id": "DT6",
-            "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change)",
+            "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change/pct_decrease/pp)",
             "method": "deterministic_arithmetic_audit",
             "expected": f"{len(ledger.calcs)}/{len(ledger.calcs)} verified",
             "observed": f"{ok_count}/{len(ledger.calcs)} verified" if not issues else "; ".join(issues[:4]),
@@ -2148,23 +2155,11 @@ def _parse_data_edit_clauses(er_str: str) -> tuple[list[tuple[int, int]], list[d
     return keep_spans, edit_specs
 
 
-def resolve_data_edit_request(
-    workorder: dict[str, Any],
-    bound_panels: list[BoundPanel],
+def _resolve_data_edit_on_panel(
+    raw_er: Any,
+    bp0: BoundPanel,
 ) -> dict[str, Any]:
-    """Resolve exact table, row key(s) (longest-first boundary match), column, new value, and optional paired SD.
-
-    Supports single-cell, paired value+SD, SD-only, and multi-cell requests (both dict and EN/CN prose),
-    while still rejecting genuinely ambiguous multi-row requests referencing multiple keys for one value.
-    """
-    raw_er = workorder.get("edit_request")
-    if not raw_er or not bound_panels:
-        return {
-            "has_request": False, "row_key": None, "col_name": None,
-            "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
-        }
-
-    bp0 = bound_panels[0]
+    """Resolve exact row key(s), column, new value, and optional paired SD against a single BoundPanel."""
     x_col0 = _resolve_col_selector(bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else ""), bp0.table)
     y_cols0 = [_resolve_col_selector(c.strip(), bp0.table) for c in (bp0.panel.spec.y or bp0.data_spec.value).split(",") if c.strip()]
     row_keys = [rw.get(x_col0, "").strip() for rw in bp0.table.rows if rw.get(x_col0, "").strip()]
@@ -2458,11 +2453,30 @@ def resolve_data_edit_request(
         if val_matches:
             er_new = _parse_float(val_matches[-1].group(1))
 
+    explicit_data_kw = bool(
+        re.search(
+            r"(?<![A-Za-z0-9_-])(?:data\s+cell|table\s+cell|cell\s+value|value|row|column|bar\s+height|ratio|table|propagat\w*|error\s*bar|sd)(?![A-Za-z0-9_-])|(?:数据|表格|比值|数值|误差棒|柱高)",
+            er_str,
+            re.IGNORECASE,
+        )
+    )
+    looks_schematic_rename = bool(
+        re.search(
+            r"(?<![A-Za-z0-9_-])(?:rename|recolor|retype|relabel|node|box|arrow|edge|group|label|title|caption|compartment|pathway|schematic)(?![A-Za-z0-9_-])|(?:节点|标签|箭头|方框|标题|分组|重命名|改名)",
+            er_str,
+            re.IGNORECASE,
+        )
+    )
+    if er_new is None and er_new_err is None and looks_schematic_rename and not explicit_data_kw:
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "new_value": None, "err_col": "", "new_error": None, "edits": [], "error": "",
+        }
     is_data_edit_str = bool(
         matched_keys
         or er_new is not None
         or er_new_err is not None
-        or re.search(r"(?:value|cell|row|bar|ratio|table|propagat|改为|更新为|比值|数据|表格)", er_str, re.IGNORECASE)
+        or explicit_data_kw
     )
     if not is_data_edit_str:
         return {
@@ -2512,6 +2526,85 @@ def resolve_data_edit_request(
         "edits": [single_obj],
         "error": "",
     }
+
+
+def resolve_data_edit_request(
+    workorder: dict[str, Any],
+    bound_panels: list[BoundPanel],
+) -> dict[str, Any]:
+    """Resolve exact target panel, table, row key(s), column, new value, and paired SD across all bound panels."""
+    raw_er = workorder.get("edit_request")
+    if not raw_er or not bound_panels:
+        return {
+            "has_request": False, "row_key": None, "col_name": None,
+            "new_value": None, "err_col": "", "new_error": None, "edits": [],
+            "data_id": None, "panel_letter": None, "error": "",
+        }
+
+    if len(bound_panels) == 1:
+        r0 = _resolve_data_edit_on_panel(raw_er, bound_panels[0])
+        r0["data_id"] = bound_panels[0].data_spec.id
+        r0["panel_letter"] = bound_panels[0].panel.letter
+        return r0
+
+    er_blob = (
+        json.dumps(raw_er, ensure_ascii=False)
+        if isinstance(raw_er, dict)
+        else str(raw_er)
+    )
+    er_low = er_blob.lower()
+
+    best_score = -10**9
+    best_res: Optional[dict[str, Any]] = None
+    for idx_bp, bp in enumerate(bound_panels):
+        res = _resolve_data_edit_on_panel(raw_er, bp)
+        res["data_id"] = bp.data_spec.id
+        res["panel_letter"] = bp.panel.letter
+        score = 0
+        ltr = (bp.panel.letter or "").strip()
+        pid = (bp.panel.spec.id or "").strip()
+        did = (bp.data_spec.id or "").strip()
+        ttl = (bp.panel.spec.title or "").strip()
+        raw_tpath = getattr(bp.table, "path", None)
+        tbl_file = str((raw_tpath.name if isinstance(raw_tpath, Path) else raw_tpath) or bp.data_spec.file or "").strip()
+        tbl_sheet = str(getattr(bp.table, "sheet_name", "") or bp.data_spec.sheet or "").strip()
+        # Explicit panel/table selector mention in dict or prose
+        if isinstance(raw_er, dict):
+            req_p = str(raw_er.get("panel") or raw_er.get("panel_id") or "").strip().lower()
+            req_d = str(raw_er.get("data_id") or raw_er.get("table") or "").strip().lower()
+            req_s = str(raw_er.get("sheet") or "").strip().lower()
+            if req_p and req_p in (ltr.lower(), pid.lower(), f"panel {ltr.lower()}", f"panel-{ltr.lower()}"):
+                score += 120
+            if req_d and req_d in (did.lower(), tbl_file.lower()):
+                score += 100
+            if req_s and tbl_sheet and req_s == tbl_sheet.lower():
+                score += 90
+        if ltr and re.search(
+            rf"(?:(?<![A-Za-z0-9_])panel\s*{re.escape(ltr)}(?![A-Za-z0-9_])|(?:子图|面板)\s*{re.escape(ltr)}(?![A-Za-z0-9_])|图\s*\d*\s*{re.escape(ltr)}(?![A-Za-z0-9_]))",
+            er_blob,
+            re.I,
+        ):
+            score += 100
+        if did and re.search(rf"(?<![A-Za-z0-9_]){re.escape(did)}(?![A-Za-z0-9_])", er_blob):
+            score += 60
+        if ttl and len(ttl) >= 5 and ttl.lower() in er_low:
+            score += 45
+        if tbl_sheet and len(tbl_sheet) >= 3 and tbl_sheet.lower() in er_low:
+            score += 40
+        if res.get("has_request") and not res.get("error") and (res.get("edits") or res.get("row_key")):
+            score += 50
+            cn = str(res.get("col_name") or "")
+            if cn and re.search(rf"(?<![A-Za-z0-9_]){re.escape(cn)}(?![A-Za-z0-9_])", er_blob, re.I):
+                score += 15
+        elif res.get("has_request") and "ambiguous" in str(res.get("error") or "").lower():
+            score += 10
+        # Slight tie-break favoring earlier panel only when scores tie
+        if score > best_score:
+            best_score = score
+            best_res = res
+
+    assert best_res is not None
+    return best_res
 
 
 def verify_data_svg(
@@ -2883,6 +2976,7 @@ def run_propagation_proof(
     work_dir: Optional[Path] = None,
     *,
     data_id: Optional[str] = None,
+    panel_letter: Optional[str] = None,
     row_key: Optional[str] = None,
     col_name: Optional[str] = None,
     new_value: Optional[float] = None,
@@ -2922,7 +3016,14 @@ def run_propagation_proof(
             "new_error": new_error,
         }]
 
-    target_bp = next((b for b in base_bound if data_id is None or b.data_spec.id == data_id), base_bound[0])
+    target_bp: Optional[BoundPanel] = None
+    if panel_letter:
+        pl_low = panel_letter.strip().lower()
+        target_bp = next((b for b in base_bound if (b.panel.letter or "").strip().lower() == pl_low), None)
+    if target_bp is None and data_id is not None:
+        target_bp = next((b for b in base_bound if b.data_spec.id == data_id), None)
+    if target_bp is None:
+        target_bp = base_bound[0]
     x_col = _resolve_col_selector(target_bp.panel.spec.x or target_bp.data_spec.key or target_bp.table.columns[0], target_bp.table)
     y_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in (target_bp.panel.spec.y or target_bp.data_spec.value).split(",") if c.strip()]
     err_spec = target_bp.panel.spec.err or target_bp.data_spec.err
@@ -3019,8 +3120,8 @@ def run_propagation_proof(
         targets_by_cell[cell_k] = rt_entry
 
     svg_before = render_svg(layout_base, extra_panel_svgs=base_svgs)
-    geo_before = extract_geometry_values(svg_before, panel_letter=target_bp.panel.letter)
-    err_before = extract_error_bar_endpoints(svg_before, panel_letter=target_bp.panel.letter)
+    geo_before = extract_geometry_values(svg_before, panel_letter=None)
+    err_before = extract_error_bar_endpoints(svg_before, panel_letter=None)
 
     mut_svgs, mut_bound, mut_errs = build_data_panels(
         layout_base,
@@ -3039,12 +3140,16 @@ def run_propagation_proof(
         }
 
     svg_after = render_svg(layout_base, extra_panel_svgs=mut_svgs)
-    geo_after = extract_geometry_values(svg_after, panel_letter=target_bp.panel.letter)
-    err_after = extract_error_bar_endpoints(svg_after, panel_letter=target_bp.panel.letter)
+    geo_after = extract_geometry_values(svg_after, panel_letter=None)
+    err_after = extract_error_bar_endpoints(svg_after, panel_letter=None)
 
     mut_bp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
-    y_span_max = max(abs(target_bp.y_max - target_bp.y_min), abs(mut_bp.y_max - mut_bp.y_min), 1.0)
-    drift_tol = max(0.03, 0.005 * y_span_max)
+    panel_tols: dict[str, float] = {}
+    for b_p in base_bound:
+        m_p = next((mb for mb in mut_bound if mb.panel.letter == b_p.panel.letter), b_p)
+        sp_p = max(abs(b_p.y_max - b_p.y_min), abs(m_p.y_max - m_p.y_min), 1.0)
+        panel_tols[b_p.panel.letter] = max(0.03, 0.005 * sp_p)
+    drift_tol = panel_tols.get(target_bp.panel.letter, max(0.03, 0.005 * max(abs(target_bp.y_max - target_bp.y_min), abs(mut_bp.y_max - mut_bp.y_min), 1.0)))
     problems: list[str] = []
     target_keys: set[tuple[str, str, str]] = set()
 
@@ -3092,15 +3197,16 @@ def run_propagation_proof(
     for k, orig_v in geo_before.items():
         if k in target_keys:
             continue
+        k_tol = panel_tols.get(k[0], drift_tol)
         new_v = geo_after.get(k)
-        if new_v is None or abs(new_v - orig_v) > drift_tol:
+        if new_v is None or abs(new_v - orig_v) > k_tol:
             problems.append(f"non-target {k} drifted ({orig_v:.3f} -> {new_v})")
         else:
             unchanged_count += 1
         if k in err_before:
             ep0 = err_before[k]
             ep1 = err_after.get(k)
-            if ep1 is None or abs(ep1[0] - ep0[0]) > drift_tol or abs(ep1[1] - ep0[1]) > drift_tol:
+            if ep1 is None or abs(ep1[0] - ep0[0]) > k_tol or abs(ep1[1] - ep0[1]) > k_tol:
                 problems.append(f"non-target error-bar {k} drifted ({ep0} -> {ep1})")
 
     dt_after = verify_data_svg(svg_after, mut_bound)

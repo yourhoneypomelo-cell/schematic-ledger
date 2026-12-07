@@ -182,7 +182,59 @@ def _run_cmd_version(cmd: list[str], timeout: float = 5.0) -> Optional[str]:
         return None
 
 
-def probe_environment() -> dict[str, Any]:
+def _probe_resources_yaml(input_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Read optional environment/resources.yaml provenance without requiring PyYAML."""
+    cands: list[Path] = []
+    if input_dir is not None:
+        cands.extend([
+            input_dir / "environment" / "resources.yaml",
+            input_dir.parent / "environment" / "resources.yaml",
+        ])
+    cands.extend([
+        Path("/app/environment/resources.yaml"),
+        Path("/input/environment/resources.yaml"),
+        Path("environment/resources.yaml"),
+    ])
+    seen_p: set[str] = set()
+    for p in cands:
+        try:
+            rp = str(p.resolve())
+        except Exception:
+            rp = str(p)
+        if rp in seen_p:
+            continue
+        seen_p.add(rp)
+        try:
+            if not p.is_file():
+                continue
+        except OSError:
+            continue
+        try:
+            with p.open("rb") as fh:
+                raw = fh.read(8192).decode("utf-8", errors="replace")
+            items: list[str] = []
+            for ln in raw.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = re.match(r"^(?:-\s*)?(?:name|id|tool)\s*:\s*['\"]?([^'\"#]+)", s, re.I)
+                if m:
+                    val = m.group(1).strip()
+                    if val and val not in items:
+                        items.append(val)
+                elif s.startswith("- ") and ":" not in s:
+                    val = s[2:].strip().strip("'\"")
+                    if val and val not in items:
+                        items.append(val)
+                if len(items) >= 32:
+                    break
+            return {"found": True, "path": str(p), "bytes": p.stat().st_size, "items": items}
+        except Exception as exc:
+            return {"found": True, "path": str(p), "error": str(exc)[:120], "items": []}
+    return {"found": False, "path": None, "items": []}
+
+
+def probe_environment(input_dir: Optional[Path] = None) -> dict[str, Any]:
     """Probe Python modules, CLI tools, and installed fonts with short timeouts."""
     py_mods: dict[str, Any] = {}
     for mod in ("fitz", "pypdf", "matplotlib", "PIL", "playwright", "pytesseract", "cairosvg"):
@@ -258,6 +310,7 @@ def probe_environment() -> dict[str, Any]:
         "has_dejavu_sans": any("dejavu sans" in f.lower() for f in fonts),
         "has_liberation_sans": any("liberation sans" in f.lower() for f in fonts),
         "fonts_sample": fonts[:25],
+        "resources_yaml": _probe_resources_yaml(input_dir),
     }
 
 
@@ -1311,7 +1364,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     (work_dir / ".scan_start_ts").write_text(f"{t0:.3f}\n", encoding="utf-8")
 
     contract = load_case_contract(input_dir)
-    tools = probe_environment()
+    tools = probe_environment(input_dir)
 
     # Inventory /input
     inventory: dict[str, list[str]] = {
@@ -1403,6 +1456,85 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         pref = "S" if idx == 0 else f"S{idx + 1}"
         units.extend(extract_svg_units(input_dir / rel, pref, rel))
 
+    def _clip_clean(text: str, limit: int, max_bytes: Optional[int] = None) -> str:
+        s = " ".join(str(text).split())
+        if len(s) > limit:
+            cut = s[: max(1, limit - 3)]
+            sp = cut.rfind(" ")
+            if sp >= int(limit * 0.65):
+                cut = cut[:sp]
+            s = cut.rstrip(" ,;:") + "..."
+        if max_bytes is not None and len(s.encode("utf-8")) > max_bytes:
+            # Byte-safe UTF-8 clip for dense CJK lines
+            enc = s.encode("utf-8")[: max(4, max_bytes - 3)]
+            s = enc.decode("utf-8", errors="ignore").rstrip(" ,;:") + "..."
+        return s
+
+    wo = contract.workorder
+    wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
+    raw_req_ed = wo.get("required_edits")
+    req_ed_list = (
+        raw_req_ed if isinstance(raw_req_ed, list)
+        else ([raw_req_ed] if isinstance(raw_req_ed, (dict, str)) and raw_req_ed else [])
+    )
+    raw_prot = wo.get("protected_ids")
+    prot_list = (
+        raw_prot if isinstance(raw_prot, list)
+        else ([raw_prot] if isinstance(raw_prot, str) and raw_prot.strip() else [])
+    )
+    wo_req_ids: set[str] = set()
+    wo_prot_ids: set[str] = set()
+    req_ed_str_blob_parts: list[str] = []
+    for item in req_ed_list:
+        if isinstance(item, dict):
+            for k in ("id", "element_id", "target_id", "target"):
+                v = str(item.get(k) or "").strip().lstrip("#")
+                if v:
+                    wo_req_ids.add(v.lower())
+        elif isinstance(item, str):
+            req_ed_str_blob_parts.append(item)
+            for m in re.finditer(r"(?<![A-Za-z0-9_])#([A-Za-z_][A-Za-z0-9_.:-]*)", item):
+                cand_id = m.group(1)
+                # Exclude CSS hex colors like #FF0000 / #fff after fill/stroke/color/to/=
+                pref = item[max(0, m.start() - 18) : m.start()].lower()
+                if re.fullmatch(r"[0-9a-fA-F]{3}|[0-9a-fA-F]{6}", cand_id) and re.search(
+                    r"(?:fill|stroke|color|to|=|:)\s*$", pref
+                ):
+                    continue
+                wo_req_ids.add(cand_id.lower())
+    for pid in prot_list:
+        pv = str(pid or "").strip().lstrip("#")
+        if pv:
+            wo_prot_ids.add(pv.lower())
+    req_ed_str_blob = " ".join(req_ed_str_blob_parts)
+
+    def _id_in_text_wb(eid: str, blob: str) -> bool:
+        if len(eid) < 3:
+            return False
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(eid)}(?![A-Za-z0-9_])", blob, re.I))
+
+    def _svg_text_pri(t: dict[str, Any]) -> tuple[int, str]:
+        tid = str(t.get("id") or "")
+        tid_l = tid.lower()
+        txt_s = str(t.get("text") or "").strip()
+        if tid_l in wo_req_ids:
+            return (0, tid)
+        if tid_l in wo_prot_ids or _id_in_text_wb(tid, wo_blob):
+            return (1, tid)
+        if len(txt_s) >= 4 and txt_s.lower() in wo_blob:
+            return (2, tid)
+        return (3, tid)
+
+    def _svg_nontxt_pri(el: dict[str, Any]) -> tuple[int, str]:
+        eid = str(el.get("id") or "")
+        eid_l = eid.lower()
+        lbl_l = str(el.get("label") or "").strip().lower()
+        if eid_l in wo_req_ids:
+            return (0, eid)
+        if eid_l in wo_prot_ids or _id_in_text_wb(eid, wo_blob) or (len(lbl_l) >= 4 and lbl_l in wo_blob):
+            return (1, eid)
+        return (2, eid)
+
     if inventory["svgs"]:
         try:
             from .svgin import inspect_svg
@@ -1412,13 +1544,58 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             if not primary_svg.is_file():
                 primary_svg = input_dir / inventory["svgs"][0]
             svg_inv = inspect_svg(primary_svg)
+            # Capture bare-ID mentions (without '#') from string required_edits against real SVG IDs
+            if req_ed_str_blob and svg_inv:
+                for k_arr in ("texts", "shapes", "connectors", "groups", "markers"):
+                    for el in (svg_inv.get(k_arr) or []):
+                        eid = str(el.get("id") or "").strip()
+                        if eid and _id_in_text_wb(eid, req_ed_str_blob):
+                            wo_req_ids.add(eid.lower())
             svg_inv_path = work_dir / "svg_inventory.json"
-            svg_inv_path.write_text(json.dumps(svg_inv, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            raw_inv_json = json.dumps(svg_inv, ensure_ascii=False, indent=2) + "\n"
+            if len(raw_inv_json.encode("utf-8")) > 28000:
+                svg_disk = dict(svg_inv)
+                trunc_meta: dict[str, int] = {}
+
+                def _trim_inv(caps: tuple[tuple[str, int, Any], ...], keep_pri_max: int = 1) -> str:
+                    for k_arr, cap_n, pri_fn in caps:
+                        arr = list(svg_inv.get(k_arr) or [])
+                        if len(arr) > cap_n:
+                            arr_s = sorted(arr, key=pri_fn)
+                            must = [x for x in arr_s if pri_fn(x)[0] <= keep_pri_max]
+                            rest = [x for x in arr_s if pri_fn(x)[0] > keep_pri_max]
+                            keep = (must[: max(cap_n, sum(1 for x in must if pri_fn(x)[0] == 0))] if keep_pri_max > 0 else must) + []
+                            if len(keep) < cap_n:
+                                keep = keep + rest[: cap_n - len(keep)]
+                            svg_disk[k_arr] = keep
+                            trunc_meta[k_arr] = len(arr) - len(keep)
+                    if trunc_meta:
+                        svg_disk["_truncated_nontxt"] = dict(trunc_meta)
+                    return json.dumps(svg_disk, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+                raw_inv_json = _trim_inv(
+                    (
+                        ("texts", 300, _svg_text_pri),
+                        ("shapes", 60, _svg_nontxt_pri),
+                        ("connectors", 60, _svg_nontxt_pri),
+                        ("groups", 50, _svg_nontxt_pri),
+                        ("markers", 40, _svg_nontxt_pri),
+                    ),
+                    keep_pri_max=1,
+                )
+                for step_caps in (
+                    (("shapes", 20, _svg_nontxt_pri), ("connectors", 20, _svg_nontxt_pri), ("groups", 20, _svg_nontxt_pri), ("markers", 20, _svg_nontxt_pri), ("texts", 160, _svg_text_pri)),
+                    (("shapes", 10, _svg_nontxt_pri), ("connectors", 10, _svg_nontxt_pri), ("groups", 10, _svg_nontxt_pri), ("markers", 10, _svg_nontxt_pri), ("texts", 80, _svg_text_pri)),
+                    (("shapes", 0, _svg_nontxt_pri), ("connectors", 0, _svg_nontxt_pri), ("groups", 0, _svg_nontxt_pri), ("markers", 0, _svg_nontxt_pri), ("texts", 40, _svg_text_pri)),
+                ):
+                    if len(raw_inv_json.encode("utf-8")) <= 31500:
+                        break
+                    raw_inv_json = _trim_inv(step_caps, keep_pri_max=0)
+            svg_inv_path.write_bytes(raw_inv_json.replace("\r\n", "\n").encode("utf-8"))
         except Exception:
             svg_inv = None
 
     # Determine optimal workflow mode deterministically
-    wo = contract.workorder
     has_editable_svg = bool(svg_inv and not svg_inv.get("is_raster_only"))
     has_raster_svg = bool(svg_inv and svg_inv.get("is_raster_only"))
     if has_editable_svg:
@@ -1437,19 +1614,18 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
-            p_lines.append("# Detected live <text> IDs (workorder-mentioned first; full list in svg_inventory.json):")
-            wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
+            p_lines.append("# Detected live <text> IDs (required_edits IDs first; full list in svg_inventory.json):")
             texts_sorted = sorted(
                 [t for t in (svg_inv.get("texts") or []) if t.get("id")],
-                key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
+                key=_svg_text_pri,
             )
-            for t in texts_sorted[:18]:
+            for t in texts_sorted[: max(24, len(wo_req_ids))]:
                 p_lines.append(f"#   #{t['id']}: \"{t['text'][:70]}\"")
             mk_ids = [
                 m["id"]
                 for m in sorted(
                     [mm for mm in (svg_inv.get("markers") or []) if mm.get("id")],
-                    key=lambda mm: (0 if mm["id"].lower() in wo_blob else 1, mm["id"]),
+                    key=_svg_nontxt_pri,
                 )
             ]
             if mk_ids:
@@ -1458,19 +1634,19 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                 f"#{sh['id']} ({sh['tag']})"
                 for sh in sorted(
                     [s for s in (svg_inv.get("shapes") or []) if s.get("id")],
-                    key=lambda s: (0 if s["id"].lower() in wo_blob else 1, s["id"]),
-                )[:5]
+                    key=_svg_nontxt_pri,
+                )[: max(6, len(wo_req_ids))]
             ]
             nontxt_cn = [
                 f"#{cn['id']} ({cn['tag']})"
                 for cn in sorted(
                     [c for c in (svg_inv.get("connectors") or []) if c.get("id")],
-                    key=lambda c: (0 if c["id"].lower() in wo_blob else 1, c["id"]),
-                )[:5]
+                    key=_svg_nontxt_pri,
+                )[: max(6, len(wo_req_ids))]
             ]
             if nontxt_sh or nontxt_cn:
                 p_lines.append("# Non-text IDs: " + ", ".join(nontxt_sh + nontxt_cn))
-            patch_starter_path.write_text("\n".join(p_lines) + "\n", encoding="utf-8")
+            patch_starter_path.write_bytes(("\n".join(p_lines) + "\n").encode("utf-8"))
     elif has_raster_svg or (inventory["rasters"] and (wo.get("required_edits") or wo.get("edit_request"))):
         case_mode = "raster_rebuild"
     elif table_metas and any(m.get("row_count", 0) > 0 for m in table_metas):
@@ -1631,46 +1807,83 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         t_raw_lns = [ln for ln in contract.task_text.strip().splitlines() if ln.strip()]
         for tln in t_raw_lns[:24]:
             full_lines.append(tln)
-        for tln in t_raw_lns[:8]:
-            compact_lines.append(tln[:160] + ("..." if len(tln) > 160 else ""))
-        if len(t_raw_lns) > 8:
-            compact_lines.append(f"*(+{len(t_raw_lns) - 8} more task lines in `brief_full.md`)*")
+        t_budget_b = 780 if case_mode == "provided_svg_patch" else 1300
+        t_used_b = 0
+        t_shown = 0
+        for tln in t_raw_lns[:16]:
+            cln = _clip_clean(tln, 320, max_bytes=360)
+            lb = len((cln + "\n").encode("utf-8"))
+            if t_shown >= 1 and (t_used_b + lb) > t_budget_b:
+                break
+            compact_lines.append(cln)
+            t_used_b += lb
+            t_shown += 1
+        if len(t_raw_lns) > t_shown:
+            compact_lines.append(f"*(+{len(t_raw_lns) - t_shown} more task lines in `/input/task.md` & `brief_full.md`)*")
 
     full_lines.extend(["", "## Work Order Requirements"])
     compact_lines.extend(["", "## Work Order Requirements"])
-    for idx_r, req in enumerate(wo.get("required_elements") or [], 1):
+    wo_sec_cap_b = 1400 if case_mode == "provided_svg_patch" else 1800
+    wo_sec_used = 0
+    reqs_all = wo.get("required_elements") or []
+    reqs_shown = 0
+    for idx_r, req in enumerate(reqs_all, 1):
         req_s = str(req)
         full_lines.append(f"{idx_r}. {req_s}")
-        compact_lines.append(f"{idx_r}. {req_s[:160]}" + ("..." if len(req_s) > 160 else ""))
+        r_ln = f"{idx_r}. {_clip_clean(req_s, 320, max_bytes=340)}"
+        rb = len((r_ln + "\n").encode("utf-8"))
+        if reqs_shown >= 2 and (wo_sec_used + rb) > wo_sec_cap_b - 500:
+            continue
+        compact_lines.append(r_ln)
+        wo_sec_used += rb
+        reqs_shown += 1
+    if len(reqs_all) > reqs_shown:
+        compact_lines.append(f"*(+{len(reqs_all) - reqs_shown} more requirements in `brief_full.md`)*")
     if wo.get("edit_request"):
         er_line = f"- Edit request (`W:/edit_request`): {json.dumps(wo['edit_request'], ensure_ascii=False)}"
         full_lines.append(er_line)
-        compact_lines.append(er_line)
+        compact_lines.append(_clip_clean(er_line, 520, max_bytes=560))
     if wo.get("required_edits"):
         re_line = f"- Provided SVG edits (`W:/required_edits`): {json.dumps(wo['required_edits'], ensure_ascii=False)}"
         pr_line = f"- Protected SVG IDs: {wo.get('protected_ids', [])}"
         full_lines.extend([re_line, pr_line])
-        compact_lines.extend([re_line, pr_line])
+        if len(re_line.encode("utf-8")) <= 950:
+            compact_lines.append(re_line)
+        else:
+            compact_lines.append(_clip_clean(re_line, 860, max_bytes=900) + " *(full list in `brief_full.md`)*")
+        compact_lines.append(_clip_clean(pr_line, 260, max_bytes=300))
 
     if table_metas:
         full_lines.extend(["", "## Data Tables (for `data` / `panel` / `calc` binding)"])
-        compact_lines.extend(["", "## Data Tables (for `data` / `panel` / `calc` binding)"])
+        tbl_cmp: list[str] = ["", "## Data Tables (for `data` / `panel` / `calc` binding)"]
         brief_fig_re = _compile_fig_ref_regex(wo, contract)
         brief_qterms = _tokenize_query(
             " ".join(_workorder_items(wo, contract.task_text))
             + " "
             + " ".join(u.text for u in ranked[:8] if u.kind in ("pdf", "text"))
         )
-        max_blks_per_tbl = 4 if len(table_metas) == 1 else 2
+        max_blks_per_tbl = 6 if len(table_metas) == 1 else 4
         max_pvs_per_tbl = 2
+        tbl_cap_b = 2200 if case_mode == "schematic_plus_data" else 1300
+        tbl_used_b = sum(len((ln + "\n").encode("utf-8")) for ln in tbl_cmp)
+
+        def _add_tbl_line(line_s: str, force: bool = False) -> bool:
+            nonlocal tbl_used_b
+            b = len((line_s + "\n").encode("utf-8"))
+            if not force and (tbl_used_b + b) > tbl_cap_b:
+                return False
+            tbl_cmp.append(line_s)
+            tbl_used_b += b
+            return True
+
         for tm in table_metas:
             sh_list = tm.get("sheets") or []
             sh_info = f" sheets={sh_list}" if sh_list else ""
-            sh_info_cmp = f" sheets={sh_list[:6]}" + (f"(+{len(sh_list) - 6})" if len(sh_list) > 6 else "") if sh_list else ""
+            sh_info_cmp = f" sheets={sh_list[:8]}" + (f"(+{len(sh_list) - 8})" if len(sh_list) > 8 else "") if sh_list else ""
             full_lines.append(f"- `{tm['id']}` file=`{tm['file']}` ({tm['row_count']} rows{sh_info}) columns={tm['columns']}")
             cols_cmp = tm["columns"][:8]
             cols_more = f"(+{len(tm['columns']) - 8})" if len(tm["columns"]) > 8 else ""
-            compact_lines.append(f"- `{tm['id']}` file=`{tm['file']}` ({tm['row_count']} rows{sh_info_cmp}) columns={cols_cmp}{cols_more}")
+            _add_tbl_line(f"- `{tm['id']}` file=`{tm['file']}` ({tm['row_count']} rows{sh_info_cmp}) columns={cols_cmp}{cols_more}", force=True)
             if tm.get("blocks"):
                 def _blk_rank(b: dict[str, Any]) -> tuple[int, int, int]:
                     blob = f"{b.get('sheet', '')} {b.get('title', '')} {' '.join(b.get('headers') or [])} {' '.join(b.get('sample_keys') or [])}".lower()
@@ -1679,6 +1892,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     return (f_hit, -q_hits, 0)
 
                 ranked_blks = sorted(tm["blocks"], key=_blk_rank)
+                blk_shown = 0
                 for b_i, blk in enumerate(ranked_blks[:40]):
                     ttl = f' title="{blk["title"]}"' if blk.get("title") else ""
                     sk = f" keys={blk['sample_keys'][:5]}" if blk.get("sample_keys") else ""
@@ -1688,16 +1902,18 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     )
                     full_lines.append(bline)
                     if b_i < max_blks_per_tbl:
-                        compact_lines.append(bline[:175] + ("..." if len(bline) > 175 else ""))
-                if len(ranked_blks) > max_blks_per_tbl:
-                    compact_lines.append(f"  - *(+{len(ranked_blks) - max_blks_per_tbl} more blocks in `brief_full.md`)*")
+                        if _add_tbl_line(_clip_clean(bline, 210), force=(b_i < 2)):
+                            blk_shown += 1
+                if len(ranked_blks) > blk_shown:
+                    _add_tbl_line(f"  - *(+{len(ranked_blks) - blk_shown} more blocks in `brief_full.md`)*", force=True)
             else:
                 for sd in tm.get("sheet_details", [])[1:6]:
                     full_lines.append(f"  - sheet `{sd['sheet']}` (`{sd['prefix']}`: {sd['rows']} rows) columns={sd['columns'][:8]}")
             for pv_i, pv in enumerate(tm.get("preview", [])):
                 full_lines.append(f"  - {pv}")
                 if pv_i < max_pvs_per_tbl:
-                    compact_lines.append(f"  - {pv[:135]}" + ("..." if len(pv) > 135 else ""))
+                    _add_tbl_line(f"  - {_clip_clean(pv, 150)}", force=(pv_i == 0))
+        compact_lines.extend(tbl_cmp)
 
     if svg_inv:
         c_inv = svg_inv.get("counts") or {}
@@ -1709,29 +1925,28 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             f"raster_only={svg_inv.get('is_raster_only')}"
         )
         full_lines.extend(["", inv_hdr])
-        wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + contract.task_text).lower()
         mk_list = [
             m["id"]
             for m in sorted(
                 [mm for mm in (svg_inv.get("markers") or []) if mm.get("id")],
-                key=lambda mm: (0 if mm["id"].lower() in wo_blob else 1, mm["id"]),
+                key=_svg_nontxt_pri,
             )
         ]
         grp_list = sorted(
             [g for g in (svg_inv.get("groups") or []) if g.get("id")],
-            key=lambda g: (0 if (g["id"].lower() in wo_blob or (g.get("label") or "").lower() in wo_blob) else 1, g["id"]),
+            key=_svg_nontxt_pri,
         )
         texts_pri = sorted(
             [t for t in (svg_inv.get("texts") or []) if t.get("id")],
-            key=lambda t: (0 if (t["id"].lower() in wo_blob or (len(t["text"]) >= 2 and t["text"].lower() in wo_blob)) else 1, t["id"]),
+            key=_svg_text_pri,
         )
         conns_pri = sorted(
             [cn for cn in (svg_inv.get("connectors") or []) if cn.get("id")],
-            key=lambda cn: (0 if cn["id"].lower() in wo_blob else 1, cn["id"]),
+            key=_svg_nontxt_pri,
         )
         shapes_pri = sorted(
             [sh for sh in (svg_inv.get("shapes") or []) if sh.get("id")],
-            key=lambda sh: (0 if sh["id"].lower() in wo_blob else 1, sh["id"]),
+            key=_svg_nontxt_pri,
         )
         if mk_list:
             m_more = f", ... (+{len(mk_list) - 10})" if len(mk_list) > 10 else ""
@@ -1754,44 +1969,86 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                 f"fill={sh.get('fill') or 'inherit'}{dv}"
             )
 
-        # Compact SVG inventory strictly byte-capped (never deleted!)
-        svg_cap = 3200 if case_mode == "provided_svg_patch" else 2000
+        # Compact SVG inventory: ALWAYS pin Priority-0 required_edits IDs (texts/shapes/connectors/groups) inside a dynamic byte floor!
+        cur_pre_svg_b = sum(len((ln + "\n").encode("utf-8")) for ln in compact_lines)
+        reserve_ev_b = 1100 if case_mode == "provided_svg_patch" else 2000
+        svg_cap = min(
+            3600 if case_mode == "provided_svg_patch" else 2000,
+            max(1200, 7200 - reserve_ev_b - cur_pre_svg_b),
+        )
         svg_cmp: list[str] = ["", inv_hdr]
         svg_used = sum(len((ln + "\n").encode("utf-8")) for ln in svg_cmp)
         svg_omitted = 0
 
-        def _add_svg_line(line_s: str) -> bool:
+        def _add_svg_line(line_s: str, force: bool = False) -> bool:
             nonlocal svg_used
             b = len((line_s + "\n").encode("utf-8"))
-            if svg_used + b > svg_cap:
+            if not force and (svg_used + b) > svg_cap:
+                return False
+            if force and (svg_used + b) > (svg_cap + 600):
                 return False
             svg_cmp.append(line_s)
             svg_used += b
             return True
 
+        # 1) Emit ALL required_edits target text/shape/connector/group IDs first (compact format when >= 15 targets)
+        pinned_ids: set[str] = set()
+        dense_req = len(wo_req_ids) >= 15
+        for t in texts_pri:
+            if _svg_text_pri(t)[0] == 0:
+                if dense_req:
+                    t_ln = f"- `S:#{t['id']}`: \"{_clip_clean(t['text'], 45)}\""
+                else:
+                    t_ln = f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
+                _add_svg_line(_clip_clean(t_ln, 120 if dense_req else 145), force=True)
+                pinned_ids.add(t["id"])
+        for sh in shapes_pri:
+            if _svg_nontxt_pri(sh)[0] == 0 and sh["id"] not in pinned_ids:
+                dv = f" val={sh['data-value']}" if "data-value" in sh else ""
+                s_ln = f"- `S:#{sh['id']}` ({sh['tag']}): ({sh['x']:.0f},{sh['y']:.0f}) {sh['w']:.0f}x{sh['h']:.0f} fill={sh.get('fill') or 'inherit'}{dv}"
+                _add_svg_line(_clip_clean(s_ln, 125 if dense_req else 150), force=True)
+                pinned_ids.add(sh["id"])
+        for cn in conns_pri:
+            if _svg_nontxt_pri(cn)[0] == 0 and cn["id"] not in pinned_ids:
+                mk = cn.get("marker_end") or cn.get("marker_start") or "none"
+                c_ln = f"- `S:#{cn['id']}` ({cn['tag']}): ({cn['start'][0]:.0f},{cn['start'][1]:.0f})->({cn['end'][0]:.0f},{cn['end'][1]:.0f}) stroke={cn.get('stroke') or 'inherit'} marker={mk}"
+                _add_svg_line(_clip_clean(c_ln, 125 if dense_req else 150), force=True)
+                pinned_ids.add(cn["id"])
+        for gp in grp_list:
+            if _svg_nontxt_pri(gp)[0] == 0 and gp["id"] not in pinned_ids:
+                glbl = f' "{gp["label"]}"' if gp.get("label") else ""
+                g_ln = f"- `S:#{gp['id']}` (g){glbl}"
+                _add_svg_line(_clip_clean(g_ln, 120), force=True)
+                pinned_ids.add(gp["id"])
+
+        # 2) Then fill remaining budget with markers, groups, extra texts (up to 24), connectors, shapes
         if mk_list:
             m_more = f" (+{len(mk_list) - 8})" if len(mk_list) > 8 else ""
-            _add_svg_line((f"- Markers ({len(mk_list)}): " + ", ".join(f"`{mid}`" for mid in mk_list[:8]) + m_more)[:165])
+            _add_svg_line(_clip_clean(f"- Markers ({len(mk_list)}): " + ", ".join(f"`{mid}`" for mid in mk_list[:8]) + m_more, 165))
         if grp_list:
             g_more = f" (+{len(grp_list) - 8})" if len(grp_list) > 8 else ""
-            _add_svg_line((f"- Groups ({len(grp_list)}): " + ", ".join(f"`{g['id']}`" for g in grp_list[:8]) + g_more)[:165])
-        for t in texts_pri[:14]:
+            _add_svg_line(_clip_clean(f"- Groups ({len(grp_list)}): " + ", ".join(f"`{g['id']}`" for g in grp_list[:8]) + g_more, 165))
+        extra_texts = [t for t in texts_pri if t["id"] not in pinned_ids]
+        t_cap_n = max(0, 24 - sum(1 for t in texts_pri if t["id"] in pinned_ids))
+        for t in extra_texts[:t_cap_n]:
             t_ln = f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
-            if not _add_svg_line(t_ln[:140]):
+            if not _add_svg_line(_clip_clean(t_ln, 140)):
                 svg_omitted += 1
-        svg_omitted += max(0, len(texts_pri) - 14)
-        for cn in conns_pri[:6]:
+        svg_omitted += max(0, len(extra_texts) - t_cap_n)
+        extra_conns = [cn for cn in conns_pri if cn["id"] not in pinned_ids]
+        for cn in extra_conns[:6]:
             mk = cn.get("marker_end") or cn.get("marker_start") or "none"
             c_ln = f"- `S:#{cn['id']}` ({cn['tag']}): ({cn['start'][0]:.0f},{cn['start'][1]:.0f})->({cn['end'][0]:.0f},{cn['end'][1]:.0f}) stroke={cn.get('stroke') or 'inherit'} marker={mk}"
-            if not _add_svg_line(c_ln[:150]):
+            if not _add_svg_line(_clip_clean(c_ln, 150)):
                 svg_omitted += 1
-        svg_omitted += max(0, len(conns_pri) - 6)
-        for sh in shapes_pri[:6]:
+        svg_omitted += max(0, len(extra_conns) - 6)
+        extra_shapes = [sh for sh in shapes_pri if sh["id"] not in pinned_ids]
+        for sh in extra_shapes[:6]:
             dv = f" val={sh['data-value']}" if "data-value" in sh else ""
             s_ln = f"- `S:#{sh['id']}` ({sh['tag']}): ({sh['x']:.0f},{sh['y']:.0f}) {sh['w']:.0f}x{sh['h']:.0f} fill={sh.get('fill') or 'inherit'}{dv}"
-            if not _add_svg_line(s_ln[:150]):
+            if not _add_svg_line(_clip_clean(s_ln, 150)):
                 svg_omitted += 1
-        svg_omitted += max(0, len(shapes_pri) - 6)
+        svg_omitted += max(0, len(extra_shapes) - 6)
         if svg_omitted:
             svg_cmp.append(f"- *(+{svg_omitted} more SVG IDs in `svg_inventory.json` / `brief_full.md`)*")
         compact_lines.extend(svg_cmp)
@@ -1867,14 +2124,17 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                 break
 
         rem_b = max_brief_bytes - footer_b - len(base_text.encode("utf-8"))
-        snip_len = 175 if rem_b >= 3400 else (145 if rem_b >= 2200 else 110)
+        # Preserve richer full-sentence snippets (numbers & verbs intact) on top units while keeping >= 14 diverse units
+        snip_top = 300 if rem_b >= 4200 else (260 if rem_b >= 3000 else (210 if rem_b >= 2000 else 150))
+        snip_rest = 230 if rem_b >= 4200 else (195 if rem_b >= 3000 else (155 if rem_b >= 2000 else 120))
         ev_added = 0
         for u in interleaved:
-            utxt = u.text[:snip_len] + ("..." if len(u.text) > snip_len else "")
+            cur_lim = snip_top if ev_added < 8 else snip_rest
+            utxt = _clip_clean(u.text, cur_lim)
             eline = f"\n- `{u.id}` ({u.locator}): {utxt}"
             if len((base_text + eline).encode("utf-8")) + footer_b > max_brief_bytes:
-                if ev_added < 18 and len(u.text) > 85:
-                    utxt_s = u.text[:85] + "..."
+                if ev_added < 16 and len(u.text) > 110:
+                    utxt_s = _clip_clean(u.text, 110)
                     eline = f"\n- `{u.id}` ({u.locator}): {utxt_s}"
                     if len((base_text + eline).encode("utf-8")) + footer_b > max_brief_bytes:
                         break

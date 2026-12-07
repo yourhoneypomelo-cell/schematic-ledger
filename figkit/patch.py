@@ -1266,6 +1266,7 @@ def verify_workorder_edits_on_svg(
         has_panels = any(el.attrib.get("data-kind") == "panel" for el in root.iter())
         er_mode = str((edit_record or {}).get("mode") or "")
 
+        do_schematic_er = not (has_panels or er_mode == "data_cell_propagation_proof")
         if has_panels or er_mode == "data_cell_propagation_proof":
             # Verify data edit directly on saved v2_data_update.svg (or figure.svg) against source table & workorder!
             from .data import (
@@ -1281,14 +1282,12 @@ def verify_workorder_edits_on_svg(
             )
             from .layout import layout_figure
 
-            v2_data_p = (versions_dir / "v2_data_update.svg") if versions_dir is not None else None
-            if v2_data_p is None or not v2_data_p.is_file():
-                unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
-            elif ledger is not None and getattr(ledger, "panels", None):
+            res_er_pre: Optional[dict[str, Any]] = None
+            bps: list[BoundPanel] = []
+            if ledger is not None and getattr(ledger, "panels", None):
                 try:
                     lay_chk = layout_figure(ledger)
                     dmap = ledger.data_map()
-                    bps: list[BoundPanel] = []
                     for pp in lay_chk.panels:
                         ds = dmap.get(pp.spec.data_id)
                         if ds is None:
@@ -1302,23 +1301,51 @@ def verify_workorder_edits_on_svg(
                         )
                         bps.append(BoundPanel(pp, ds, tbl, {}, "", 0.0, 1.0, pp.rect))
                     if bps:
-                        res_er = resolve_data_edit_request(workorder, bps)
+                        res_er_pre = resolve_data_edit_request(workorder, bps)
+                except Exception as exc:
+                    unmet.append(f"data edit_request verification error: {exc}")
+
+            if res_er_pre is not None and not res_er_pre.get("has_request") and er_mode != "data_cell_propagation_proof":
+                do_schematic_er = True
+            else:
+                v2_data_p = (versions_dir / "v2_data_update.svg") if versions_dir is not None else None
+                if v2_data_p is None or not v2_data_p.is_file():
+                    unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
+                elif res_er_pre is not None and bps:
+                    try:
+                        res_er = res_er_pre
                         if res_er["error"]:
                             unmet.append(f"data edit_request: {res_er['error']}")
                         elif res_er["has_request"] and (res_er.get("edits") or res_er.get("row_key")):
-                            bp0 = bps[0]
+                            bp0 = None
+                            if res_er.get("panel_letter"):
+                                pl_req = str(res_er["panel_letter"])
+                                bp0 = next((b for b in bps if b.panel.letter == pl_req), None) or next(
+                                    (b for b in bps if b.panel.letter.lower() == pl_req.lower()), None
+                                )
+                            if bp0 is None and res_er.get("data_id"):
+                                bp0 = next((b for b in bps if b.data_spec.id == res_er["data_id"]), None)
+                            if bp0 is None:
+                                bp0 = bps[0]
                             ltr = bp0.panel.letter
                             v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
                             v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
-                            g1 = extract_geometry_values(v1_svg_t, panel_letter=ltr)
-                            g2 = extract_geometry_values(v2_svg_t, panel_letter=ltr)
-                            e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=ltr)
-                            e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=ltr)
+                            g1 = extract_geometry_values(v1_svg_t, panel_letter=None)
+                            g2 = extract_geometry_values(v2_svg_t, panel_letter=None)
+                            e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=None)
+                            e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=None)
+                            # Case-insensitive fallback if saved SVG used uppercase/lowercase panel letter from preset
+                            live_ltrs = {k[0] for k in g2.keys()} | {k[0] for k in g1.keys()}
+                            if ltr not in live_ltrs:
+                                ci_ltr = next((ll for ll in live_ltrs if ll.lower() == ltr.lower()), None)
+                                if ci_ltr:
+                                    ltr = ci_ltr
 
-                            def _panel_y_bounds(svg_t: str) -> tuple[float, float]:
+                            def _panel_y_bounds(svg_t: str, p_ltr: str) -> tuple[float, float]:
                                 m_p = re.search(
-                                    rf'id="panel-{re.escape(ltr)}"[^>]*data-y-min="([^"]+)"[^>]*data-y-max="([^"]+)"',
+                                    rf'id="panel-{re.escape(p_ltr)}"[^>]*data-y-min="([^"]+)"[^>]*data-y-max="([^"]+)"',
                                     svg_t,
+                                    re.I,
                                 )
                                 if m_p:
                                     try:
@@ -1327,11 +1354,16 @@ def verify_workorder_edits_on_svg(
                                         pass
                                 return 0.0, 1.0
 
-                            y1_lo, y1_hi = _panel_y_bounds(v1_svg_t)
-                            y2_lo, y2_hi = _panel_y_bounds(v2_svg_t)
+                            y1_lo, y1_hi = _panel_y_bounds(v1_svg_t, ltr)
+                            y2_lo, y2_hi = _panel_y_bounds(v2_svg_t, ltr)
                             y_span_max = max(abs(y1_hi - y1_lo), abs(y2_hi - y2_lo), 1.0)
                             target_tol = max(0.05, 0.01 * y_span_max)
                             drift_tol = max(0.04, 0.005 * y_span_max)
+                            panel_drift_tols: dict[str, float] = {}
+                            for pl in (live_ltrs or {bp_i.panel.letter for bp_i in bps}):
+                                a1, b1 = _panel_y_bounds(v1_svg_t, pl)
+                                a2, b2 = _panel_y_bounds(v2_svg_t, pl)
+                                panel_drift_tols[pl] = max(0.04, 0.005 * max(abs(b1 - a1), abs(b2 - a2), 1.0))
 
                             edits_chk = res_er.get("edits") or [{
                                 "row_key": res_er["row_key"],
@@ -1370,17 +1402,18 @@ def verify_workorder_edits_on_svg(
                             for ok_k, ov1 in g1.items():
                                 if ok_k in target_ks:
                                     continue
+                                d_tol = panel_drift_tols.get(ok_k[0], drift_tol)
                                 ov2 = g2.get(ok_k)
-                                if ov2 is None or abs(ov2 - ov1) > drift_tol:
+                                if ov2 is None or abs(ov2 - ov1) > d_tol:
                                     unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({ov1:.2f} -> {ov2})")
                                 if ok_k in e1:
                                     if ok_k not in e2:
                                         unmet.append(f"data edit non-target error-bar {ok_k[1]} disappeared")
-                                    elif abs(e2[ok_k][0] - e1[ok_k][0]) > drift_tol or abs(e2[ok_k][1] - e1[ok_k][1]) > drift_tol:
+                                    elif abs(e2[ok_k][0] - e1[ok_k][0]) > d_tol or abs(e2[ok_k][1] - e1[ok_k][1]) > d_tol:
                                         unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
-                except Exception as exc:
-                    unmet.append(f"data edit_request verification error: {exc}")
-        else:
+                    except Exception as exc:
+                        unmet.append(f"data edit_request verification error: {exc}")
+        if do_schematic_er:
             # Schematic v1->v2 rename/relabel edit_request
             exp_new = ""
             if isinstance(req_er, dict):

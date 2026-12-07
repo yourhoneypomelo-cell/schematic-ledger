@@ -22,6 +22,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from figkit import resolve_journal_preset  # noqa: E402
 from figkit.contract import (  # noqa: E402
     compute_status,
     load_case_contract,
@@ -195,23 +196,54 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         for err in ledger.errors[:6]:
             out_lines.append(f"  L{err.line_no} [{err.code}]: {err.message}")
 
-    # Load case contract if input_dir exists
+    # Load case contract if input_dir exists (precedence: workorder > journal preset > default)
     contract = load_case_contract(in_dir)
     wo_exp = contract.workorder.get("export") if isinstance(contract.workorder.get("export"), dict) else {}
-    target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
+    wo_j = str(
+        wo_exp.get("journal")
+        or wo_exp.get("journal_preset")
+        or contract.workorder.get("journal")
+        or contract.workorder.get("journal_preset")
+        or ""
+    ).strip()
+    j_name = wo_j or str(ledger.figure.journal or "").strip()
+    j_preset = resolve_journal_preset(j_name, ledger.figure.size)
+    if j_preset and (wo_j or not ledger.figure.journal or ledger.figure.journal.lower() == "default"):
+        ledger.figure.journal = j_name
+    target_dpi = int(
+        wo_exp.get("dpi")
+        or (args.dpi if args.dpi is not None else None)
+        or (j_preset.get("dpi_raster") if j_preset else None)
+        or 300
+    )
     target_width_mm: Optional[float] = None
     if wo_exp.get("width_mm") is not None:
         try:
             target_width_mm = float(wo_exp["width_mm"])
         except (TypeError, ValueError):
             target_width_mm = None
-    target_min_font_pt = float(wo_exp.get("min_font_pt") or 5.0)
-    target_min_stroke_pt = float(wo_exp.get("min_stroke_pt") or 0.5)
-    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
+    elif j_preset and j_preset.get("width_mm") is not None:
+        try:
+            target_width_mm = float(j_preset["width_mm"])
+        except (TypeError, ValueError):
+            target_width_mm = None
+    if target_width_mm is not None and ledger.figure.width_mm is None:
+        ledger.figure.width_mm = target_width_mm
+    target_min_font_pt = float(
+        wo_exp.get("min_font_pt")
+        or (j_preset.get("min_font_pt") if j_preset else None)
+        or 5.0
+    )
+    target_min_stroke_pt = float(
+        wo_exp.get("min_stroke_pt")
+        or (j_preset.get("min_stroke_pt") if j_preset else None)
+        or 0.5
+    )
+    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or (j_preset.get("formats") if j_preset else None) or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
-    req_color = str(wo_exp.get("color_mode") or "RGB")
-    target_source = "workorder" if wo_exp else "default"
+    req_color = str(wo_exp.get("color_mode") or (j_preset.get("color_mode") if j_preset else None) or "RGB")
+    target_source = "workorder" if (wo_exp or wo_j) else ("preset" if j_preset else "default")
 
     data_in_dir = in_dir
     if not data_in_dir.is_dir() and ledger_paths:
@@ -422,6 +454,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             active_ledger,
             input_dir=data_in_dir,
             work_dir=work_dir,
+            data_id=str(er_resolved["data_id"]) if er_resolved.get("data_id") else None,
+            panel_letter=str(er_resolved["panel_letter"]) if er_resolved.get("panel_letter") else None,
             row_key=str(er_resolved["row_key"]) if er_resolved.get("row_key") is not None else None,
             col_name=str(er_resolved["col_name"]) if er_resolved.get("col_name") is not None else None,
             new_value=er_resolved.get("new_value"),
@@ -690,6 +724,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 "dpi": target_dpi,
                 "width_mm": target_width_mm,
                 "formats": (["svg"] if args.no_export else req_formats),
+                "target_source": target_source,
                 "require_standard_layers": True,
             },
             "artifact_hashes": art_hashes,
@@ -794,16 +829,35 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     _write_json(out_dir / "edit_record.json", pres.to_edit_record(orig_svg, patched_svg))
 
     wo_exp = wo.get("export") if isinstance(wo.get("export"), dict) else {}
-    target_dpi = int(wo_exp.get("dpi") or args.dpi or 300)
+    wo_j_p = str(
+        wo_exp.get("journal")
+        or wo_exp.get("journal_preset")
+        or wo.get("journal")
+        or wo.get("journal_preset")
+        or ""
+    ).strip()
+    j_preset_p = resolve_journal_preset(wo_j_p, str(wo_exp.get("size") or "double"))
+    target_dpi = int(
+        wo_exp.get("dpi")
+        or (args.dpi if args.dpi is not None else None)
+        or (j_preset_p.get("dpi_raster") if j_preset_p else None)
+        or 300
+    )
     target_width_mm: Optional[float] = None
     if wo_exp.get("width_mm") is not None:
         try:
             target_width_mm = float(wo_exp["width_mm"])
         except (TypeError, ValueError):
             target_width_mm = None
-    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or ["svg", "png", "pdf"])]
+    elif j_preset_p and j_preset_p.get("width_mm") is not None:
+        try:
+            target_width_mm = float(j_preset_p["width_mm"])
+        except (TypeError, ValueError):
+            target_width_mm = None
+    req_formats = [str(f).lower() for f in (wo_exp.get("formats") or (j_preset_p.get("formats") if j_preset_p else None) or ["svg", "png", "pdf"])]
     if "svg" not in req_formats:
         req_formats.insert(0, "svg")
+    target_source_p = "workorder" if (wo_exp or wo_j_p) else ("preset" if j_preset_p else "default")
 
     format_paths: dict[str, Path] = {"svg": patched_svg}
     export_bundle = None
@@ -842,7 +896,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         svg_info=svg_info, png_info=png_info, pdf_info=pdf_info, layout=None,
         requested_formats=(["svg"] if args.no_export else req_formats),
         target_dpi=target_dpi, target_width_mm=target_width_mm,
-        target_source=("workorder" if wo_exp else "default"),
+        target_source=target_source_p,
         format_paths=format_paths,
     )
     edit_rec_pre = pres.to_edit_record(orig_svg, patched_svg)
@@ -959,6 +1013,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
                 "dpi": target_dpi,
                 "width_mm": target_width_mm,
                 "formats": (["svg"] if args.no_export else req_formats),
+                "target_source": target_source_p,
                 "require_standard_layers": False,
             },
             "artifact_hashes": art_hashes_p,
@@ -1027,7 +1082,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     png_p = out_dir / "figure.png"
     pdf_p = out_dir / "figure.pdf"
     live_paths: dict[str, Path] = {}
-    for fmt_k, fp in (("svg", svg_p), ("png", png_p), ("pdf", pdf_p)):
+    for fmt_k in dict.fromkeys(["svg", "png", "pdf"] + list(req_formats)):
+        fp = out_dir / f"figure.{fmt_k}"
         if fp.is_file() and fp.stat().st_size > 0:
             live_paths[fmt_k] = fp
 
@@ -1046,6 +1102,15 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     png_live = measure_png(png_p, expected_width_mm=target_width_mm, target_dpi=target_dpi) if png_dirty else None
     pdf_live = measure_pdf(pdf_p) if pdf_dirty else None
 
+    wo_j_chk = str(
+        wo_exp.get("journal")
+        or wo_exp.get("journal_preset")
+        or contract.workorder.get("journal")
+        or contract.workorder.get("journal_preset")
+        or ""
+    ).strip()
+    chk_target_source = str(exp_targets.get("target_source") or ("workorder" if (wo_exp or wo_j_chk) else "default"))
+
     live_overrides: dict[str, dict[str, Any]] = {}
     # Refresh ED1-ED4 + any re-measured EX1-EX7 from actual files on disk
     meas_live, _ = build_compliance_checks(
@@ -1056,7 +1121,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         requested_formats=req_formats,
         target_dpi=target_dpi,
         target_width_mm=target_width_mm,
-        target_source=("workorder" if wo_exp else "default"),
+        target_source=chk_target_source,
         format_paths=live_paths,
     )
     for mc in meas_live:
@@ -1079,6 +1144,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 break
             except Exception:
                 saved_ledger = None
+    if saved_ledger is not None:
+        if wo_j_chk and resolve_journal_preset(wo_j_chk, saved_ledger.figure.size):
+            saved_ledger.figure.journal = wo_j_chk
+        if target_width_mm is not None and saved_ledger.figure.width_mm is None:
+            saved_ledger.figure.width_mm = target_width_mm
 
     # Live disk relation, visible-arrow & legend audit directly on saved figure.svg (RL3-RL5 + RL7)
     for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
@@ -1161,7 +1231,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             cp5_live["unmet_requirements"] = list(unmet_requirements)
         live_overrides["CP5"] = cp5_live
 
-    # Run contract audit (CT1-CT3) and in-run 12-defect self-check (< 10 s)
+    # Run contract audit (CT1-CT3) and in-run 20-defect self-check (< 10 s)
     ct_checks = evaluate_contract_checks(res_obj, contract, out_dir)
     sc = run_inrun_selfcheck()
 
@@ -1308,7 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pb = sub.add_parser("build", help="Check ledger, lay out, write SVG, export and verify")
     pb.add_argument("--ledger", nargs="*", default=None, help="Explicit ledger file path(s)")
-    pb.add_argument("--dpi", type=int, default=300, help="PNG export DPI (default 300)")
+    pb.add_argument("--dpi", type=int, default=None, help="PNG export DPI (default: workorder/preset or 300)")
     pb.add_argument("--no-export", action="store_true", help="Write SVG only (skip PNG/PDF export)")
 
     ps = sub.add_parser("svg", help="Inspect a provided SVG file")
@@ -1317,7 +1387,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp = sub.add_parser("patch", help="Apply byte-preserving patch operations to a provided SVG")
     pp.add_argument("--svg", default=None, help="Explicit provided SVG path")
     pp.add_argument("--patch", default=None, help="Explicit patch.txt path")
-    pp.add_argument("--dpi", type=int, default=300, help="Export DPI (default 300)")
+    pp.add_argument("--dpi", type=int, default=None, help="Export DPI (default: workorder/preset or 300)")
     pp.add_argument("--no-export", action="store_true", help="Patch SVG only (skip PNG/PDF export)")
     sub.add_parser("check", help="Audit /app/output against contract and run in-run defect self-check")
     sub.add_parser("selftest", help="Run bundled self-tests in a temporary folder")

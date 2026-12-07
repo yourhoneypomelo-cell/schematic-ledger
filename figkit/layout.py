@@ -21,6 +21,7 @@ from . import (
     NODE_STYLES,
     SIZE_WIDTH_MM,
     STRUCTURE_LAYER_CYCLE,
+    resolve_journal_preset,
 )
 from .ledger import EdgeSpec, GroupSpec, Ledger, NodeSpec, PanelSpec
 
@@ -688,6 +689,60 @@ def _polyline_length(pts: list[tuple[float, float]]) -> float:
 # Style resolution
 # ---------------------------------------------------------------------------
 
+_NAMED_GROUP_PASTELS: dict[str, dict[str, str]] = {
+    "blue":    {"fill": "#EFF6FF", "stroke": "#2563EB", "header_bg": "#DBEAFE", "header_text": "#1E3A8A"},
+    "cyan":    {"fill": "#ECFEFF", "stroke": "#0891B2", "header_bg": "#CFFAFE", "header_text": "#155E75"},
+    "teal":    {"fill": "#F0FDFA", "stroke": "#0D9488", "header_bg": "#CCFBF1", "header_text": "#115E59"},
+    "green":   {"fill": "#F0FDF4", "stroke": "#059669", "header_bg": "#DCFCE7", "header_text": "#065F46"},
+    "purple":  {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
+    "violet":  {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
+    "red":     {"fill": "#FEF2F2", "stroke": "#DC2626", "header_bg": "#FEE2E2", "header_text": "#7F1D1D"},
+    "pink":    {"fill": "#FDF2F8", "stroke": "#DB2777", "header_bg": "#FCE7F3", "header_text": "#831843"},
+    "orange":  {"fill": "#FFF7ED", "stroke": "#EA580C", "header_bg": "#FFEDD5", "header_text": "#7C2D12"},
+    "amber":   {"fill": "#FFFBEB", "stroke": "#D97706", "header_bg": "#FEF3C7", "header_text": "#78350F"},
+    "yellow":  {"fill": "#FEFCE8", "stroke": "#CA8A04", "header_bg": "#FEF9C3", "header_text": "#713F12"},
+    "gray":    {"fill": "#F8FAFC", "stroke": "#64748B", "header_bg": "#E2E8F0", "header_text": "#1E293B"},
+    "grey":    {"fill": "#F8FAFC", "stroke": "#64748B", "header_bg": "#E2E8F0", "header_text": "#1E293B"},
+    "slate":   {"fill": "#F8FAFC", "stroke": "#475569", "header_bg": "#E2E8F0", "header_text": "#0F172A"},
+}
+
+
+def _soften_group_color(color: Optional[str], default_pal: dict[str, str]) -> dict[str, str]:
+    """Resolve group color= into a high-contrast pastel compartment palette (fixes V15-2 raw blue fill)."""
+    if not color or not str(color).strip():
+        return dict(default_pal)
+    c = str(color).strip()
+    cl = c.lower()
+    if cl in _NAMED_GROUP_PASTELS:
+        return dict(_NAMED_GROUP_PASTELS[cl])
+    m = re.match(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", c)
+    if m:
+        hx = m.group(1)
+        if len(hx) == 3:
+            hx = "".join(ch * 2 for ch in hx)
+        r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        chroma = max(r, g, b) - min(r, g, b)
+        if lum >= 0.84 and chroma <= 45:
+            return {
+                "fill": f"#{hx.upper()}",
+                "stroke": default_pal["stroke"],
+                "header_bg": default_pal["header_bg"],
+                "header_text": default_pal["header_text"],
+            }
+        # Blend saturated/dark hex softly toward white so edges inside group remain readable
+        fr, fg, fb = int(r * 0.12 + 255 * 0.88), int(g * 0.12 + 255 * 0.88), int(b * 0.12 + 255 * 0.88)
+        hr, hg, hb = int(r * 0.22 + 255 * 0.78), int(g * 0.22 + 255 * 0.78), int(b * 0.22 + 255 * 0.78)
+        tr, tg, tb = int(r * 0.55), int(g * 0.55), int(b * 0.55)
+        return {
+            "fill": f"#{fr:02X}{fg:02X}{fb:02X}",
+            "stroke": f"#{hx.upper()}",
+            "header_bg": f"#{hr:02X}{hg:02X}{hb:02X}",
+            "header_text": f"#{tr:02X}{tg:02X}{tb:02X}",
+        }
+    return dict(default_pal)
+
+
 def _resolve_node_style(
     node: NodeSpec,
     kind: str,
@@ -850,8 +905,16 @@ def layout_figure(
     fig = ledger.figure
     kind = fig.kind
     font_family = fig.font or "Arial"
-    base_width_mm = fig.width_mm if fig.width_mm else SIZE_WIDTH_MM.get(fig.size, 180.0)
+    j_preset = resolve_journal_preset(fig.journal, fig.size)
+    if fig.width_mm:
+        base_width_mm = fig.width_mm
+    elif j_preset and j_preset.get("width_mm"):
+        base_width_mm = float(j_preset["width_mm"])
+    else:
+        base_width_mm = SIZE_WIDTH_MM.get(fig.size, 180.0)
     is_narrow = base_width_mm <= 105.0
+    p_style = str((j_preset or {}).get("panel_label_style") or "")
+    panel_upper = ("uppercase" in p_style.lower()) or ("(A, B, C)" in p_style)
 
     # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
     # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
@@ -894,7 +957,7 @@ def layout_figure(
 
     # Panel letter for schematic if data panels also exist
     has_panels = len(ledger.panels) > 0
-    schematic_letter = "a" if has_panels else ""
+    schematic_letter = ("A" if panel_upper else "a") if has_panels else ""
     schematic_top_y = cursor_y
     if schematic_letter:
         cursor_y += 14.0
@@ -1275,7 +1338,10 @@ def layout_figure(
         cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
 
         for idx, pspec in enumerate(ledger.panels):
-            letter = pspec.id.lower() if len(pspec.id) == 1 else chr(ord("b") + idx)
+            if len(pspec.id) == 1:
+                letter = pspec.id.upper() if panel_upper else pspec.id.lower()
+            else:
+                letter = chr(ord("B") + idx) if panel_upper else chr(ord("b") + idx)
             panel_h = 155.0 if not is_narrow else 130.0
             prect = Rect(margin_x, cursor_y, usable_w, panel_h)
             ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
@@ -1452,7 +1518,8 @@ def _place_groups(
         if real_header_h > header_h:
             y1 -= real_header_h - header_h
 
-        pal = GROUP_PALETTE[ledger.groups.index(g) % len(GROUP_PALETTE)]
+        base_pal = GROUP_PALETTE[ledger.groups.index(g) % len(GROUP_PALETTE)]
+        pal = _soften_group_color(g.color, base_pal)
         rect = Rect(x1, y1, x2 - x1, y2 - y1)
         hrect = Rect(x1, y1, x2 - x1, real_header_h)
         placed_map[g.id] = PlacedGroup(
@@ -1461,7 +1528,7 @@ def _place_groups(
             header_rect=hrect,
             label_lines=lbl_lines,
             font_size=group_font,
-            fill=g.color or pal["fill"],
+            fill=pal["fill"],
             stroke=pal["stroke"],
             header_bg=pal["header_bg"],
             header_text=pal["header_text"],

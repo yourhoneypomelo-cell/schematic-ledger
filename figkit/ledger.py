@@ -732,12 +732,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
             pos, kv, sources = _extract_sources_and_kv(rest)
             cid = pos[0][0] if pos else f"calc-L{line_no}"
             op = kv.get("op", "ratio").lower()
-            if op not in ("diff", "ratio", "fold", "pct_change"):
+            if op not in ("diff", "ratio", "fold", "pct_change", "pct_decrease", "pp"):
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
                         code="INVALID_CALC_OP",
-                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change",
+                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change|pct_decrease|pp",
                         source_file=source_name,
                         raw_line=raw,
                     )
@@ -810,13 +810,25 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
+            chart_t = kv.get("chart", "bar").lower()
+            if chart_t not in ("bar", "line"):
+                ledger.errors.append(
+                    LedgerError(
+                        line_no=line_no,
+                        code="INVALID_CHART",
+                        message=f"panel {pid!r} unsupported chart {chart_t!r}; expected bar|line",
+                        source_file=source_name,
+                        raw_line=raw,
+                    )
+                )
+                continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
             seen_panels.add(pid)
             known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
             ledger.panels.append(
                 PanelSpec(
                     id=pid,
-                    chart=kv.get("chart", "bar").lower(),
+                    chart=chart_t,
                     data_id=kv.get("data", ""),
                     x=kv.get("x", ""),
                     y=kv.get("y", ""),

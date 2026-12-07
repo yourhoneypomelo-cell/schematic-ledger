@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4 (2026-12-07)
+
+- Brief/SVG-ID recall rescue, multi-panel data edits, live journal/palette presets, same-source TIFF/EPS, and audit/doc consistency on `v0.4.3`:
+  - **Brief & SVG inventory precision (`ingest.py`, `SKILL.md`)**: pins 100% of `required_edits` target SVG IDs at Priority 0 ahead of text-substring matches (up to 24 texts) and caps `svg_inventory.json <= 28 KB`; expands `brief.md` task/requirement budgets (`16` lines x `320c`, reqs `<= 320c`), multi-block Excel slots (`6/4` blocks), and adaptive `240-300c` top evidence snippets while keeping `brief.md <= 7,400 B` LF; adds `environment/resources.yaml` probe; moves `source_pages/` crop inspection to conditional Step 2.
+  - **Multi-panel data edits, `calc` & validation (`data.py`, `patch.py`, `fig.py`, `ledger.py`)**: scores all `bound_panels` in `resolve_data_edit_request` and verifies non-target panels in `DT5`/`CP5`; adds `pct_decrease` and `pp` ops to `calc`; validates `panel chart=` (`INVALID_CHART`) instead of silently drawing 0 marks.
+  - **Live presets, visual polish & same-source TIFF/EPS (`__init__.py`, `presets/palettes.json`, `layout.py`, `export.py`)**: hydrates `EDGE_STYLES`/`GROUP_PALETTE`/`DATA_PALETTE` and `journals.json` (`workorder > preset > default`), enabling uppercase `(A, B, C)` panel labels for Cell/Science/ACS; softens raw CSS/saturated `group color=` into readable pastels; matches hairline axes (`0.75 pt`), borderless line markers, and workflow `show_accent_bar` across all 3 export routes; derives same-source `.tiff` (Pillow from PNG) and `.eps` (`pdftops`/`gs` from PDF) on both `build` and `patch`.
+  - **Contract, report & docs (`contract.py`, `report.py`, `selfcheck.py`, `docs/`, `README.md`, `EXPECTED.md`)**: fixes `selfcheck_record.json` pointer, Chinese `CP4` (`非按比例`/`不按比例`), Chinese `CP6` chart keywords, `data_cell_propagation_proof` `rework_record.redrawn=False`, `rebuilt_from_raster` banner, unclipped `REPORT.md` Section 6, compact `docs/METHOD.md < 8 KB`, and `20-defect` matrix sync.
+
 ## 0.4.3 (2026-12-07)
 
 - Table-parsing, multi-cell/paired-SD edit, multi-PDF crop/2-col extraction, Chinese/RNAi evidence, and JSON-Schema hardening on `v0.4.2`:

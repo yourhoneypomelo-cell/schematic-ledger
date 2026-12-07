@@ -3,13 +3,13 @@
   "description": "Colorblind-safe publication palettes for categorical data panels, semantic node roles, relation edges, and compartment containers.",
   "data_okabe_ito": [
     "#0072B2",
-    "#E69F00",
-    "#009E73",
     "#D55E00",
+    "#009E73",
     "#CC79A7",
+    "#E69F00",
     "#56B4E9",
-    "#F0E442",
-    "#332288"
+    "#332288",
+    "#882255"
   ],
   "edges": {
     "activation": {"op": "->", "stroke": "#0F766E", "dash": ""},

@@ -1,5 +1,5 @@
 """Structured records, completeness/contract audits, 3-class exceptions, build history,
-rework record, and <=150-line REPORT.md generator (W8 / T19, AC11, AC12, DF7, D13).
+rework record, and <=150-line REPORT.md generator (AC11, AC12, DF7).
 
 Pure Python standard library (Python 3.8+).
 """
@@ -289,7 +289,10 @@ def evaluate_completeness_checks(
         authored_cap = (ledger.caption_text().strip() if ledger is not None else " ".join(layout.caption_lines).strip())
         needs_not_to_scale = (ledger is not None and ledger.figure.scale == "none")
         cap_l = authored_cap.lower()
-        has_scale_note = (not needs_not_to_scale) or ("not to scale" in cap_l or "未按比例" in cap_l)
+        has_scale_note = (not needs_not_to_scale) or (
+            "not to scale" in cap_l
+            or any(k in authored_cap for k in ("未按比例", "非按比例", "不按比例"))
+        )
         cp4_ok = bool(authored_cap) and has_scale_note
         strict_cp4 = bool(wo) or (ledger is not None and ledger.figure.kind == "structure")
         checks.append({
@@ -353,7 +356,7 @@ def evaluate_completeness_checks(
     wo_blob = (json.dumps(wo, ensure_ascii=False) + " " + (contract.task_text or "")).lower()
     asks_chart = bool(
         re.search(
-            r"\b(?:bar\s*chart|line\s*chart|data\s*panel|panel\s*b|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b",
+            r"(?:\b(?:bar\s*chart|line\s*chart|scatter\s*plot|box\s*plot|hbar|stacked\s*bar|data\s*panel|panel\s*[bc]|selectivity\s*ratio|error\s*bar|source\s*data|plot\b|plotted\s+from)\b|柱状图|折线图|散点图|箱线图|条形图|数据面板|数据子图|图表子图|误差棒|误差线|绘制.*(?:图表|曲线|柱图|折线))",
             wo_blob,
         )
     )
@@ -554,7 +557,7 @@ def build_exceptions(
 
 
 # ---------------------------------------------------------------------------
-# Build history & rework record (DF7, AC12, D13)
+# Build history & rework record (DF7, AC12)
 # ---------------------------------------------------------------------------
 
 def update_build_history(
@@ -618,6 +621,10 @@ def build_rework_record(
         elif edit_record.get("mode") == "generated_v2_locked_layout":
             changed_n = len(edit_record.get("changed_elements") or [])
             redrawn = bool(edit_record.get("redrawn", False))
+        elif edit_record.get("mode") == "data_cell_propagation_proof":
+            ed_list = edit_record.get("edits") if isinstance(edit_record.get("edits"), list) else []
+            changed_n = max(1, len(ed_list)) if edit_record.get("verdict") == "pass" else 0
+            redrawn = False
         else:
             changed_n = total_elements
             redrawn = True
@@ -709,6 +716,11 @@ def write_report_md(
         for rd in resolved_decisions[:6]:
             lines.append(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:100]}")
     if edit_record:
+        if edit_record.get("rebuilt_from_raster"):
+            lines.append(
+                f"- Raster rebuild notice: `rebuilt_from_raster=True` | `original_preserved=False` "
+                f"(source=`{edit_record.get('original_raster') or edit_record.get('original_file') or 'raster'}`)"
+            )
         lines.append(f"- Edit mode: `{edit_record.get('mode')}` | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
         for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:6]:
             if isinstance(ed, dict) and "row_key" in ed:
@@ -740,10 +752,10 @@ def write_report_md(
     fam_defs = (
         ("Provenance (`PR1-PR5`)", ("PR",)),
         ("Relation Judgement (`JD1-JD6`)", ("JD",)),
-        ("Geometry Read-back (`RL1-RL5`)", ("RL",)),
-        ("Layout & Typography (`LY1-LY7`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
+        ("Geometry Read-back (`RL1-RL7`)", ("RL",)),
+        ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")),
         ("Data Binding (`DT1-DT6`)", ("DT",)),
-        ("Source-Preserving Edits (`VE1-VE4`)", ("VE",)),
+        ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)),
         ("Export & Font (`EX1-EX7`, `FN1`)", ("EX", "FN")),
         ("Contract Audit (`CT1-CT3`)", ("CT",)),
     )
@@ -774,16 +786,17 @@ def write_report_md(
     else:
         lines.append("- Human confirmation: none.")
 
-    # Build history & Re-export guide
-    lines.append("")
-    lines.append("## 6. Build History & Re-Export")
+    # Build history & Re-export guide (always preserved inside <= 150 lines, AC12)
+    tail_lines: list[str] = ["", "## 6. Build History & Re-Export"]
     for h in build_history[-4:]:
         fixed = f" fixed={h['fixed_since_prev']}" if h.get("fixed_since_prev") else ""
-        lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")
-    lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record['one_command_rebuild']}`.")
+        tail_lines.append(f"- Attempt #{h['attempt']} ({h['stage']}): status={h['status']} pass={h['pass_count']} warn={h['warn_count']} fail={h['fail_count']}{fixed}")
+    tail_lines.append(f"- To edit and re-export all formats: update `/app/work/ledger.txt` (or `patch.txt`) and run `{rework_record['one_command_rebuild']}`.")
 
-    # Enforce <= 150 lines strictly (AC12)
-    final_lines = lines[:149]
+    flat_head = [ln.replace("\r\n", " ").replace("\r", " ").replace("\n", " ") for ln in lines]
+    flat_tail = [ln.replace("\r\n", " ").replace("\r", " ").replace("\n", " ") for ln in tail_lines]
+    max_head = max(1, 149 - len(flat_tail))
+    final_lines = flat_head[:max_head] + flat_tail
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("\n".join(final_lines) + "\n", encoding="utf-8")
+    report_path.write_bytes(("\n".join(final_lines) + "\n").encode("utf-8"))
     return report_path

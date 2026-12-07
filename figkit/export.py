@@ -1179,7 +1179,7 @@ def _export_matplotlib(
                 ha=ha, va="center", zorder=4,
             )
 
-        # 2. Nodes (per-line bold/regular hierarchy + Linux font-width fit guard so labels never overflow boxes)
+        # 2. Nodes (per-line bold/regular hierarchy + accent bar parity + Linux font-width fit guard)
         for n in layout.nodes:
             r = n.rect
             ax.add_patch(FancyBboxPatch(
@@ -1187,10 +1187,17 @@ def _export_matplotlib(
                 boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
                 facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05 * fs, zorder=4,
             ))
+            if n.show_accent_bar:
+                ax.add_patch(FancyBboxPatch(
+                    (r.x, r.y), 3.2, r.h,
+                    boxstyle="round,pad=0,rounding_size=1.5",
+                    facecolor=n.accent, edgecolor="none", zorder=4.5,
+                ))
             n_lines = n.lines or [n.spec.label]
             total_h = len(n_lines) * n.line_height
             y_start = r.y + (r.h - total_h) * 0.5 + n.line_height * 0.5
-            avail_w = max(16.0, r.w - 8.0)
+            cx_txt = r.cx + (1.4 if n.show_accent_bar else 0.0)
+            avail_w = max(16.0, r.w - (10.0 if n.show_accent_bar else 8.0))
             for l_idx, ln in enumerate(n_lines):
                 disp_ln = _to_mpl_mathtext(ln)
                 is_first = (l_idx == 0)
@@ -1198,7 +1205,7 @@ def _export_matplotlib(
                 est_w = measure_text_pt(ln, base_sz, bold=is_first) * 1.14
                 fit_scale = min(1.0, avail_w / est_w) if est_w > avail_w else 1.0
                 ax.text(
-                    r.cx, y_start + l_idx * n.line_height, disp_ln,
+                    cx_txt, y_start + l_idx * n.line_height, disp_ln,
                     fontsize=max(4.6, base_sz * 0.94 * fit_scale * fs),
                     fontweight="bold" if is_first else "normal",
                     color=n.text_color if is_first else "#374151",
@@ -1356,14 +1363,14 @@ def _export_matplotlib(
                     ty = _ypt(tv)
                     if abs(tv - ymin_v) > 1e-6:
                         ax.plot([x0, x1], [ty, ty], color="#E2E8F0", linewidth=0.60 * fs, linestyle="--", zorder=4)
-                    ax.plot([x0 - 3.0, x0], [ty, ty], color="#334155", linewidth=0.80 * fs, zorder=5)
+                    ax.plot([x0 - 3.0, x0], [ty, ty], color="#334155", linewidth=0.70 * fs, zorder=5)
                     ax.text(x0 - 5.5, ty, _format_num(tv), fontsize=max(4.8, 6.0 * fs),
                             color="#334155", ha="right", va="center", zorder=6)
 
-                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=0.95 * fs, zorder=5)
+                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=0.75 * fs, zorder=5)
                 if ymin_v < 0 < ymax_v:
                     zy = _ypt(0.0)
-                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.85 * fs, zorder=5)
+                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.70 * fs, zorder=5)
 
                 # Rotated Y-axis title & X-axis title
                 if y_axis_lbl:
@@ -1426,7 +1433,10 @@ def _export_matplotlib(
                                 ax.text(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(x_col, ""))),
                                         fontsize=max(4.8, 6.0 * fs), fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
                         if lxs:
-                            ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker="o", markersize=3.5 * fs, zorder=6)
+                            ax.plot(
+                                lxs, lys, color=col, linewidth=1.4 * fs,
+                                marker="o", markersize=3.6 * fs, markeredgewidth=0.0, zorder=6,
+                            )
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(42.0, (slot * 0.62) / n_s)
@@ -1776,8 +1786,11 @@ def export_figure(
         h_mm = round(w_mm * (nat_h / nat_w), 2)
     bundle = ExportBundle()
 
-    png_target = (out_dir / f"{stem}.png") if "png" in req_fmts else None
-    pdf_target = (out_dir / f"{stem}.pdf") if "pdf" in req_fmts else None
+    extra_fmts = [f for f in req_fmts if f in ("tiff", "tif", "eps")]
+    need_temp_png = any(f in ("tiff", "tif") for f in extra_fmts) and "png" not in req_fmts
+    need_temp_pdf = ("eps" in extra_fmts) and "pdf" not in req_fmts
+    png_target = (out_dir / f"{stem}.png") if "png" in req_fmts else ((out_dir / f".{stem}.tmp_tiff.png") if need_temp_png else None)
+    pdf_target = (out_dir / f"{stem}.pdf") if "pdf" in req_fmts else ((out_dir / f".{stem}.tmp_eps.pdf") if need_temp_pdf else None)
     attempts_png: list[str] = []
     attempts_pdf: list[str] = []
     png_done: Optional[ExportItem] = None
@@ -1894,16 +1907,13 @@ def export_figure(
                 if need_d.is_file():
                     need_d.unlink()
 
-    # Route 3: matplotlib (direct vector drawing from FigureLayout; also handles TIFF & EPS)
-    extra_fmts = [f for f in req_fmts if f in ("tiff", "tif", "eps")]
+    # Route 3: matplotlib (direct vector drawing from FigureLayout for missing PNG/PDF)
     if "matplotlib" not in disabled and layout is not None:
         mpl_targets: dict[str, Path] = {}
         if png_target and not png_done:
             mpl_targets["png"] = png_target
         if pdf_target and not pdf_done:
             mpl_targets["pdf"] = pdf_target
-        for ef in extra_fmts:
-            mpl_targets[ef] = out_dir / f"{stem}.{ef}"
         if mpl_targets:
             res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
             if "png" in mpl_targets:
@@ -1922,17 +1932,6 @@ def export_figure(
                     attempts_pdf.append(f"matplotlib:{err or 'validation_failed'}")
                     if mpl_targets["pdf"].is_file():
                         mpl_targets["pdf"].unlink()
-            for ef in extra_fmts:
-                ok_ef = bool(res_map.get(ef))
-                bundle.items[ef] = ExportItem(
-                    ef, mpl_targets[ef] if ok_ef else None, ok_ef,
-                    "matplotlib" if ok_ef else "none", ver if ok_ef else "",
-                    False, "" if ok_ef else (err or "matplotlib_failed"),
-                    [f"matplotlib:{'ok' if ok_ef else 'fail'}"],
-                )
-    else:
-        for ef in extra_fmts:
-            bundle.items[ef] = ExportItem(ef, None, False, "none", "", False, "matplotlib disabled or layout unavailable")
 
     # Route 4: Pure-Python stdlib degraded fallback writers (generated layouts only)
     if "fallback" not in disabled and layout is not None:
@@ -1951,8 +1950,75 @@ def export_figure(
             except Exception as exc:
                 attempts_pdf.append(f"fallback:{exc}")
 
+    # Same-source TIFF & EPS derivation (works on BOTH build AND patch; falls back to matplotlib when needed)
+    for ef in extra_fmts:
+        ef_path = out_dir / f"{stem}.{ef}"
+        ef_done: Optional[ExportItem] = None
+        ef_attempts: list[str] = []
+        if ef in ("tiff", "tif"):
+            if png_done and png_done.ok and png_done.path and png_done.path.is_file():
+                try:
+                    from PIL import Image  # type: ignore
+
+                    with Image.open(png_done.path) as im:
+                        im_rgb = im.convert("RGB")
+                        try:
+                            im_rgb.save(ef_path, format="TIFF", dpi=(dpi, dpi), compression="tiff_lzw")
+                        except Exception:
+                            im_rgb.save(ef_path, format="TIFF", dpi=(dpi, dpi))
+                    if ef_path.is_file() and ef_path.stat().st_size > 100:
+                        ef_attempts.append(f"same_source({png_done.route}+pillow):ok")
+                        ef_done = ExportItem(ef, ef_path, True, f"{png_done.route}+pillow", png_done.route_version or "pillow", png_done.degraded, "", ef_attempts)
+                except Exception as exc:
+                    ef_attempts.append(f"same_source_pillow:{exc}")
+        elif ef == "eps":
+            if pdf_done and pdf_done.ok and pdf_done.path and pdf_done.path.is_file():
+                pdftops_bin = shutil.which("pdftops")
+                gs_bin = shutil.which("gs") or shutil.which("gswin64c") or shutil.which("gswin32c")
+                if pdftops_bin:
+                    try:
+                        pr = subprocess.run([pdftops_bin, "-eps", str(pdf_done.path), str(ef_path)], capture_output=True, timeout=30, check=False)
+                        if pr.returncode == 0 and ef_path.is_file() and ef_path.stat().st_size > 100:
+                            ef_attempts.append(f"same_source({pdf_done.route}+pdftops):ok")
+                            ef_done = ExportItem(ef, ef_path, True, f"{pdf_done.route}+pdftops", pdf_done.route_version or "pdftops", pdf_done.degraded, "", ef_attempts)
+                    except Exception as exc:
+                        ef_attempts.append(f"pdftops:{exc}")
+                if ef_done is None and gs_bin:
+                    try:
+                        pr = subprocess.run(
+                            [gs_bin, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=eps2write", f"-sOutputFile={ef_path}", str(pdf_done.path)],
+                            capture_output=True, timeout=30, check=False,
+                        )
+                        if pr.returncode == 0 and ef_path.is_file() and ef_path.stat().st_size > 100:
+                            ef_attempts.append(f"same_source({pdf_done.route}+gs):ok")
+                            ef_done = ExportItem(ef, ef_path, True, f"{pdf_done.route}+gs", pdf_done.route_version or "gs", pdf_done.degraded, "", ef_attempts)
+                    except Exception as exc:
+                        ef_attempts.append(f"gs:{exc}")
+                if ef_done is None and not pdftops_bin and not gs_bin:
+                    ef_attempts.append("eps:pdftops_and_gs_not_found")
+        if ef_done is None and "matplotlib" not in disabled and layout is not None:
+            res_ef, ver_ef, err_ef = _export_matplotlib(layout, {ef: ef_path}, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
+            ok_ef = bool(res_ef.get(ef)) and ef_path.is_file() and ef_path.stat().st_size > 100
+            ef_attempts.append(f"matplotlib:{'ok' if ok_ef else (err_ef or 'fail')}")
+            ef_done = ExportItem(ef, ef_path if ok_ef else None, ok_ef, "matplotlib" if ok_ef else "none", ver_ef if ok_ef else "", False, "" if ok_ef else (err_ef or "matplotlib_failed"), ef_attempts)
+        if ef_done is None:
+            ef_done = ExportItem(ef, None, False, "none", "", False, "; ".join(ef_attempts) or "no route available", ef_attempts)
+        bundle.items[ef] = ef_done
+
+    # Clean up temporary intermediate renders created solely for TIFF/EPS derivation
+    if need_temp_png and png_target is not None and png_target.is_file():
+        try:
+            png_target.unlink()
+        except OSError:
+            pass
+    if need_temp_pdf and pdf_target is not None and pdf_target.is_file():
+        try:
+            pdf_target.unlink()
+        except OSError:
+            pass
+
     # Finalize PNG & PDF items and log honest run_failures if any requested export failed
-    if png_target:
+    if "png" in req_fmts and png_target:
         if png_done is None:
             png_done = ExportItem("png", None, False, "none", "", False, "all PNG routes failed or disabled", attempts_png)
             bundle.run_failures.append({
@@ -1962,7 +2028,7 @@ def export_figure(
             })
         bundle.items["png"] = png_done
 
-    if pdf_target:
+    if "pdf" in req_fmts and pdf_target:
         if pdf_done is None:
             pdf_done = ExportItem("pdf", None, False, "none", "", False, "all PDF routes failed or disabled", attempts_pdf)
             bundle.run_failures.append({

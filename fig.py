@@ -60,7 +60,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "JD3": "flip src/dst for voice (or ok=direction)", "JD4": "remove negated claim or justify ok=negation",
     "JD5": "mark hedged sentence basis=hedged (or ..>)", "JD6": "set basis=perturbation why= matching target (or ok=perturbation)",
     "RL1": "use valid operator ->/-|/--/=>/..>/<->", "RL2": "use in=<group_id> instead of containment edge",
-    "RL3": "snap edge endpoints to node perimeters", "RL4": "match drawn arrowhead to ledger operator",
+    "RL3": "snap edge endpoints to node perimeters (to add/remove relations, edit ledger.txt & rebuild)", "RL4": "match drawn arrowhead to ledger operator (to change relation polarity/edges, edit ledger.txt & rebuild)",
     "RL5": "keep member nodes inside parent group", "RL6": "fix PR/RL2 errors on dropped elements",
     "RL7": "match arrow style/dashedness with legend-grammar", "LY1": "adjust at= hints to clear overlaps",
     "LY2": "shorten labels or widen canvas", "LY3": "adjust at= so edges skip intermediate boxes",
@@ -73,7 +73,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "DT1": "match panel legend to plotted categories", "DT2": "verify data file/sheet/cols/key/value",
     "DT3": "use distinct series colors", "DT4": "verify value and paired err= against table",
     "DT5": "verify edit_request row/value/err in ledger", "DT6": "fix calc operands/value or show in SVG",
-    "CP1": "add missing workorder required_elements", "CP2": "add grammar legend and data units",
+    "CP1": "add missing relations, direction, or values in work/ledger.txt and re-run fig.py build (use refine only for layout/geometry)", "CP2": "add grammar legend and data units",
     "CP3": "add panel letters on multi-panel figures", "CP4": "add 'not to scale' in caption when scale=none",
     "CP5": "fulfill all required_edits/edit_request on SVG", "CP6": "render requested data-table chart panel",
     "FN1": "configure Arial/Liberation Sans font stack", "EX1": "export >=300 DPI PNG without --no-export",
@@ -96,7 +96,8 @@ def _chk(cid: str, tgt: str, met: str, exp: str, obs: str, vd: str, **kw: Any) -
 
 def _fmt_fail_line(fc: dict[str, Any], prefix: str = "  ", max_obs: int = 180) -> str:
     cid = str(fc.get("id") or "")
-    obs = str(fc.get("observed") or "")[:max_obs]
+    lim = max(max_obs, 260) if cid == "CP1" else max_obs
+    obs = str(fc.get("observed") or "")[:lim]
     hint = _CHECK_FIX_HINTS.get(cid, "")
     tail = f" -> FIX: {hint}" if hint else ""
     return f"{prefix}[{cid} FAIL] {obs}{tail}"
@@ -516,7 +517,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             edit_record.update({"rebuilt_from_raster": True, "original_preserved": False, "original_raster": oref, "redrawn": True}); edit_record.setdefault("notice", rr_n)
         _write_json(out_dir / "edit_record.json", edit_record); prev_case_mode = "raster_rebuild"
 
-    cp_checks = evaluate_completeness_checks(contract=contract, ledger=active_ledger, layout=layout, bound_panels=bound_panels, edit_record=edit_record, svg_edit_audit=svg_edit_audit, before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0, exports_ran=(not args.no_export), has_input_tables=has_in_tables, rendered_mark_count=rendered_marks_n)
+    cp_checks = evaluate_completeness_checks(contract=contract, ledger=active_ledger, layout=layout, bound_panels=bound_panels, edit_record=edit_record, svg_edit_audit=svg_edit_audit, before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0, exports_ran=(not args.no_export), has_input_tables=has_in_tables, rendered_mark_count=rendered_marks_n, svg_path=svg_path, claim_audit_out=work_dir / "claim_audit.json")
     fn_check, fn_hc = check_font_availability(layout.font_family, work_dir / "tools.json")
     if fn_hc: human_conf.append(fn_hc)
     if req_color.upper() == "CMYK": human_conf.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
@@ -615,7 +616,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     meas_checks, export_checks = build_compliance_checks(svg_info=svg_info, png_info=png_info, pdf_info=pdf_info, layout=None, requested_formats=(["svg"] if args.no_export else req_formats), target_dpi=target_dpi, target_width_mm=target_width_mm, target_source=target_source_p, format_paths=format_paths)
     edit_rec = pres.to_edit_record(orig_svg, patched_svg)
     sea = verify_workorder_edits_on_svg(patched_svg, contract.workorder, original_svg_path=orig_copy, versions_dir=versions_dir, edit_record=edit_rec)
-    cp_checks = evaluate_completeness_checks(contract=contract, ledger=None, layout=None, patched_texts=[t["text"] for t in inv_after["texts"]], edit_record=edit_rec, svg_edit_audit=sea, before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0, exports_ran=(not args.no_export))
+    cp_checks = evaluate_completeness_checks(contract=contract, ledger=None, layout=None, patched_texts=[t["text"] for t in inv_after["texts"]], edit_record=edit_rec, svg_edit_audit=sea, before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0, exports_ran=(not args.no_export), svg_path=patched_svg, claim_audit_out=work_dir / "claim_audit.json")
     prot_hashes_p, _, v2b_c = _ve2b_chk(orig_copy, patched_svg, sorted(pres.protected_ids))
     all_checks = list(pres.compliance_checks) + ([v2b_c] if v2b_c else []) + cp_checks + [_make_wo1_check(_record_workorder_audit(work_dir, "patch", contract))] + meas_checks
     if prot_hashes_p: edit_rec["protected_c14n_hashes"] = prot_hashes_p
@@ -718,6 +719,8 @@ def cmd_refine(args: argparse.Namespace, t0: float) -> int:
         _write_json(work_dir / "refine_last_reject.json", {"mode": rmode, "reason": reason, "staged_fails": sf, "baseline_fails": base_fails, "failed_checks": flist[:12]})
         shutil.rmtree(sdir, ignore_errors=True)
         ls = [f"ROLLBACK_KEPT_V1_BASE: {reason} (staged_fails={sf}, baseline_fails={base_fails})"] + [_fmt_fail_line(fc) for fc in flist[:10]]
+        if rmode == "build" and any(c.get("id") in ("RL3", "RL4", "RL7", "CP1") for c in flist):
+            ls.append("HINT: refine keeps SVG locked to ledger.txt relations; to add, delete, or reverse relations/values, edit work/ledger.txt and run `fig.py build` instead.")
         ls.append(f"Elapsed: {_elapsed_seconds(work_dir, t0):.1f}s | Next: fix FAIL checks or run `fig.py check` on v1_base")
         print("\n".join(ls[:36]))
         return 2
@@ -848,7 +851,7 @@ def cmd_refine(args: argparse.Namespace, t0: float) -> int:
         vec = [_chk("VE1", "refined SVG preserves ledger IDs", "svg_element_diff", "valid refine diff", f"changed={len(dres['changed'])} added={len(dres['added'])} removed={len(dres['removed'])}", "pass"), _chk("VE3", "v1_base.svg preserved", "version_archive_check", "v1_base.svg exists", v1_base.name, "pass" if v1_base.is_file() else "fail"), _chk("VE4", "refinement record complete", "edit_record_audit", "complete", f"reason={erec['reason'][:60]}", "pass")] + v2b
         htbl = bool(din.is_dir() and any(p.is_file() and p.suffix.lower() in (".csv", ".tsv", ".xlsx") for p in din.rglob("*")))
         sea = verify_workorder_edits_on_svg(ssvg, wo, versions_dir=(sdir if sv2du is not None else vdir), edit_record=erec, ledger=al, input_dir=din, work_dir=work_dir)
-        cpc = evaluate_completeness_checks(contract=contract, ledger=al, layout=None, edit_record=erec, svg_edit_audit=sea, before_after_exists=sba.is_file() and sba.stat().st_size > 0, exports_ran=(not args.no_export), has_input_tables=htbl, rendered_mark_count=rsum["rendered_marks"], refined_summary=rsum)
+        cpc = evaluate_completeness_checks(contract=contract, ledger=al, layout=None, edit_record=erec, svg_edit_audit=sea, before_after_exists=sba.is_file() and sba.stat().st_size > 0, exports_ran=(not args.no_export), has_input_tables=htbl, rendered_mark_count=rsum["rendered_marks"], refined_summary=rsum, svg_path=ssvg, claim_audit_out=work_dir / "claim_audit.json")
         fnc, fhc = check_font_availability(al.figure.font or "Arial", work_dir / "tools.json")
         if fhc: hc.append(fhc)
         if tc["color_mode"].upper() == "CMYK": hc.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered"})
@@ -867,7 +870,7 @@ def cmd_refine(args: argparse.Namespace, t0: float) -> int:
             _chk("VE4", "refinement record complete", "edit_record_audit", "complete", f"{len(app)} edit(s) logged", "pass"),
         ]
         sea = verify_workorder_edits_on_svg(ssvg, wo, original_svg_path=orig_copy, versions_dir=vdir, edit_record=erec)
-        cpc = evaluate_completeness_checks(contract=contract, ledger=None, layout=None, patched_texts=[t["text"] for t in inv_af["texts"]], edit_record=erec, svg_edit_audit=sea, before_after_exists=sba.is_file() and sba.stat().st_size > 0, exports_ran=(not args.no_export))
+        cpc = evaluate_completeness_checks(contract=contract, ledger=None, layout=None, patched_texts=[t["text"] for t in inv_af["texts"]], edit_record=erec, svg_edit_audit=sea, before_after_exists=sba.is_file() and sba.stat().st_size > 0, exports_ran=(not args.no_export), svg_path=ssvg, claim_audit_out=work_dir / "claim_audit.json")
         all_checks = vec + lyc + cpc + [wo1c] + mc
         cmap = [{"id": t["id"] or f"text-{i}", "kind": "text", "label": t["text"], "source_id": f"S:#{t['id']}" if t["id"] else "S:#orig", "locator": f"({t['x']},{t['y']})", "sentence": t["text"][:160], "version": "refined", "export_check": ec.get(t["id"], {})} for i, t in enumerate(inv_af["texts"])]
         telem, dtc, cap_s = len(cmap), [], ""
@@ -1027,6 +1030,24 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         if unmet: cp5["unmet_requirements"] = list(unmet)
         ov["CP5"] = cp5
 
+    if svg_p.is_file() and contract.workorder.get("required_elements"):
+        try:
+            er_cp = None
+            erp_c = out_dir / "edit_record.json"
+            if erp_c.is_file() and erp_c.stat().st_size > 2:
+                er_cp = json.loads(erp_c.read_text(encoding="utf-8"))
+            rm_n = len(re.findall(r'id="mark-[^"]+"', svg_p.read_text(encoding="utf-8", errors="replace")))
+            cp_live = evaluate_completeness_checks(contract=contract, ledger=sl, layout=None, edit_record=er_cp, exports_ran=False, rendered_mark_count=rm_n, svg_path=svg_p, claim_audit_out=work_dir / "claim_audit.json")
+            cp1_l = next((c for c in cp_live if c.get("id") == "CP1"), None)
+            if cp1_l is not None:
+                ov["CP1"] = cp1_l
+        except Exception:
+            pass
+
+    exc_pre = res_obj.get("exceptions") if isinstance(res_obj.get("exceptions"), dict) else {}
+    mm_items = [m for m in (exc_pre.get("missing_material") or []) if isinstance(m, dict)]
+    if mm_items and str(res_obj.get("status", "")).strip().lower() == "complete":
+        res_obj["status"] = "partial"
     ct_checks, sc = evaluate_contract_checks(res_obj, contract, out_dir), run_inrun_selfcheck()
     cc_raw = res_obj.get("compliance_checks")
     cc_list = cc_raw.get("items") if isinstance(cc_raw, dict) and isinstance(cc_raw.get("items"), list) else (cc_raw if isinstance(cc_raw, list) else [])
@@ -1043,7 +1064,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     nrn = sum(1 for c in merged if c.get("verdict") == "not_run")
     miss = [f for f in req_fmts if f not in lpaths]
     if not svg_p.is_file() or svg_p.stat().st_size == 0: res_obj["status"] = "failed"
-    elif fn > 0 or miss or not all(c["verdict"] == "pass" for c in ct_checks): res_obj["status"] = "partial"
+    elif fn > 0 or miss or mm_items or not all(c["verdict"] == "pass" for c in ct_checks): res_obj["status"] = "partial"
     elif str(res_obj.get("status", "")).strip().lower() not in ("partial", "failed"): res_obj["status"] = "complete"
     nh = dict(chash)
     for fk, fp in lpaths.items(): nh[fp.name] = {"format": fk, "bytes": fp.stat().st_size, "sha256": _file_sha256(fp)}
@@ -1065,7 +1086,10 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         rep_p.write_text(rt, encoding="utf-8")
 
     el = _elapsed_seconds(work_dir, t0)
-    ready = all(c["verdict"] == "pass" for c in ct_checks) and sc["all_detected"] and fn == 0 and not miss
+    checks_clean = all(c["verdict"] == "pass" for c in ct_checks) and sc["all_detected"] and fn == 0 and not miss
+    final_st = str(res_obj.get("status", "")).strip().lower()
+    ready_complete = checks_clean and final_st == "complete"
+    ready_partial = checks_clean and final_st == "partial" and bool(mm_items)
     fids = [c["id"] for c in merged if c.get("verdict") == "fail"]
     lines = [
         f"CHECK: case={contract.case_id} status={res_obj.get('status')} size={res_path.stat().st_size}B",
@@ -1073,12 +1097,20 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         f"SelfCheck: detected={sc['defects_detected']}/{sc['defects_tested']} clean_ok={sc['clean_baseline_ok']} ({sc['elapsed_s']}s)",
         f"Totals: pass={pn} warn={wn} fail={fn}" + (f" failed={fids}" if fids else ""),
     ]
-    if ready: lines.append("READY_TO_FINISH: live disk audit, contract checks & selfcheck passed; REPORT.md and result.json are synced.")
+    if ready_complete:
+        lines.append("READY_TO_FINISH: status=complete; live disk audit, contract checks & selfcheck passed; REPORT.md and result.json are synced.")
+        nxt_msg = "visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary"
+    elif ready_partial:
+        lines.append(f"READY_PARTIAL: status=partial ({len(mm_items)} declared missing_material); other checks passed — preserve deliverables and report partial delivery with omissions listed (do NOT claim complete).")
+        for mi in mm_items[:6]:
+            lines.append(f"  MISSING_MATERIAL: {str(mi.get('about') or mi.get('source') or 'item')[:40]} — {str(mi.get('note') or mi.get('reason') or '')[:120]}")
+        nxt_msg = "visually inspect figure.png, verify omissions are disclosed in REPORT.md/result.json, then deliver final PARTIAL summary"
     else:
         lines.extend(_fmt_fail_line(fc, prefix="", max_obs=170) for fc in merged if fc.get("verdict") == "fail")
         lines.extend(f"UNMET: {ur[:180]}" for ur in unmet[:8])
-    print("\n".join(lines[:39] + [f"Elapsed: {el:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}"]))
-    return 0 if ready else 2
+        nxt_msg = "fix FAIL/UNMET items (missing relations/values in ledger.txt + build; geometry in refine) and re-run check"
+    print("\n".join(lines[:39] + [f"Elapsed: {el:.1f}s | Next: {nxt_msg}"]))
+    return 0 if (ready_complete or ready_partial) else 2
 
 
 def cmd_selftest(args: argparse.Namespace, t0: float) -> int:

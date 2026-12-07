@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-07)
+
+- Structured claim completeness & delivery-state consistency (`report.py`, `fig.py`, `SKILL.md`):
+  - **Structured SVG Claim Read-Back (`CP1`)**: verify directed transfers/chains, binary polarity/hedging relations (with alias, compartment containment, multi-hop path, and LOF double-negation equivalence), before->after numeric transitions, and required unit-bearing quantities directly against visible saved SVG `<text>` and `<g id="rel-*">` elements (excluding hidden SVG text, XML coordinates, un-rendered `edge.why`, and stale `edit.before`); write per-claim traceability to `work/claim_audit.json` and re-evaluate `CP1` live inside `fig.py check`.
+  - **Actionable Fix Routing**: point missing relations, reversed direction, or missing values directly to `work/ledger.txt` + `fig.py build` (incl. `refine` rollback hint), keeping ledger-SVG consistency, data-panel lock, and protected-ID checks intact.
+  - **Honest Terminal Signal (`fig.py check`, `SKILL.md`)**: emit `READY_TO_FINISH` (`rc=0`) only for `status=complete`; emit `READY_PARTIAL` (`rc=0`) listing declared `missing_material` omissions when `status=partial` with zero check failures; exit `2` on any check/contract/format failure.
+
 ## 0.5.0 (2026-12-07)
 
 - Monotonic visual refinement, Chromium DOM/XML geometry audit, and `v0.4.8` cliff fixes:

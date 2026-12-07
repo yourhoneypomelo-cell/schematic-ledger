@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None

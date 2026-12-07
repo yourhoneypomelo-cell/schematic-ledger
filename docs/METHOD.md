@@ -29,7 +29,7 @@ Relations use a strict 6-operator grammar (`->`, `-|`, `--`, `=>`, `..>`, `<->`)
 `figkit/layout.py` combines coarse grid hints (`at=row,col`) with deterministic publication layout and causal-rank auto-placement:
 - **Typography & sizing (`LY2`, `LY6`)**: word-safe wrapping, `qty=` slab scaling, `>= 5.0 pt` printed fonts (`>= 6.0 pt` for Cell/ACS presets), and relative-`dy` chemical/unit `<tspan>` sub/superscripts protecting gene/site IDs (`svgout.py`).
 - **Containers & routing (`LY1`, `LY3`-`LY5`, `LY7`-`LY10`)**: pastel-safe group borders rendered on top of headers, obstacle-avoiding orthogonal paths with `>= 22 pt` U-bracket standoff, coordinated top-entry header avoidance (`LY9`), `>= 11.5 pt` arrowhead lead-in (`LY10`), and `>= 0.5 pt` minimum strokes (`LY7`).
-- **Source-preserving edits & visual refinement (`VE1`-`VE5`, `VE2b`, `SV1`)**: locked-layout v1 -> v2 edits isolate changes to target elements; provided SVGs are patched byte-preservingly by XML span with XML `c14n` SHA-256 protected-subtree locks (`VE2b`) and pixel-diff bounding-box visuals (`difference.png`). Optional transactional `fig.py refine` decouples bespoke domain vector authoring from verification via offline Chromium `getScreenCTM()` `LY1`-`LY10` + port audit (`figkit/inspect_dom.py`), immutable data-panel `c14n` locks, `SV1` anti-hallucination, and automatic atomic rollback to `versions/v1_base.svg` on any regression.
+- **Source-preserving edits (`VE1`-`VE5`)**: locked-layout v1 -> v2 edits isolate changes to target elements; provided SVGs are patched byte-preservingly by XML span.
 
 ## Legend Mapping (图例映射)
 

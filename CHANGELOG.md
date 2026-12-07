@@ -1,44 +1,32 @@
 # Changelog
 
-## 0.4.6 (2026-12-07)
+## 0.4.7 (2026-12-07)
 
-- Data-chart depth, 2D multi-panel layout, and 3-route visual parity (`ledger.py`, `layout.py`, `svgout.py`, `data.py`, `patch.py`, `export.py`, `fig.py`, `SKILL.md`, `docs/GRAMMAR.md`) cleanly rebased on `v0.4.4`:
-  - **Charts & log axes (`data.py`, `ledger.py`, `patch.py`, `export.py`)**: adds `scale=log` (`10^k` superscript ticks, step-guarded minor decade ticks, positive-only guard, log-safe error clipping, sub-picomolar `1e-300` floor, log-aware `DT4`/`DT5`/`CP5` readback), `scatter` (grouped `color_by`, distinct shapes, duplicate-X `row_id` `CP5`, Liang-Barsky clipped `fit=ols` + `R^2` halo badge), and `hbar` (categorical-Y without `data-y-min/max`, wrapped/ellipsized category labels, signed & log X, horizontal error bars + `CP5` parity).
-  - **2D panels, reference lines & `map=fill` legend (`layout.py`, `svgout.py`, `data.py`, `fig.py`)**: adds `panels="a/(b|c)"` / `a|b` 2D layouts with locked Panel `a` on `v2_data_update` and `b|a` locked edits, explicit-only `map=fill` swatch legends with unique rect IDs, and top-z `hline`/`vline` dashed reference lines with white halo pills and zero-line deduplication, mirrored across Chromium, PyMuPDF, and matplotlib.
+- Scientific judgement accuracy, provenance traceability, and safe grouped-SVG text patching cleanly built on `v0.4.4` (`lexicon.json`, `evidence.py`, `layout.py`, `ledger.py`, `data.py`, `contract.py`, `measure.py`, `svgin.py`, `patch.py`, `fig.py`, `__init__.py`, `SKILL.md`, `templates/chart.ledger.txt`):
+  - **Judgement & provenance (`lexicon.json`, `evidence.py`, `layout.py`, `ledger.py`)**: fixes LOF double-negation on knockdown/inhibitor source nodes + adds `loss-of-function`, `dn-`, and `-/-` cues; moves `phosphorylat`/`dephosphorylat`/`cleav` to neutral modification + adds `neutral_relation`; adds boundary-safe `JD6` perturbation-target mismatch check (with Greek-name/Chinese/multi-target/agent-modifier guards); merges `edit` `@sources` into v2 elements across all edit actions.
+  - **Traceability, `DT6`, `WO1` & CLI hints (`data.py`, `contract.py`, `fig.py`, `measure.py`, `svgin.py`, `patch.py`)**: emits lossless per-mark `data_mark`/`error_bar` rows in `content_map.json` with `contract.py` Step 0.5 offload (preserving 100% 6-key checks & top-level `sources`), replaces all bare `"ok"` check stamps with measured counts, verifies visible-SVG `calc` presence (`DT6`), tracks workorder SHA-256 across stages (`WO1`), surfaces `raster_rebuild` declarations in `cmd_build`, appends inline `-> FIX:` hints on `FAILED_CHECKS`, and adds safe single-text `<g>` unwrap + `ED2` 0-ID guard in `patch.py`/`measure.py`.
+  - **Templates & neutral styles (`__init__.py`, `SKILL.md`, `templates/chart.ledger.txt`)**: adds 9 discipline-neutral `NODE_STYLES` and multi-panel `templates/chart.ledger.txt`.
 
 ## 0.4.4 (2026-12-07)
 
-- Brief/SVG-ID recall rescue, multi-panel data edits, live presets, same-source TIFF/EPS, and audit/doc consistency on `v0.4.3`:
-  - **Brief & inventory (`ingest.py`, `SKILL.md`)**: pins 100% of `required_edits` SVG IDs at Priority 0, caps `svg_inventory.json <= 28 KB`, expands `brief.md` task/Excel/evidence budgets (`<= 7,400 B` LF), adds `environment/resources.yaml` probe, and makes `source_pages/` crop checks conditional.
+- Brief/SVG-ID recall rescue, multi-panel data edits, live journal/palette presets, same-source TIFF/EPS, and audit/doc consistency on `v0.4.3`:
+  - **Brief & SVG inventory (`ingest.py`, `SKILL.md`)**: pins 100% of `required_edits` target SVG IDs at Priority 0, caps `svg_inventory.json <= 28 KB`, expands `brief.md` task/Excel/evidence budgets (`<= 7,400 B` LF), adds `environment/resources.yaml` probe, and makes `source_pages/` crop checks conditional.
   - **Data edits, `calc` & validation (`data.py`, `patch.py`, `fig.py`, `ledger.py`)**: scores all `bound_panels` in `resolve_data_edit_request` and verifies non-target panels in `DT5`/`CP5`; adds `pct_decrease`/`pp` to `calc`; validates `panel chart=` (`INVALID_CHART`).
   - **Live presets & visual/export parity (`__init__.py`, `presets/`, `layout.py`, `export.py`)**: hydrates `EDGE_STYLES`/`GROUP_PALETTE`/`DATA_PALETTE` and `journals.json` (uppercase panel labels for Cell/Science/ACS), softens raw `group color=`, aligns hairline axes/borderless markers/workflow accent bars across all 3 routes, and derives same-source `.tiff`/`.eps`.
   - **Contract, report & docs (`contract.py`, `report.py`, `selfcheck.py`, `docs/`, `README.md`)**: fixes `selfcheck_record.json` pointer, Chinese `CP4`/`CP6`, `data_cell_propagation_proof` `redrawn=False`, `rebuilt_from_raster` banner, unclipped `REPORT.md`, compact `docs/METHOD.md < 8 KB`, and 20-defect sync.
 
 ## 0.4.3 (2026-12-07)
 
-- Table-parsing, multi-cell/paired-SD edit, multi-PDF crop/2-col extraction, Chinese/RNAi evidence, and JSON-Schema hardening on `v0.4.2`:
-  - **Excel/CSV & multi-cell/SD (`data.py`, `fig.py`, `patch.py`)**: `<mergeCells>` headers, vertical block split, normalized `sheet=` + `DT4=fail`, CSV banners/`;`/GB18030, and multi-cell/paired-SD `edit_request`.
-  - **PDF crops, 2-col & CN/RNAi (`ingest.py`, `evidence.py`)**: Chinese `。！？` split, span-geometry subscript joining & 2-column reading order, bounded-DPI multi-PDF `source_pages/` crops (`brief.md <= 7,400 B` LF), case-sensitive `sh/si` RNAi, comma `ok=` tags, and Chinese `PR2` DP.
-  - **JSON-Schema & `SKILL.md` (`contract.py`, `SKILL.md`)**: strips duplicate `output/`, adds JSON-Schema coercion, tries compact JSON before trimming `content_map`, and clarifies `edit_request`/`attr`/`remove`/`ok=perturbation`/`xlabel`/`ylabel`.
+- Excel `<mergeCells>` multi-row headers, vertical block split, safe `sheet=` matching, CSV banner/delimiter/encoding handling, multi-cell & paired-SD `edit_request`, zero-space CN sentence split, 2-column PDF & subscript joining, bounded-DPI multi-PDF crops, word-boundary RNAi/CN `PR2` DP, JSON-Schema coercion, and `SKILL.md` cleanup.
 
 ## 0.4.2 (2026-12-07)
 
-- Surgical SVG patch, provided-SVG non-text DOM, numeric data-edit, and live-bug seal hardening on `v0.4.1`:
-  - **SVG patch & CSS/text (`patch.py`, `svgin.py`, `export.py`)**: `add tag=`/`xml=`, property-only `required_edits`, stale `textLength` strip, multiline `<tspan>`, composite `<g>` fill separation, protected-descendant refusal, `attr` shorthand, comment-safe span lookup, entity-safe CSS (`&quot;`), and `<tspan>/<circle>/<path>` `move` audit.
-  - **Non-text DOM & data robustness (`svgin.py`, `data.py`, `export.py`, `fig.py`, `layout.py`)**: `<marker>`/connectors/groups/shapes inventory, float-normalized keys (`1E-4`), scale-aware `DT5`/`CP5`, clamped error bars, all-negative `zero_y`, wrapped legends, `-28 deg` ticks, auto `log10` X, `cmd_check` unpack fix, and `edit relabel`.
+- Structured `add tag=`/`xml=`, property-only `required_edits`, stale `textLength` strip, composite `<g>` fill/protected-descendant guards, provided-SVG non-text DOM (`<marker>`/connectors/groups/shapes), float-normalized row keys (`1E-4`), `abs(ev)` error bars, all-negative `zero_y`, wrapped legends, and auto X-tick rotation.
 
-## 0.4.1 (2026-12-07)
+## 0.4.0 - 0.4.1 (2026-12-06)
 
-- Evidence-recall, multi-route fallback, and layout fixes on `v0.4.0`: bounded `brief.md <= 7,400 B` LF (`brief_full.md`), decimal/caption-safe sentence splitting, Playwright offline abort, matplotlib mathtext/unicode-minus/error-bars/negative-bars, PyMuPDF `<tspan>`/dash/marker preprocessors, `pdffonts` `CID TrueType` & `TJ` extraction, raw LF/CRLF patch bytes, group-coordinated `LY9`, full-schema `compliance_checks`, literal `\n` unescape, and `Ni(OH)2`/`Auδ+`.
+- Real-Linux 3-route visual, fallback, and SVG XML hardening on `v0.1.5`: matplotlib CJK font registration & parity, PyMuPDF `<tspan>`/dash/`<marker>` preprocessors & PDF font subsetting, `Liberation Sans` + CJK stack, bounded `brief.md <= 7,400 B` LF, Playwright offline route abort, group-coordinated `LY9`, and 20-defect Linux-safe `selfcheck`.
 
-## 0.4.0 (2026-12-06)
+## 0.1.0 - 0.1.5 (2026-12-03)
 
-- Real-Linux multi-route visual, fallback, and source SVG XML hardening on `v0.1.5`: Linux CJK matplotlib fonts + full data-panel parity, PyMuPDF Unicode sub/sup + dash/marker expansion + PDF font subsetting, `Liberation Sans` + CJK stack, unique `legend-swatch-*` IDs, CJK-adjacent chemical sub/sup, Chinese grammar legend, header-safe routing, CRLF-preserving patch, and 20-defect Linux-safe `selfcheck`.
-
-## 0.1.5 (2026-12-03)
-
-- Closed three reproduced final-verification loopholes (`RL7`/`JD1`-`JD6` saved-SVG read-back, exact row-key `DT5` + paired error-column `DT4` + error-bar read-back, and per-item `CP5` SVG edit audit), added `P12` node clearance (`LY1`), and embedded Core Verification Standard in `SKILL.md`.
-
-## 0.1.0 - 0.1.4 (2026-12-03)
-
-- Initial `schematic-ledger` release and early hardening: stratified PDF/XLSX/DOCX ingestion (`ingest.py`), multi-block Excel parser, `PR1`-`PR5` & `JD1`-`JD6` auditing, deterministic layered SVG writer, CSV/XLSX charts (`DT1`-`DT6`), byte-preserving SVG patcher (`VE1`-`VE5`), multi-route export ladder, contract-adaptive `result.json`, strict checks (`LG1`, `RL6`, `CP1`-`CP6`, `LY6`-`LY10`), and bundled verification suite.
+- Initial `schematic-ledger` release and early hardening: stratified PDF/XLSX/DOCX ingestion, multi-block Excel parser, `PR1`-`PR5` & `JD1`-`JD6` auditing, deterministic layered SVG writer, CSV/XLSX charts (`DT1`-`DT6`), byte-preserving SVG patcher (`VE1`-`VE5`), multi-route export ladder, contract-adaptive `result.json`, and `RL7`/`DT4`/`DT5`/`CP5` verification closure.

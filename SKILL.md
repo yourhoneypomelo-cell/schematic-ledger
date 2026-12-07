@@ -4,7 +4,7 @@ description: "Generate, edit, and verify editable_relationship_schematic, mechan
 ---
 # Schematic Ledger Skill
 
-Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows).
+Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` (and `before_after.png`) after `fig.py check` when available.
 
 ## Core Verification Standard
 
@@ -16,23 +16,23 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **Start with `fig.py scan`**, then read `/app/work/brief.md` (work order, Excel blocks, SVG IDs, ranked sentences; full dump `brief_full.md`, crops `source_pages/`). Run `fig.py find TERMS` for missing items.
 - **Verify tables first**: on multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
 - **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) so printed PDF keeps `>= 6.0 pt` font (`LY6`), 0 orphans (`LY8`), 0 header crossings (`LY9`), clean arrowheads (`LY10`).
-- **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/` beforehand; fix every `FAIL`/`UNMET`, run `fig.py check` (disk audit + `CT1`-`CT3` + 20-defect `selfcheck`), and list unmet items.
+- **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/`; fix every `FAIL`/`UNMET`, run `fig.py check` (disk audit + `CT1`-`CT3` + 20-defect `selfcheck`), and list unmet items.
 
 ## 5-Step Workflow
 1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (read `/input/task.md` if clipped).
-2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions (`source_pages/` crops only if unclear).
+2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions (`source_pages/` if unclear).
 3. **Author ONE complete file**: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations.
 4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
-5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) if an image tool exists and fix defects. Once verified, deliver immediately — do NOT write extra custom OCR or ad-hoc verification scripts.
+5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) when available and fix defects. Once verified, deliver immediately — do NOT write extra ad-hoc scripts.
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
-- `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] [panels="a/(b|c)"] font=Arial title="..." scale=none|proportional`
-- `group   <id> "Label" at=1-2,1-3 @<unit_id>`
-- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
+- `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] font=Arial title="..." scale=none|proportional`
+- `group   <id> "Label" [in=<pgid>] at=1-2,1-3 @<unit_id>`
+- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
 - `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
-- `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" [map=fill] legend="..."`
-- `panel   b chart=bar|hbar|line|scatter data=<id> x=<col> y="<c1[,c2]>" [err=<err_col>] [scale=log] [fit=ols] [color_by=<c>] [hline="y:L"] [vline="x:L"] [xlabel="..."] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
+- `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" map=fill legend="..."`
+- `panel   b chart=bar|line data=<id> x=<col> y="<c1[,c2]>" [err=<err_col>] [xlabel="..."] [ylabel="..."] unit="<u>" title="..." @B:r1-rN`
 - `calc    <id> op=diff|ratio|fold|pct_change|pct_decrease|pp a=<B:r1.col|num> b=<B:r2.col|num> value=<num> @<s1>,<s2>`
 - `caption "Text ... Schematic, not to scale." @<unit_id>`
 - `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
@@ -58,4 +58,4 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - Budget: `<420 s`: fix warnings if needed; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check` now.
 
 ## On-Demand Docs (Read ONLY When Troubleshooting)
-- `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md`
+- `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md` | `templates/chart.ledger.txt`

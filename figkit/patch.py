@@ -451,6 +451,55 @@ def _verify_outside_spans_identical(orig: str, patched: str, edit_records: list[
     return True
 
 
+def _find_inner_text_spans(frag: str) -> list[tuple[int, int]]:
+    """Comment-aware scan inside a <g> fragment returning paired <text ...>...</text> spans (skipping self-closing)."""
+    spans: list[tuple[int, int]] = []
+    n = len(frag)
+    i = 0
+    while i < n:
+        if frag.startswith("<!--", i):
+            c_end = frag.find("-->", i + 4)
+            i = (c_end + 3) if c_end >= 0 else n
+            continue
+        m_open = re.match(r"<(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>", frag[i:], flags=re.S | re.I)
+        if m_open:
+            open_tok = m_open.group(0)
+            if open_tok.rstrip().endswith("/>"):
+                i += len(open_tok)
+                continue
+            t_start = i
+            j = i + len(open_tok)
+            depth = 1
+            while j < n and depth > 0:
+                m_next = re.search(
+                    r"<!--.*?-->|<(/?)(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>",
+                    frag[j:],
+                    flags=re.S | re.I,
+                )
+                if not m_next:
+                    j = n
+                    break
+                tok = m_next.group(0)
+                if tok.startswith("<!--"):
+                    j += m_next.end()
+                    continue
+                if m_next.group(1) == "/":
+                    depth -= 1
+                    j += m_next.end()
+                elif tok.rstrip().endswith("/>"):
+                    j += m_next.end()
+                else:
+                    depth += 1
+                    j += m_next.end()
+            if depth == 0:
+                spans.append((t_start, j))
+            i = j
+            continue
+        nxt_lt = frag.find("<", i + 1)
+        i = nxt_lt if nxt_lt >= 0 else n
+    return spans
+
+
 def apply_svg_patch(
     svg_path: Path,
     ops: list[PatchOp],
@@ -606,6 +655,53 @@ def apply_svg_patch(
                 "sources": op.sources,
             })
             continue
+
+        # Single-text <g> unwrap (e.g. Matplotlib <g id="text_1"><text>...</text></g> or composite <g> with sibling shapes):
+        # narrow target span to the sole inner <text> BEFORE prot_desc check so protected sibling shapes stay untouched!
+        if op.op == "set" and _tname.split(":")[-1].lower() == "g":
+            raw_g = current[start:end]
+            inner_texts = _find_inner_text_spans(raw_g)
+            if len(inner_texts) == 0:
+                refused.append({
+                    "line_no": op.line_no, "op": "set", "id": op.target_id,
+                    "reason": f"no_text_in_group: <g id='{op.target_id}'> contains no editable <text> element",
+                    "sources": op.sources,
+                })
+                continue
+            if len(inner_texts) > 1:
+                refused.append({
+                    "line_no": op.line_no, "op": "set", "id": op.target_id,
+                    "reason": (
+                        f"ambiguous_multi_text_group: <g id='{op.target_id}'> contains {len(inner_texts)} "
+                        "<text> elements; target a specific <text> id"
+                    ),
+                    "sources": op.sources,
+                })
+                continue
+            ts_rel, te_rel = inner_texts[0]
+            inner_start = start + ts_rel
+            inner_end = start + te_rel
+            inner_open_gt = current.find(">", inner_start, inner_end)
+            start = inner_start
+            end = inner_end
+            open_end = (inner_open_gt + 1) if inner_open_gt >= 0 else inner_start
+            inner_prot = _find_protected_ancestor(current, start, end)
+            if inner_prot is not None:
+                refused.append({
+                    "line_no": op.line_no, "op": op.op, "id": op.target_id,
+                    "reason": f"protected_id: '{op.target_id}' targets protected text/ancestor '{inner_prot}'",
+                    "sources": op.sources,
+                })
+                continue
+            m_inner_id = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', current[start:open_end])
+            if m_inner_id and m_inner_id.group(1) in protected:
+                refused.append({
+                    "line_no": op.line_no, "op": op.op, "id": op.target_id,
+                    "reason": f"protected_id: '{op.target_id}' inner <text id='{m_inner_id.group(1)}'> is protected",
+                    "sources": op.sources,
+                })
+                continue
+
         prefix = current[:start]
         frag = current[start:end]
         suffix = current[end:]
@@ -803,7 +899,7 @@ def apply_svg_patch(
         {
             "id": "VE2", "target": "protected element IDs byte-identical to original",
             "method": "span_byte_comparison", "expected": "0 protected IDs modified",
-            "observed": "ok" if not prot_violations else f"modified={prot_violations}",
+            "observed": f"{len(protected)} protected ID(s) byte-identical" if not prot_violations else f"modified={prot_violations}",
             "verdict": "pass" if not prot_violations else "fail",
         },
         {
@@ -1270,17 +1366,15 @@ def verify_workorder_edits_on_svg(
         if has_panels or er_mode == "data_cell_propagation_proof":
             # Verify data edit directly on saved v2_data_update.svg (or figure.svg) against source table & workorder!
             from .data import (
-                _extract_error_bar_maps,
-                _extract_geometry_maps,
-                _extract_sheet_arg,
-                _num_keys_equal,
-                _parse_float,
-                _resolve_col_selector,
-                _val_tol,
-                BoundPanel,
+                extract_error_bar_endpoints,
+                extract_geometry_values,
                 load_table,
                 resolve_data_edit_request,
                 resolve_data_path,
+                _extract_sheet_arg,
+                _parse_float,
+                _resolve_col_selector,
+                BoundPanel,
             )
             from .layout import layout_figure
 
@@ -1332,15 +1426,10 @@ def verify_workorder_edits_on_svg(
                             ltr = bp0.panel.letter
                             v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
                             v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
-                            g1_k, g1_r, _ = _extract_geometry_maps(v1_svg_t, panel_letter=None)
-                            g2_k, g2_r, _ = _extract_geometry_maps(v2_svg_t, panel_letter=None)
-                            e1_k, e1_r = _extract_error_bar_maps(v1_svg_t, panel_letter=None)
-                            e2_k, e2_r = _extract_error_bar_maps(v2_svg_t, panel_letter=None)
-                            use_by_row = bool(g1_r and g2_r)
-                            g1 = g1_r if use_by_row else g1_k
-                            g2 = g2_r if use_by_row else g2_k
-                            e1 = e1_r if use_by_row else e1_k
-                            e2 = e2_r if use_by_row else e2_k
+                            g1 = extract_geometry_values(v1_svg_t, panel_letter=None)
+                            g2 = extract_geometry_values(v2_svg_t, panel_letter=None)
+                            e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=None)
+                            e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=None)
                             # Case-insensitive fallback if saved SVG used uppercase/lowercase panel letter from preset
                             live_ltrs = {k[0] for k in g2.keys()} | {k[0] for k in g1.keys()}
                             if ltr not in live_ltrs:
@@ -1348,66 +1437,33 @@ def verify_workorder_edits_on_svg(
                                 if ci_ltr:
                                     ltr = ci_ltr
 
-                            def _panel_axis_info(svg_t: str, p_ltr: str) -> tuple[float, float, bool]:
-                                m_tag = re.search(rf'<g\b[^>]*\bid="panel-{re.escape(p_ltr)}"[^>]*>', svg_t, re.I)
-                                if not m_tag:
-                                    return 0.0, 1.0, False
-                                tag_s = m_tag.group(0)
-                                m_ch = re.search(r'\bdata-chart="([^"]+)"', tag_s, re.I)
-                                is_hbar_p = bool(m_ch and m_ch.group(1).strip().lower() == "hbar")
-                                ax_p = "x" if is_hbar_p else "y"
-                                m_lo = re.search(rf'\bdata-{ax_p}-min="([^"]+)"', tag_s, re.I)
-                                m_hi = re.search(rf'\bdata-{ax_p}-max="([^"]+)"', tag_s, re.I)
-                                m_sc = re.search(rf'\bdata-{ax_p}-scale="([^"]+)"', tag_s, re.I)
-                                is_log_p = bool(m_sc and m_sc.group(1).strip().lower() == "log")
-                                if m_lo and m_hi:
+                            def _panel_y_bounds(svg_t: str, p_ltr: str) -> tuple[float, float]:
+                                m_p = re.search(
+                                    rf'id="panel-{re.escape(p_ltr)}"[^>]*data-y-min="([^"]+)"[^>]*data-y-max="([^"]+)"',
+                                    svg_t,
+                                    re.I,
+                                )
+                                if m_p:
                                     try:
-                                        return float(m_lo.group(1)), float(m_hi.group(1)), is_log_p
+                                        return float(m_p.group(1)), float(m_p.group(2))
                                     except ValueError:
                                         pass
-                                return 0.0, 1.0, is_log_p
+                                return 0.0, 1.0
 
-                            y1_lo, y1_hi, log1_t = _panel_axis_info(v1_svg_t, ltr)
-                            y2_lo, y2_hi, log2_t = _panel_axis_info(v2_svg_t, ltr)
-                            is_log_t = bool(log1_t or log2_t)
-                            span_lo_t = min(y1_lo, y2_lo)
-                            span_hi_t = max(y1_hi, y2_hi)
-                            panel_axis_meta: dict[str, tuple[float, float, bool]] = {}
+                            y1_lo, y1_hi = _panel_y_bounds(v1_svg_t, ltr)
+                            y2_lo, y2_hi = _panel_y_bounds(v2_svg_t, ltr)
+                            y_span_max = max(abs(y1_hi - y1_lo), abs(y2_hi - y2_lo), 1.0)
+                            target_tol = max(0.05, 0.01 * y_span_max)
+                            drift_tol = max(0.04, 0.005 * y_span_max)
+                            panel_drift_tols: dict[str, float] = {}
                             for pl in (live_ltrs or {bp_i.panel.letter for bp_i in bps}):
-                                a1, b1, lg1 = _panel_axis_info(v1_svg_t, pl)
-                                a2, b2, lg2 = _panel_axis_info(v2_svg_t, pl)
-                                panel_axis_meta[pl] = (min(a1, a2), max(b1, b2), bool(lg1 or lg2))
-
-                            x_col_bp = _resolve_col_selector(
-                                bp0.panel.spec.x or bp0.data_spec.key or (bp0.table.columns[0] if bp0.table.columns else ""),
-                                bp0.table,
-                            )
-
-                            def _resolve_row_id(rk_val: str, cn_val: str, old_v_hint: Any = None) -> Optional[str]:
-                                cands: list[tuple[int, dict[str, str]]] = []
-                                for idx_r, row in enumerate(bp0.table.rows):
-                                    if row.get(x_col_bp, "").strip() == rk_val.strip():
-                                        cands.append((idx_r, row))
-                                if not cands:
-                                    for idx_r, row in enumerate(bp0.table.rows):
-                                        if _num_keys_equal(row.get(x_col_bp, ""), rk_val):
-                                            cands.append((idx_r, row))
-                                if not cands:
-                                    return None
-                                if len(cands) > 1 and old_v_hint is not None:
-                                    oh = _parse_float(str(old_v_hint))
-                                    if oh is not None:
-                                        for idx_r, row in cands:
-                                            rv_c = _parse_float(row.get(cn_val, ""))
-                                            if rv_c is not None and abs(rv_c - oh) <= max(1e-6, 1e-4 * abs(oh)):
-                                                return f"r{row.get('_row_idx', str(idx_r + 1))}"
-                                idx_r, row = cands[0]
-                                return f"r{row.get('_row_idx', str(idx_r + 1))}"
+                                a1, b1 = _panel_y_bounds(v1_svg_t, pl)
+                                a2, b2 = _panel_y_bounds(v2_svg_t, pl)
+                                panel_drift_tols[pl] = max(0.04, 0.005 * max(abs(b1 - a1), abs(b2 - a2), 1.0))
 
                             edits_chk = res_er.get("edits") or [{
                                 "row_key": res_er["row_key"],
                                 "col_name": res_er.get("col_name"),
-                                "old_value": res_er.get("old_value"),
                                 "new_value": res_er.get("new_value"),
                                 "new_error": res_er.get("new_error"),
                             }]
@@ -1417,18 +1473,11 @@ def verify_workorder_edits_on_svg(
                                 cn = str(ed_it.get("col_name") or res_er.get("col_name") or "")
                                 nv = ed_it.get("new_value")
                                 ne = ed_it.get("new_error")
-                                if use_by_row:
-                                    rid = _resolve_row_id(rk, cn, ed_it.get("old_value"))
-                                    tk = (ltr, rid, cn) if rid else (ltr, rk, cn)
-                                else:
-                                    tk = (ltr, rk, cn)
+                                tk = (ltr, rk, cn)
                                 target_ks.add(tk)
                                 v2_obs = g2.get(tk)
-                                if nv is not None:
-                                    nv_f = float(nv)
-                                    t_tol = _val_tol(nv_f, span_lo_t, span_hi_t, is_log_t, base_rel=0.01, floor_lin=0.05)
-                                    if v2_obs is None or abs(v2_obs - nv_f) > t_tol:
-                                        unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2_obs}")
+                                if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > target_tol):
+                                    unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2_obs}")
                                 if ne is not None:
                                     ne_abs = abs(float(ne))
                                     ep2 = e2.get(tk)
@@ -1442,28 +1491,22 @@ def verify_workorder_edits_on_svg(
                                         if center_v is not None:
                                             exp_hi = min(y2_hi, center_v + ne_abs)
                                             exp_lo = max(y2_lo, center_v - ne_abs)
-                                            tol_hi = _val_tol(exp_hi, span_lo_t, span_hi_t, is_log_t, base_rel=0.01, floor_lin=0.05)
-                                            tol_lo = _val_tol(exp_lo, span_lo_t, span_hi_t, is_log_t, base_rel=0.01, floor_lin=0.05)
-                                            if ep2 is None or abs(ep2[0] - exp_hi) > tol_hi or abs(ep2[1] - exp_lo) > tol_lo:
+                                            if ep2 is None or abs(ep2[0] - exp_hi) > target_tol or abs(ep2[1] - exp_lo) > target_tol:
                                                 unmet.append(
                                                     f"data edit {rk}.{cn} error-bar: expected ({exp_lo:.3f},{exp_hi:.3f}) in v2_data_update.svg, observed {ep2}"
                                                 )
                             for ok_k, ov1 in g1.items():
                                 if ok_k in target_ks:
                                     continue
-                                p_lo, p_hi, p_log = panel_axis_meta.get(ok_k[0], (span_lo_t, span_hi_t, is_log_t))
-                                d_tol = _val_tol(ov1, p_lo, p_hi, p_log, base_rel=0.005, floor_lin=0.04)
+                                d_tol = panel_drift_tols.get(ok_k[0], drift_tol)
                                 ov2 = g2.get(ok_k)
                                 if ov2 is None or abs(ov2 - ov1) > d_tol:
                                     unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({ov1:.2f} -> {ov2})")
                                 if ok_k in e1:
                                     if ok_k not in e2:
                                         unmet.append(f"data edit non-target error-bar {ok_k[1]} disappeared")
-                                    else:
-                                        d_tol_hi = _val_tol(e1[ok_k][0], p_lo, p_hi, p_log, base_rel=0.005, floor_lin=0.04)
-                                        d_tol_lo = _val_tol(e1[ok_k][1], p_lo, p_hi, p_log, base_rel=0.005, floor_lin=0.04)
-                                        if abs(e2[ok_k][0] - e1[ok_k][0]) > d_tol_hi or abs(e2[ok_k][1] - e1[ok_k][1]) > d_tol_lo:
-                                            unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
+                                    elif abs(e2[ok_k][0] - e1[ok_k][0]) > d_tol or abs(e2[ok_k][1] - e1[ok_k][1]) > d_tol:
+                                        unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
                     except Exception as exc:
                         unmet.append(f"data edit_request verification error: {exc}")
         if do_schematic_er:

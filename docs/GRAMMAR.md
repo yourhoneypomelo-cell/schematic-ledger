@@ -41,11 +41,3 @@ Node `type=` controls shape and subtle role tinting without relying solely on hu
 1. **Single-panel schematic**: compact visual grammar legend box below the schematic, above the caption, listing only operators actually present in the figure.
 2. **Multi-panel figure (schematic Panel `a` + data Panel `b`)**: the schematic visual grammar legend sits inside Panel `a` directly below the schematic and above Panel `b`. Data Panel `b` carries its own data-bound category legend (when distinct categories map to colors) and tight Y-axis title/unit labels.
 3. **Scale disclosure**: `scale=none` appends `"Schematic, not to scale."` to the caption; `scale=proportional` appends `"Proportional layer heights (clamped for label legibility)."`
-
-## Data Chart & Multi-Panel Rules
-
-- **Chart types (`chart=`)**: `bar`, `hbar` (horizontal bar), `line`, and `scatter` (with optional `fit=ols` Liang-Barsky clipped trendline + `R^2` halo badge and `color_by=<col>` grouped shapes). All numeric coordinates and error-bar endpoints are audited geometrically (`DT1`-`DT5`) across all panels.
-- **Logarithmic scale (`scale=log`)**: renders clean base-10 superscript ticks (`10^k`) and minor decade ticks across Chromium, PyMuPDF, and matplotlib, clips lower error bars safely to the plot floor when `y - err <= 0`, and fails `DT4` explicitly if no positive values exist.
-- **Explicit fill legend (`[map=fill]`)**: schematic nodes are recolored from a data table and a swatch legend (`legend-swatch-rect-*`) is attached inside Panel `a` ONLY when `map=fill` is explicitly declared on the `data` line.
-- **Reference lines (`hline="y:Label"`, `vline="x:Label"`)**: rendered strictly above data marks with opaque white halo pills (and reserved top headroom on `hbar`), automatically deduplicating coincident `y=0` / `x=0` baselines and nearby gridlines.
-- **2D multi-panel layout (`panels="a/(b|c)"`, `panels="a|b"`)**: `/` splits rows and `|` splits weighted columns (`a:3|b:2`); panel letters follow the active journal preset (`A/B/C` vs `a/b/c`), and `v2_data_update` keeps Panel `a` and non-target panels locked.

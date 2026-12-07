@@ -670,7 +670,7 @@ def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict
         "valid": True,
         "live_text_count": live_text,
         "total_ids": len(ids_seen),
-        "unique_ids": len(dup_ids) == 0 and len(ids_seen) > 0,
+        "unique_ids": len(dup_ids) == 0 and (len(ids_seen) > 0 or not require_standard_layers),
         "duplicate_ids": dup_ids,
         "layers": top_layers,
         "group_count": group_count,
@@ -881,8 +881,11 @@ def build_compliance_checks(
         checks.append({
             "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
             "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
-            "observed": "ok" if ex2_ok else (
-                "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+            "observed": (
+                f"non-blank ({png_info.get('total_ink_samples', 0)} ink samples), "
+                f"{len(png_info.get('label_ink') or {})} label box(es) inked"
+                if ex2_ok
+                else ("blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}")
             ),
             "verdict": "pass" if ex2_ok else "fail",
         })

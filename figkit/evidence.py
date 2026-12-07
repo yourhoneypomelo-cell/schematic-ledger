@@ -584,6 +584,226 @@ def _find_rnai_matches(text_norm: str, text_raw: Optional[str] = None) -> list[t
     return out
 
 
+_LOSS_PERT_NODE_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:loss[- ]of[- ]function|lof|deplet\w*|knockout|knock-?out|knockdown|knock-?down|"
+    r"dko|tko|ko|kd|deletion|deleted|inhibit(?:or|ion)|antagonist|blocker|deficien\w*|silenc\w*|"
+    r"ablat\w*|blockade|loss\s+of|shrna|sirna|crispr\w*|null|dominant[- ]negative)(?![a-z0-9])|"
+    r"(?<![a-z0-9])dn-|(?:-/-|−/−)(?![a-z0-9])|敲除|敲低|缺失|抑制剂|阻断剂|失活|耗竭)",
+    re.I,
+)
+_INTRINSIC_WT_ACTION_RE = re.compile(
+    r"(?:scaveng|detoxif|neutraliz|sanitiz|cleav|consum|catalyz|sequester|buffer|"
+    r"清除|淬灭|中和|解毒)",
+    re.I,
+)
+_DIRECT_MECH_VERB_RE = re.compile(
+    r"(?:phosphorylat|dephosphorylat|ubiquitinat|acetylat|methylat|demethylat|sumoylat|glycosylat|"
+    r"cleav|bind|bound|interact|associat|complex|recruit|translocat|transport|catalyz|convert|oxidiz|"
+    r"scaveng|detoxif|neutraliz|sequester|磷酸化|去磷酸化|泛素化|乙酰化|甲基化|去甲基化|结合|互作|催化|清除)",
+    re.I,
+)
+_STRONG_GENETIC_LOF_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:loss[- ]of[- ]function|knockout|knock-?out|knockdown|knock-?down|"
+    r"deletion|deleted|deficiency|deficient|depletion|depleted|ablation|ablated|dko|tko|crispr\w*|"
+    r"shrna|sirna|genetic\s+deletion|genetic\s+silencing|gene\s+silencing|null|loss\s+of)(?![a-z0-9])|"
+    r"(?:-/-|−/−)(?![a-z0-9])|敲除|敲低|缺失|耗竭|基因沉默|失活突变)",
+    re.I,
+)
+_PERT_TARGET_STOP = {
+    "the", "a", "an", "this", "that", "these", "those", "its", "their", "our", "both",
+    "gene", "genes", "protein", "proteins", "cell", "cells", "mice", "mouse", "murine", "human",
+    "genetic", "pharmacological", "functional", "specific", "selective", "complete",
+    "partial", "total", "dual", "double", "triple", "chronic", "acute", "sustained",
+    "transient", "induced", "mediated", "driven", "dependent", "regulated", "endogenous",
+    "cellular", "nuclear", "mitochondrial", "cytosolic", "tumor", "cancer", "tissue",
+    "expression", "activity", "function", "signaling", "pathway", "levels", "level",
+    "conditional", "inducible", "constitutive", "catalytic", "enzymatic", "systemic", "global",
+    "hepatic", "renal", "cardiac", "neural", "neuronal", "myeloid", "endothelial", "epithelial",
+    "mutant", "wild-type", "wt", "of", "in", "by", "to", "on", "at", "for", "with", "from", "no", "or", "and",
+}
+_AGENT_MODIFIER_SUFFIXES = ("-mediated", "-induced", "-driven", "-dependent", "-regulated")
+_CN_CLAUSE_TAIL_RE = re.compile(
+    r"(?:导致|促进|抑制|引起|引发|促使|使|后|可|能|显著|明显|增强|降低|升高|减少|增加|阻断|改善|加重|诱导|削弱|上调|下调|产生|的).*$"
+)
+_CN_CLAUSE_HEAD_RE = re.compile(r"^(?:在|对|通过|经|由|使|令|将|把|由于|因|当|若|且|并|和|与|及|的)+")
+_DN_PROCESS_RE = re.compile(
+    r"\b(?:degrad\w*|ubiquitin\w*|proteasom\w*|cleav\w*|decay|inactivat\w*|repression|"
+    r"apoptos\w*|cell\s+death|senesc\w*|exhaust\w*|ferroptos\w*)\b",
+    re.I,
+)
+_REDOX_METRIC_RE = re.compile(
+    r"\b(?:overpotential|barrier|resistance|impedance|efficiency|loss|cost|level|levels|"
+    r"concentration|production|yield|accumulation|damage|stress|toxicity)\b",
+    re.I,
+)
+
+
+def _norm_greek(s: str) -> str:
+    t = s.lower()
+    t = re.sub(r"(?:alpha|α)", "a", t)
+    t = re.sub(r"(?:beta|β)", "b", t)
+    t = re.sub(r"(?:gamma|γ)", "g", t)
+    t = re.sub(r"(?:delta|δ)", "d", t)
+    t = re.sub(r"(?:kappa|κ)", "k", t)
+    t = re.sub(r"(?:μ|(?<![a-z])mu(?![a-z]))", "u", t)
+    return t
+
+
+def _src_node_is_drug_inhibitor(src_node: Optional[NodeSpec], cited_norm: str = "") -> bool:
+    """True when the source node itself is explicitly a pharmacological drug/inhibitor (not its WT target)."""
+    if src_node is None:
+        return False
+    nt = (src_node.ntype or "").strip().lower()
+    if nt in ("drug", "inhibitor"):
+        return True
+    if cited_norm:
+        src_ents = _extract_label_entities(src_node.label, src_node.aka)[:2]
+        for tok in src_ents:
+            if len(tok) < 3:
+                continue
+            pat_eq = (
+                rf"(?<![a-z0-9]){re.escape(tok)}"
+                rf"(?:\s*,\s*(?:an?\s+)?|\s+is\s+an?\s+|\s*\(\s*(?:an?\s+)?)(?:[a-z0-9-]+\s+){{0,3}}"
+                rf"(?:inhibitor|antagonist|blocker)(?![a-z0-9])"
+            )
+            pat_pre = rf"\b(?:inhibitor|antagonist|blocker)\s+{re.escape(tok)}(?![a-z0-9])"
+            if re.search(pat_eq, cited_norm) or re.search(pat_pre, cited_norm):
+                return True
+    return False
+
+
+def _src_node_is_loss_perturbation(src_node: Optional[NodeSpec], cited_norm: str = "") -> bool:
+    """True when the source node itself represents a LOF perturbation, RNAi, or pharmacological inhibitor."""
+    if src_node is None:
+        return False
+    if _src_node_is_drug_inhibitor(src_node, cited_norm):
+        return True
+    combined_raw = f"{src_node.label} {src_node.aka}".strip()
+    combined_norm = normalize_text(combined_raw)
+    if _LOSS_PERT_NODE_RE.search(combined_norm) or _find_rnai_matches(combined_norm, combined_raw):
+        return True
+    return False
+
+
+def _extract_perturbed_targets(sentence_norm: str, sentence_raw: Optional[str] = None) -> list[str]:
+    """Extract explicitly perturbed entity tokens from a cited sentence (with agent-modifier anti-FP guard)."""
+    targets: list[str] = []
+
+    def _add(tok: str) -> None:
+        t = tok.strip(".,;:()[]{}\"' \t\n").lower()
+        if not t or len(t) < 2 or t in _PERT_TARGET_STOP:
+            return
+        if any(t.endswith(suf) for suf in _AGENT_MODIFIER_SUFFIXES):
+            return
+        if t.isdigit():
+            return
+        if t not in targets:
+            targets.append(t)
+
+    _mod_adj = (
+        r"(?:(?:conditional|inducible|constitutive|catalytic|enzymatic|hepatic|renal|cardiac|"
+        r"neural|neuronal|myeloid|endothelial|epithelial|murine|mouse|human|systemic|global|"
+        r"specific|selective|endogenous|nuclear|cytosolic|mitochondrial|tumor|cancer|genetic|"
+        r"pharmacological|functional|mutant|wild-?type|wt)\s+){0,2}"
+    )
+    _post_cues = (
+        r"(?:loss|loss-of-function|deletion|knockout|knock-?out|knockdown|knock-?down|"
+        r"depletion|ablation|deficiency|inactivation|absence|silencing|inhibition|blockade|overexpression)"
+    )
+    # 1a. Nested property: "loss of catalytic activity of PHF2 [and X]"
+    for m in re.finditer(
+        rf"(?<![a-z0-9]){_post_cues}\s+of\s+(?:the\s+)?(?:[a-z]+\s+){{0,2}}"
+        rf"(?:activity|expression|function|levels?|signaling)\s+of\s+(?:the\s+)?{_mod_adj}"
+        r"([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,28})(?:\s+(?:and|or)\s+([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,28}))?(?![a-z0-9])",
+        sentence_norm,
+    ):
+        _add(m.group(1))
+        if m.group(2):
+            _add(m.group(2))
+
+    # 1b. Post-nominal: "loss/deletion/knockout/... of [modifier] X [and Y]"
+    for m in re.finditer(
+        rf"(?<![a-z0-9]){_post_cues}\s+of\s+(?:the\s+)?{_mod_adj}"
+        r"([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,28})(?:\s+(?:and|or)\s+([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,28}))?(?![a-z0-9])",
+        sentence_norm,
+    ):
+        _add(m.group(1))
+        if m.group(2):
+            _add(m.group(2))
+
+    # 2. Pre-nominal: "X knockout / knockdown / deletion / deficiency / mutation / overexpression"
+    for m in re.finditer(
+        r"(?<![a-z0-9])([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,28})\s+"
+        r"(?:ko|kd|dko|tko|knockout|knock-?out|knockdown|knock-?down|deletion|deleted|deficiency|"
+        r"deficient|depletion|depleted|ablation|ablated|silencing|silenced|inactivation|null|"
+        r"mutant|mutation|loss-of-function|overexpression|overexpressed|inhibitor|antagonist|blocker)(?![a-z0-9])",
+        sentence_norm,
+    ):
+        _add(m.group(1))
+
+    # 3. Hyphenated pre-nominal: "X-KO / X-KD / X-null / X-deficient / X-S655A / X-/-"
+    for m in re.finditer(
+        r"(?<![a-z0-9])([a-z0-9α-ωμ][a-z0-9α-ωμ_-]{1,24})(?:-(?:ko|kd|dko|tko|null|deficient|depleted|deleted|"
+        r"knockout|knockdown|mutant|s\d+[a-z])|(?:-/-|−/−))(?![a-z0-9])",
+        sentence_norm,
+    ):
+        _add(m.group(1))
+
+    # 4. RNAi shorthands & dominant-negative prefixes: sh<Gene> / si<Gene> / dn-<Gene>
+    for _pos, _full, stem in _find_rnai_matches(sentence_norm, sentence_raw):
+        _add(stem)
+    for m in re.finditer(r"(?<![a-z0-9])dn-([a-z0-9α-ωμ][a-z0-9α-ωμ_-]{1,24})(?![a-z0-9])", sentence_norm):
+        _add(m.group(1))
+        _add(f"dn-{m.group(1)}")
+
+    # 5. Passive perturbation: "X was/were depleted/knocked out/deleted/silenced"
+    for m in re.finditer(
+        r"(?<![a-z0-9])([a-z0-9α-ωμ][a-z0-9α-ωμ_/-]{1,24})\s+(?:was|were|is|are)\s+"
+        r"(?:depleted|deleted|knocked\s+out|knocked\s+down|ablated|silenced|inactivated|overexpressed)(?![a-z0-9])",
+        sentence_norm,
+    ):
+        _add(m.group(1))
+
+    # 6. Chinese pre/post-nominal perturbation (with clause-boundary clipping so outcomes aren't captured)
+    for m in re.finditer(r"(?:敲除|敲低|缺失|耗竭|沉默|失活|过表达)\s*([a-z0-9α-ωμ\u4e00-\u9fff_-]{2,16})", sentence_norm):
+        cand_cn = _CN_CLAUSE_TAIL_RE.sub("", m.group(1)).strip()
+        if cand_cn:
+            _add(cand_cn)
+    for m in re.finditer(r"([a-z0-9α-ωμ\u4e00-\u9fff_-]{2,16})\s*(?:敲除|敲低|缺失|耗竭|基因沉默|失活|过表达)", sentence_norm):
+        cand_cn = _CN_CLAUSE_HEAD_RE.sub("", m.group(1)).strip()
+        if cand_cn:
+            _add(cand_cn)
+
+    return targets
+
+
+def _entity_matches_perturbed(src_id: str, src_ents: list[str], perturbed_targets: list[str]) -> bool:
+    """Return True if the edge source entity matches any extracted perturbed target (boundary-safe)."""
+    if not perturbed_targets:
+        return True
+    cands = [_norm_greek(t) for t in src_ents if t]
+    sid_clean = _norm_greek(re.sub(r"^(?:n_|node_)", "", src_id or "", flags=re.I))
+    if len(sid_clean) >= 2 and sid_clean not in cands:
+        cands.append(sid_clean)
+    pts = [_norm_greek(p) for p in perturbed_targets if p]
+    for c in cands:
+        c_alnum = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", c)
+        for p in pts:
+            if c == p:
+                return True
+            p_alnum = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", p)
+            if len(c_alnum) >= 2 and c_alnum == p_alnum:
+                return True
+            short, long_s = (c, p) if len(c) <= len(p) else (p, c)
+            if len(short) >= 3:
+                if short.isascii():
+                    if re.search(rf"(?<![a-z0-9]){re.escape(short)}(?![a-z0-9])", long_s):
+                        return True
+                elif short in long_s:
+                    return True
+    return False
+
+
 def _detect_perturbation_kind(
     sentence_norm: str,
     lexicon: dict[str, Any],
@@ -610,6 +830,8 @@ def _detect_perturbation_kind(
             return None
         if cue_norm == "crispr":
             hits = [m.start() for m in re.finditer(r"(?<![a-z0-9])crispr(?:i|[- /]?cas9)?(?![a-z0-9])", sentence_norm)]
+        elif cue_norm in ("-/-", "−/−"):
+            hits = [m.start() for m in re.finditer(r"(?:-/-|−/−)(?![a-z0-9])", sentence_norm)]
         elif cue_norm.isascii():
             # Word-boundary guarded match (trailing '-' prefixes require start boundary; singular nouns allow plural 's')
             if cue_norm.endswith("-"):
@@ -1108,8 +1330,24 @@ def audit_ledger_evidence(
                 jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
-        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with perturbation loss reversal!)
-        pert_kind = _detect_perturbation_kind(cited_norm, lex, src_node=nmap.get(e.src), sentence_raw=cited_raw)
+        # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF double-negation & neutral modification guards!)
+        src_node_obj = nmap.get(e.src)
+        dst_node_obj = nmap.get(e.dst)
+        src_is_drug_inh = _src_node_is_drug_inhibitor(src_node_obj, cited_norm)
+        src_is_loss_node = _src_node_is_loss_perturbation(src_node_obj, cited_norm)
+        pert_kind_text = _detect_perturbation_kind(cited_norm, lex, src_node=src_node_obj, sentence_raw=cited_raw)
+        if e.basis == "perturbation" and pert_kind_text is None:
+            pert_kind_text = _detect_perturbation_kind(cited_norm, lex, src_node=None, sentence_raw=cited_raw)
+        expanded_pert_kind = pert_kind_text
+        if e.basis == "perturbation" and expanded_pert_kind is None:
+            expanded_pert_kind = _detect_perturbation_kind(expanded_norm, lex, src_node=None, sentence_raw=expanded_raw)
+        pert_kind = pert_kind_text if pert_kind_text is not None else expanded_pert_kind
+        invert_loss = (
+            e.basis == "perturbation"
+            and pert_kind == "loss"
+            and not src_is_loss_node
+            and not bool(_INTRINSIC_WT_ACTION_RE.search(e.verb or ""))
+        )
         if e.op in ("->", "-|", "=>", "--") and e.verb.strip():
             if not pols:
                 if e.op in ("->", "-|"):
@@ -1121,22 +1359,56 @@ def audit_ledger_evidence(
                     jd_warns["JD2"].append(f"L{e.line_no} {e.id}: unknown verb {e.verb!r}")
                     audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD2 warn: {msg}"})
             else:
+                verb_l = normalize_text(e.verb)
+                dst_norm = normalize_text(f"{dst_node_obj.label} {dst_node_obj.aka}") if dst_node_obj else ""
+                ctx_redox = f"{cited_norm} {normalize_text(src_node_obj.label if src_node_obj else '')} {dst_norm}"
+                is_redox_reduction = (
+                    e.op in ("->", "=>")
+                    and ("reduc" in verb_l or "还原" in verb_l)
+                    and not bool(_REDOX_METRIC_RE.search(dst_norm))
+                    and not bool(re.search(
+                        r"\breduc\w*\s+(?:[a-z0-9-]+\s+){0,2}"
+                        r"(?:overpotential|barrier|resistance|impedance|efficiency|loss|cost|level|levels|"
+                        r"concentration|production|yield|accumulation|damage|stress|toxicity)\b",
+                        cited_norm,
+                    ))
+                    and bool(re.search(
+                        r"(?<![a-z0-9])(?:co2|co2rr|no3|no2|n2|o2|h2o|fe2\+|fe3\+|cu\+|cathod\w*|electrocatal\w*|"
+                        r"electrochem\w*|redox|formate|ethylene|c2h4|ch4|nh3|h2o2|nad\+|nadh|fad)(?![a-z0-9])|"
+                        r"电催化|还原产物|阴极",
+                        ctx_redox,
+                    ))
+                )
+                is_double_neg_stabilize = False
+                if e.op == "->" and any(
+                    w in verb_l for w in ("delay", "prevent", "protect", "avert", "block", "inhibit", "suppress", "mitigat", "ameliorat", "limit")
+                ) and not bool(_DN_PROCESS_RE.search(dst_norm)):
+                    v_pos_dn = cited_norm.find(_stem_root(verb_l)) if verb_l else -1
+                    dn_win = cited_norm[v_pos_dn : v_pos_dn + 60] if v_pos_dn >= 0 else cited_norm
+                    if _DN_PROCESS_RE.search(dn_win):
+                        is_double_neg_stabilize = True
+                is_neutral_only = (
+                    ("neutral_modification" in pols or "neutral_relation" in pols)
+                    and "positive" not in pols
+                    and "negative" not in pols
+                )
                 expected_op: Optional[str] = None
-                if e.op in ("->", "-|"):
-                    if "positive" in pols and "negative" not in pols:
-                        expected_op = "-|" if (e.basis == "perturbation" and pert_kind == "loss") else "->"
-                    elif "negative" in pols and "positive" not in pols:
-                        expected_op = "->" if (e.basis == "perturbation" and pert_kind == "loss") else "-|"
-                    elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
-                        expected_op = "--"
-                elif e.op == "=>":
-                    if "negative" in pols and "conversion" not in pols and "positive" not in pols:
-                        expected_op = "-|"
-                elif e.op == "--":
-                    if "binding" not in pols and "positive" in pols and "negative" not in pols:
-                        expected_op = "->"
-                    elif "binding" not in pols and "negative" in pols and "positive" not in pols:
-                        expected_op = "-|"
+                if not is_neutral_only and not is_redox_reduction and not is_double_neg_stabilize:
+                    if e.op in ("->", "-|"):
+                        if "positive" in pols and "negative" not in pols:
+                            expected_op = "-|" if invert_loss else "->"
+                        elif "negative" in pols and "positive" not in pols:
+                            expected_op = "->" if invert_loss else "-|"
+                        elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
+                            expected_op = "--"
+                    elif e.op == "=>":
+                        if "negative" in pols and "conversion" not in pols and "positive" not in pols:
+                            expected_op = "-|"
+                    elif e.op == "--":
+                        if "binding" not in pols and "positive" in pols and "negative" not in pols:
+                            expected_op = "->"
+                        elif "binding" not in pols and "negative" in pols and "positive" not in pols:
+                            expected_op = "-|"
 
                 if e.op in ("->", "-|") and "positive" in pols and "negative" in pols:
                     msg = f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} has ambiguous polarity; sign unverified"
@@ -1164,7 +1436,7 @@ def audit_ledger_evidence(
                     else:
                         hint = (
                             " (for basis=perturbation, set verb= to the OBSERVED change word in the sentence e.g. 'promotes'/'enhanced'/'raised', NOT the inferred verb; or use basis=direct)"
-                            if (e.basis == "perturbation" and pert_kind == "loss")
+                            if invert_loss
                             else ""
                         )
                         msg = (
@@ -1289,7 +1561,7 @@ def audit_ledger_evidence(
                 ))
                 jd_fails["JD6"].append(f"L{e.line_no} {e.id}: incomplete perturbation why")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
-            elif pert_kind is None and _detect_perturbation_kind(expanded_norm, lex, src_node=None, sentence_raw=expanded_raw) is None and not _has_ok(e, "perturbation"):
+            elif pert_kind_text is None and expanded_pert_kind is None and not _has_ok(e, "perturbation"):
                 msg = (
                     f"Edge {e.src} {e.op} {e.dst}: basis=perturbation declared but no perturbation cue found in cited sentence window"
                 )
@@ -1299,9 +1571,48 @@ def audit_ledger_evidence(
                 ))
                 jd_fails["JD6"].append(f"L{e.line_no} {e.id}: ungrounded basis=perturbation")
                 audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
-        elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|"):
-            # Only flag when source node is near a loss-of-function cue (avoid flagging e.g. "agonist" direct activation)
-            if _has_ok(e, "perturbation") and e.why.strip():
+            else:
+                pert_targets = _extract_perturbed_targets(cited_norm, sentence_raw=cited_raw)
+                drug_in_sentence = src_is_drug_inh and any(_term_in_text(t, cited_norm) for t in src_ents_p)
+                if pert_targets and e.src in nmap and not drug_in_sentence and not _entity_matches_perturbed(e.src, src_ents_p, pert_targets):
+                    if _has_ok(e, "perturbation") and e.why.strip():
+                        audit.attention.append(AttentionItem(
+                            "JD6", e.line_no, e.id, "resolved",
+                            f"Indirect perturbation-scope override accepted for {e.src} {e.op} {e.dst} (perturbed={pert_targets[:3]})",
+                            sentence=cited_raw, decision=e.why,
+                        ))
+                        audit.resolved_decisions.append({
+                            "check_id": "JD6", "element_id": e.id, "line_no": e.line_no,
+                            "override": "ok=perturbation", "why": e.why, "sentence": cited_raw[:200],
+                        })
+                        audit.uncertainty.append({
+                            "element_id": e.id,
+                            "kind": "indirect_perturbation_scope",
+                            "relation": f"{e.src} {e.op} {e.dst}",
+                            "note": f"Perturbed target {pert_targets[:3]} differs from edge source {e.src}: {e.why}",
+                            "sources": found_ids,
+                        })
+                    else:
+                        msg = (
+                            f"Edge {e.src} {e.op} {e.dst}: perturbation-target mismatch "
+                            f"(cited sentence perturbs {pert_targets[:3]}, not source '{e.src}')"
+                        )
+                        audit.attention.append(AttentionItem(
+                            "JD6", e.line_no, e.id, "fail", msg, sentence=cited_raw,
+                            resolution="Cite a sentence perturbing this source, re-anchor the edge to the perturbed entity, or add ok=perturbation with why=\"...\"",
+                        ))
+                        jd_fails["JD6"].append(f"L{e.line_no} {e.id}: perturbation-target mismatch ({pert_targets[:2]})")
+                        audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD6: {msg}"})
+        elif pert_kind == "loss" and e.basis == "direct" and e.op in ("->", "-|") and not src_is_loss_node:
+            src_ents_d = _extract_label_entities(nmap[e.src].label, nmap[e.src].aka) if e.src in nmap else []
+            pert_targets_dir = _extract_perturbed_targets(cited_norm, sentence_raw=cited_raw)
+            has_strong_lof = bool(_STRONG_GENETIC_LOF_RE.search(cited_norm) or _find_rnai_matches(cited_norm, cited_raw))
+            direct_mech_only_inhib = (not has_strong_lof) and bool(_DIRECT_MECH_VERB_RE.search(e.verb or ""))
+            non_genetic_condition_src = bool(src_node_obj and (src_node_obj.ntype or "").lower() in ("condition", "material", "catalyst", "surface", "site", "process")) and not has_strong_lof
+            loss_applies_to_other_entity = bool(pert_targets_dir) and e.src in nmap and not _entity_matches_perturbed(e.src, src_ents_d, pert_targets_dir)
+            if direct_mech_only_inhib or non_genetic_condition_src or loss_applies_to_other_entity:
+                pass
+            elif _has_ok(e, "perturbation") and e.why.strip():
                 audit.attention.append(AttentionItem(
                     "JD6", e.line_no, e.id, "resolved",
                     f"Perturbation override accepted for {e.id}",
@@ -1350,6 +1661,7 @@ def audit_ledger_evidence(
         })
 
     # Build structured compliance_checks for PR1-PR5, JD1-JD6, RL1-RL2
+    n_elems = len(ledger.groups) + len(ledger.nodes) + len(ledger.edges)
     for cid, target in (
         ("PR1", "cited sentence ids exist"),
         ("PR2", "label names found in materials"),
@@ -1361,7 +1673,7 @@ def audit_ledger_evidence(
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "evidence_unit_lookup",
             "expected": "0 violations",
-            "observed": "ok" if not fails else "; ".join(fails[:5]),
+            "observed": f"0 violations across {n_elems} element(s)" if not fails else "; ".join(fails[:5]),
             "verdict": "pass" if not fails else "fail",
         })
 
@@ -1376,7 +1688,11 @@ def audit_ledger_evidence(
         fails = jd_fails[cid]
         warns = jd_warns[cid]
         verdict = "fail" if fails else ("warn" if warns else "pass")
-        obs = "; ".join(fails[:4]) if fails else ("; ".join(warns[:4]) if warns else "ok")
+        obs = (
+            "; ".join(fails[:4])
+            if fails
+            else ("; ".join(warns[:4]) if warns else f"0 conflicts across {len(ledger.edges)} edge(s)")
+        )
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "lexicon_judgement_check",
             "expected": "0 unresolved conflicts",
@@ -1392,7 +1708,7 @@ def audit_ledger_evidence(
         audit.compliance_checks.append({
             "id": cid, "target": target, "method": "relation_grammar_check",
             "expected": "0 violations",
-            "observed": "ok" if not fails else "; ".join(fails[:4]),
+            "observed": f"0 grammar violations across {len(ledger.edges)} edge(s)" if not fails else "; ".join(fails[:4]),
             "verdict": "pass" if not fails else "fail",
         })
 

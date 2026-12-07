@@ -368,7 +368,7 @@ def _export_chromium_cli(
 # Route 2: PyMuPDF (fitz) SVG -> PNG & PDF (with in-memory MuPDF fidelity preprocessors)
 # ---------------------------------------------------------------------------
 
-_UNI_SUB_MAP = str.maketrans("0123456789+-−=()x", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₓ")
+_UNI_SUB_MAP = str.maketrans("0123456789+-=()x", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₓ")
 _UNI_SUP_MAP = str.maketrans("0123456789+-−=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ")
 
 
@@ -497,18 +497,17 @@ def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
                 cur_line_fs = ts_fs if ts_fs is not None else parent_fs
                 lines_out.append((attrs, [content]))
             else:
-                is_small = (ts_fs is not None) and (ts_fs < cur_line_fs * 0.90)
-                content_norm = content.replace("&minus;", "\u2212").replace("&#8722;", "\u2212")
+                is_small = (ts_fs is not None) and (ts_fs < cur_line_fs * 0.86)
                 if is_small and dy_val > 0.35:
-                    if content_norm and all(ch in "0123456789+-−=()x" for ch in content_norm):
-                        conv = content_norm.translate(_UNI_SUB_MAP)
-                    elif len(content_norm) >= 3 and content_norm[0].isupper():
-                        conv = "_" + content_norm
+                    if content and all(ch in "0123456789+-=()x" for ch in content):
+                        conv = content.translate(_UNI_SUB_MAP)
+                    elif len(content) >= 3 and content[0].isupper():
+                        conv = "_" + content
                     else:
                         conv = content
                 elif is_small and dy_val < -0.35:
-                    if content_norm and all(ch in "0123456789+-−=()n*" for ch in content_norm):
-                        conv = content_norm.translate(_UNI_SUP_MAP)
+                    if content and all(ch in "0123456789+-−=()n*" for ch in content):
+                        conv = content.translate(_UNI_SUP_MAP)
                     else:
                         conv = content
                 else:
@@ -1264,61 +1263,9 @@ def _export_matplotlib(
                     ha="center", va="center", zorder=9,
                 )
 
-        # 4. Data panels (full parity: bar, hbar, line, scatter+OLS, scale=log, hline/vline halo pills, 2D panels)
+        # 4. Data panels (full parity: ticks, gridlines, Y/X titles, legend, bar value labels, formatted title)
         if bound_panels:
-            from .data import (
-                _fit_hbar_cat_label,
-                _format_num,
-                _format_sci_label,
-                _format_tick_val,
-                _nice_axis_bounds,
-                _parse_float,
-                _plain_sci_text,
-                _resolve_col_selector,
-            )
-
-            def _mpl_tick(tv: float, is_log_ax: bool) -> str:
-                if is_log_ax and tv > 0:
-                    lv = math.log10(tv)
-                    rl = round(lv)
-                    if abs(lv - rl) < 1e-4:
-                        return f"$\\mathregular{{10^{{{int(rl)}}}}}$"
-                return _format_num(tv)
-
-            def _draw_ref_lines_mpl(bp_ref: Any) -> None:
-                for rh in (getattr(bp_ref, "ref_hlines", None) or []):
-                    ax.plot(
-                        [rh["x1"], rh["x2"]], [rh["y1"], rh["y2"]],
-                        color="#334155", linewidth=0.90 * fs, linestyle="--", dashes=(4, 2.5), zorder=8,
-                    )
-                    if rh.get("pill"):
-                        px, py, pw, ph = rh["pill"]
-                        ax.add_patch(FancyBboxPatch(
-                            (px, py), pw, ph, boxstyle="round,pad=0,rounding_size=1.6",
-                            facecolor="#FFFFFF", alpha=0.94, edgecolor="#CBD5E1", linewidth=0.45 * fs, zorder=9,
-                        ))
-                        ax.text(
-                            rh["tx"], rh["ty"], _to_mpl_mathtext(rh.get("disp_label") or rh.get("label", "")),
-                            fontsize=max(4.5, 5.6 * fs), fontweight="bold", color="#1E293B",
-                            ha="center", va="center", zorder=10,
-                        )
-                for rv in (getattr(bp_ref, "ref_vlines", None) or []):
-                    ax.plot(
-                        [rv["x1"], rv["x2"]], [rv["y1"], rv["y2"]],
-                        color="#334155", linewidth=0.90 * fs, linestyle="--", dashes=(4, 2.5), zorder=8,
-                    )
-                    if rv.get("pill"):
-                        px, py, pw, ph = rv["pill"]
-                        ax.add_patch(FancyBboxPatch(
-                            (px, py), pw, ph, boxstyle="round,pad=0,rounding_size=1.6",
-                            facecolor="#FFFFFF", alpha=0.94, edgecolor="#CBD5E1", linewidth=0.45 * fs, zorder=9,
-                        ))
-                        ax.text(
-                            rv["tx"], rv["ty"], _to_mpl_mathtext(rv.get("disp_label") or rv.get("label", "")),
-                            fontsize=max(4.5, 5.6 * fs), fontweight="bold", color="#1E293B",
-                            ha="center", va="center", zorder=10,
-                        )
-
+            from .data import _format_num, _format_sci_label, _nice_axis_bounds, _resolve_col_selector
             for bp in bound_panels:
                 pr = bp.panel.rect
                 pspec = bp.panel.spec
@@ -1332,164 +1279,13 @@ def _export_matplotlib(
                 y_cols = [_resolve_col_selector(c.strip(), bp.table) for c in y_spec.split(",") if c.strip()]
                 err_spec = pspec.err or bp.data_spec.err or ""
                 err_cols = [_resolve_col_selector(c.strip(), bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
-                explicit_ylabel = (getattr(pspec, "ylabel", "") or pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
-                explicit_xlabel = (getattr(pspec, "xlabel", "") or pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
-                chart_kind = pspec.chart.lower()
+                explicit_ylabel = (pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
+                explicit_xlabel = (pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
                 title_raw = pspec.title or (
                     f"{_format_sci_label(explicit_ylabel or pspec.unit or y_spec)} by {_format_sci_label(explicit_xlabel or x_col)}"
                     if (explicit_ylabel or pspec.unit or y_spec)
                     else bp.panel.title
                 )
-                t_lines = list(getattr(bp, "title_lines", None) or [title_raw])
-                title_extra = max(0, len(t_lines) - 1) * 9.5
-                ax.text(pr.x + 8.0, pr.y + 11.5, bp.panel.letter,
-                        fontsize=max(6.0, 10.2 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
-                for ti_idx, t_ln in enumerate(t_lines):
-                    ax.text(pr.x + 22.0, pr.y + 11.5 + ti_idx * 9.5, _to_mpl_mathtext(t_ln),
-                            fontsize=max(5.5, 7.6 * fs), fontweight="bold", color="#1E293B", ha="left", va="center", zorder=4)
-
-                pl = bp.plot_rect
-                x0, x1 = pl.x, pl.x2
-                y0, y1 = pl.y, pl.y2
-                rows = bp.table.rows
-
-                if chart_kind == "hbar":
-                    is_log_x = (getattr(bp, "x_scale", "linear") == "log")
-                    xmin_v, xmax_v = bp.x_min, bp.x_max
-                    lxmin_m = math.log10(max(xmin_v, 1e-300)) if is_log_x else 0.0
-                    xspan_m = (math.log10(max(xmax_v, 1e-300)) - lxmin_m) if is_log_x else ((xmax_v - xmin_v) or 1.0)
-                    if abs(xspan_m) < 1e-12:
-                        xspan_m = 1.0
-
-                    def _hxpt(val: float) -> float:
-                        if is_log_x:
-                            return x0 + ((math.log10(max(val, 1e-300)) - lxmin_m) / xspan_m) * (x1 - x0)
-                        return x0 + ((val - xmin_v) / xspan_m) * (x1 - x0)
-
-                    n_s = max(1, len(y_cols))
-                    h_leg_cats = list(bp.legend_cats) if getattr(bp, "legend_cats", None) is not None else (list(y_cols) if n_s > 1 else [])
-                    if h_leg_cats:
-                        leg_title = (bp.data_spec.legend or "").strip()
-                        leg_y = pr.y + 24.5 + title_extra
-                        cur_x = x0
-                        if leg_title:
-                            ax.text(cur_x, leg_y, f"{leg_title}:", fontsize=max(4.8, 6.0 * fs),
-                                    fontweight="bold", color="#475569", ha="left", va="center", zorder=6)
-                            cur_x += measure_text_pt(f"{leg_title}:", 6.2, bold=True) + 8.0
-                        for cat in h_leg_cats:
-                            col_hex = bp.color_map.get(cat, "#0072B2")
-                            disp_c = _format_sci_label(cat)
-                            iw = 10.0 + measure_text_pt(_plain_sci_text(disp_c), 6.2) + 11.0
-                            if cur_x > x0 + 1.0 and cur_x + iw > pr.x2 - 8.0:
-                                cur_x = x0
-                                leg_y += 8.5
-                            ax.add_patch(FancyBboxPatch(
-                                (cur_x, leg_y - 3.0), 7.5, 6.0, boxstyle="round,pad=0,rounding_size=1.0",
-                                facecolor=col_hex, edgecolor="#334155", linewidth=0.45 * fs, zorder=6,
-                            ))
-                            ax.text(cur_x + 10.0, leg_y, _to_mpl_mathtext(disp_c), fontsize=max(4.8, 6.0 * fs),
-                                    color="#1E293B", ha="left", va="center", zorder=6)
-                            cur_x += iw
-
-                    ref_vs = list(getattr(bp, "ref_vlines", None) or [])
-                    has_zero_v = any(abs(rv["value"]) < 1e-9 for rv in ref_vs)
-                    xt_list = list(getattr(bp, "x_ticks", None) or [])
-                    for tv in xt_list:
-                        tx = _hxpt(tv)
-                        if tx < x0 - 0.5 or tx > x1 + 0.5:
-                            continue
-                        near_rv = any(abs(tx - rv["x1"]) < 0.85 for rv in ref_vs)
-                        if abs(tv - xmin_v) > 1e-9 and not near_rv:
-                            ax.plot([tx, tx], [y0, y1], color="#E2E8F0", linewidth=0.60 * fs, linestyle="--", zorder=4)
-                        ax.plot([tx, tx], [y1, y1 + 3.0], color="#334155", linewidth=0.70 * fs, zorder=5)
-                        ax.text(tx, y1 + 5.5, _mpl_tick(tv, is_log_x), fontsize=max(4.8, 5.8 * fs),
-                                color="#334155", ha="center", va="top", zorder=6)
-                    if is_log_x and xmin_v > 0 and xmax_v > xmin_v:
-                        e0_h = int(round(math.log10(xmin_v)))
-                        e1_h = int(round(math.log10(xmax_v)))
-                        if 0 < (e1_h - e0_h) <= 7 and len(xt_list) == (e1_h - e0_h) + 1:
-                            for dec in range(e0_h, e1_h):
-                                for mult in range(2, 10):
-                                    mv = mult * (10.0 ** dec)
-                                    if xmin_v < mv < xmax_v:
-                                        mx = _hxpt(mv)
-                                        ax.plot([mx, mx], [y1, y1 + 1.6], color="#64748B", linewidth=0.55 * fs, zorder=5)
-
-                    ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=0.75 * fs, zorder=5)
-                    zx = _hxpt(xmin_v if is_log_x else min(max(xmin_v, 0.0), xmax_v))
-                    if (not is_log_x) and xmin_v < 0 < xmax_v and not has_zero_v:
-                        ax.plot([zx, zx], [y0, y1], color="#475569", linewidth=0.70 * fs, zorder=5)
-
-                    x_axis_h = _to_mpl_mathtext(_format_sci_label(explicit_xlabel or pspec.unit or bp.data_spec.unit or (y_cols[0] if y_cols else "")))
-                    y_axis_h = _to_mpl_mathtext(_format_sci_label(explicit_ylabel)) if explicit_ylabel else ""
-                    if x_axis_h:
-                        ax.text(0.5 * (x0 + x1), pr.y2 - 5.5, x_axis_h, fontsize=max(4.8, 6.2 * fs),
-                                fontweight="bold", color="#1E293B", ha="center", va="center", zorder=6)
-                    avail_cw = max(24.0, (x0 - pr.x) - (18.0 if y_axis_h else 10.0) - 5.5)
-                    if y_axis_h:
-                        max_cw = min(
-                            avail_cw,
-                            max((measure_text_pt(_plain_sci_text(str(rw.get(x_col, ""))), 6.3, bold=True) for rw in rows), default=24.0),
-                        )
-                        ax.text(max(pr.x + 10.5, x0 - 5.5 - max_cw - 7.5), 0.5 * (y0 + y1), y_axis_h,
-                                fontsize=max(4.8, 6.1 * fs), fontweight="bold", color="#1E293B",
-                                ha="center", va="center", rotation=90, zorder=6)
-
-                    n_r = len(rows)
-                    if n_r > 0:
-                        band_y1 = y0 + float(getattr(bp, "hbar_top_pad", 0.0) or 0.0)
-                        slot_h = max(20.0, y1 - band_y1) / n_r
-                        bh = min(22.0, (slot_h * 0.66) / n_s)
-                        for idx_m, rw in enumerate(rows):
-                            klbl = str(rw.get(x_col, ""))
-                            cy = band_y1 + (idx_m + 0.5) * slot_h
-                            ax.plot([x0 - 3.0, x0], [cy, cy], color="#334155", linewidth=0.80 * fs, zorder=5)
-                            cat_lns = _fit_hbar_cat_label(klbl, avail_cw, 6.3, slot_h)
-                            disp_klbl = "\n".join(_to_mpl_mathtext(ln) for ln in cat_lns)
-                            ax.text(x0 - 5.5, cy, disp_klbl, fontsize=max(4.8, 6.1 * fs),
-                                    fontweight="bold", color="#1E293B", ha="right", va="center",
-                                    linespacing=1.15, zorder=6)
-                            for s_i, vc in enumerate(y_cols):
-                                fv = _parse_float(rw.get(vc, ""))
-                                if fv is None or (is_log_x and fv <= 0):
-                                    continue
-                                by = cy - (bh * n_s) * 0.5 + s_i * bh
-                                vx = _hxpt(fv)
-                                bx = min(vx, zx)
-                                bw = max(0.8, abs(vx - zx))
-                                cat_k = klbl if n_s == 1 else vc
-                                col = bp.color_map.get(cat_k, "#0072B2")
-                                ax.add_patch(FancyBboxPatch(
-                                    (bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=1.4",
-                                    facecolor=col, alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5,
-                                ))
-                                ev = 0.0
-                                use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and n_s == 1 else "")
-                                if use_ec:
-                                    ev_raw = _parse_float(rw.get(use_ec, ""))
-                                    ev = abs(ev_raw) if ev_raw is not None else 0.0
-                                eb_cy = by + bh * 0.5
-                                r_edge, l_edge = bx + bw, bx
-                                if ev > 0:
-                                    ex1 = _hxpt(max(xmin_v, fv - ev))
-                                    ex2 = _hxpt(min(xmax_v, fv + ev))
-                                    cap = min(3.4, bh * 0.28)
-                                    ax.plot([ex1, ex2], [eb_cy, eb_cy], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                    ax.plot([ex1, ex1], [eb_cy - cap, eb_cy + cap], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                    ax.plot([ex2, ex2], [eb_cy - cap, eb_cy + cap], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                    r_edge = max(r_edge, ex2)
-                                    l_edge = min(l_edge, ex1)
-                                if fv < 0:
-                                    ax.text(max(x0 + 2.0, l_edge - 3.0), eb_cy, _format_num(fv),
-                                            fontsize=max(4.5, 5.7 * fs), fontweight="bold", color="#0F172A",
-                                            ha="right", va="center", zorder=7)
-                                else:
-                                    ax.text(min(pr.x2 - 3.0, r_edge + 3.5), eb_cy, _format_num(fv),
-                                            fontsize=max(4.5, 5.7 * fs), fontweight="bold", color="#0F172A",
-                                            ha="left", va="center", zorder=7)
-                    _draw_ref_lines_mpl(bp)
-                    continue
-
                 y_axis_lbl = _to_mpl_mathtext(_format_sci_label(explicit_ylabel or pspec.unit or bp.data_spec.unit or (y_cols[0] if y_cols else "")))
                 x_lbl_plain = _format_sci_label(explicit_xlabel) if explicit_xlabel else (
                     _format_sci_label(x_col).capitalize()
@@ -1497,41 +1293,40 @@ def _export_matplotlib(
                     else _format_sci_label(x_col)
                 )
                 x_axis_lbl = _to_mpl_mathtext(x_lbl_plain)
+                ax.text(pr.x + 8.0, pr.y + 11.5, bp.panel.letter,
+                        fontsize=max(6.0, 10.2 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
+                ax.text(pr.x + 22.0, pr.y + 11.5, _to_mpl_mathtext(title_raw),
+                        fontsize=max(5.5, 7.6 * fs), fontweight="bold", color="#1E293B", ha="left", va="center", zorder=4)
 
-                is_log_y = (getattr(bp, "y_scale", "linear") == "log")
+                pl = bp.plot_rect
+                x0, x1 = pl.x, pl.x2
+                y0, y1 = pl.y, pl.y2
+                rows = bp.table.rows
                 ymin_v, ymax_v = bp.y_min, bp.y_max
-                lymin_m = math.log10(max(ymin_v, 1e-300)) if is_log_y else 0.0
-                yspan = (math.log10(max(ymax_v, 1e-300)) - lymin_m) if is_log_y else ((ymax_v - ymin_v) or 1.0)
-                if abs(yspan) < 1e-12:
-                    yspan = 1.0
+                yspan = (ymax_v - ymin_v) or 1.0
 
                 def _ypt(val: float) -> float:
-                    if is_log_y:
-                        return y1 - ((math.log10(max(val, 1e-300)) - lymin_m) / yspan) * (y1 - y0)
                     return y1 - ((val - ymin_v) / yspan) * (y1 - y0)
 
-                color_by_col = _resolve_col_selector(getattr(pspec, "color_by", "") or "", bp.table) if getattr(pspec, "color_by", "") else ""
-                # Data legend strip above plot area (reuses BoundPanel.legend_cats for 100% SVG/DT1 parity)
-                if getattr(bp, "legend_cats", None) is not None:
-                    categories = list(bp.legend_cats)
-                elif chart_kind == "bar" and len(y_cols) == 1:
+                chart_kind = pspec.chart.lower()
+                # Data legend strip above plot area
+                if chart_kind == "bar" and len(y_cols) == 1:
                     categories = [row.get(x_col, "") for row in rows if row.get(x_col, "")]
-                elif chart_kind == "scatter" and color_by_col and len(y_cols) == 1:
-                    categories = list(bp.color_map.keys())
                 else:
                     categories = list(y_cols)
                 if categories:
                     leg_title = (bp.data_spec.legend or "").strip()
+                    # Detect multi-row wrap to mirror SVG's compact multi-row spacing
                     cx_probe = x0 + (measure_text_pt(f"{leg_title}:", 6.2, bold=True) + 8.0 if leg_title else 0.0)
                     multi_leg = False
                     for cat in categories:
                         dc_p = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
-                        iw_p = 10.0 + measure_text_pt(_plain_sci_text(dc_p), 6.2) + 11.0
+                        iw_p = 10.0 + measure_text_pt(dc_p, 6.2) + 11.0
                         if cx_probe > x0 + 1.0 and cx_probe + iw_p > pr.x2 - 8.0:
                             multi_leg = True
                             break
                         cx_probe += iw_p
-                    leg_y = pr.y + (22.5 if multi_leg else 24.5) + title_extra
+                    leg_y = pr.y + (22.5 if multi_leg else 24.5)
                     leg_step = 8.5 if multi_leg else 9.5
                     cur_x = x0
                     if leg_title:
@@ -1542,7 +1337,7 @@ def _export_matplotlib(
                         col_hex = bp.color_map.get(cat, "#0072B2")
                         disp_cat_plain = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
                         disp_cat = _to_mpl_mathtext(disp_cat_plain)
-                        item_w = 10.0 + measure_text_pt(_plain_sci_text(disp_cat_plain), 6.2) + 11.0
+                        item_w = 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 11.0
                         if cur_x > x0 + 1.0 and cur_x + item_w > pr.x2 - 8.0:
                             cur_x = x0
                             leg_y += leg_step
@@ -1554,38 +1349,26 @@ def _export_matplotlib(
                                 color="#1E293B", ha="left", va="center", zorder=6)
                         cur_x += item_w
 
-                ref_hs = list(getattr(bp, "ref_hlines", None) or [])
-                has_zero_h = any(abs(rh["value"]) < 1e-9 for rh in ref_hs)
                 # Y ticks & horizontal dashed gridlines (reuse SVG's exact ticks for 100% route parity)
                 if getattr(bp, "y_ticks", None):
                     ticks = list(bp.y_ticks)
                 else:
                     _, _, ticks = _nice_axis_bounds(ymin_v, ymax_v, include_zero=(chart_kind == "bar"))
-                vis_ticks = [tv for tv in ticks if ymin_v - 1e-9 <= tv <= ymax_v + 1e-9]
+                # Filter ticks cleanly within [ymin_v, ymax_v]
+                vis_ticks = [tv for tv in ticks if ymin_v - 1e-6 <= tv <= ymax_v + 1e-6]
                 if len(vis_ticks) < 2:
-                    vis_ticks = [ymin_v + i * ((ymax_v - ymin_v) / 4.0) for i in range(5)]
-                max_yt_w = max((measure_text_pt(_plain_sci_text(_format_tick_val(tv, is_log=is_log_y)), 6.2) for tv in vis_ticks), default=10.0)
+                    vis_ticks = [ymin_v + i * (yspan / 4.0) for i in range(5)]
+                max_yt_w = max((measure_text_pt(_format_num(tv), 6.2) for tv in vis_ticks), default=10.0)
                 for tv in vis_ticks:
                     ty = _ypt(tv)
-                    near_rh = any(abs(ty - rh["y1"]) < 0.85 for rh in ref_hs)
-                    if abs(tv - ymin_v) > 1e-9 and not near_rh:
+                    if abs(tv - ymin_v) > 1e-6:
                         ax.plot([x0, x1], [ty, ty], color="#E2E8F0", linewidth=0.60 * fs, linestyle="--", zorder=4)
                     ax.plot([x0 - 3.0, x0], [ty, ty], color="#334155", linewidth=0.70 * fs, zorder=5)
-                    ax.text(x0 - 5.5, ty, _mpl_tick(tv, is_log_y), fontsize=max(4.8, 6.0 * fs),
+                    ax.text(x0 - 5.5, ty, _format_num(tv), fontsize=max(4.8, 6.0 * fs),
                             color="#334155", ha="right", va="center", zorder=6)
-                if is_log_y and ymin_v > 0 and ymax_v > ymin_v:
-                    e0_y = int(round(math.log10(ymin_v)))
-                    e1_y = int(round(math.log10(ymax_v)))
-                    if 0 < (e1_y - e0_y) <= 7 and len(vis_ticks) == (e1_y - e0_y) + 1:
-                        for dec in range(e0_y, e1_y):
-                            for mult in range(2, 10):
-                                mv = mult * (10.0 ** dec)
-                                if ymin_v < mv < ymax_v:
-                                    my = _ypt(mv)
-                                    ax.plot([x0 - 1.6, x0], [my, my], color="#64748B", linewidth=0.55 * fs, zorder=5)
 
                 ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=0.75 * fs, zorder=5)
-                if (not is_log_y) and ymin_v < 0 < ymax_v and not has_zero_h:
+                if ymin_v < 0 < ymax_v:
                     zy = _ypt(0.0)
                     ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.70 * fs, zorder=5)
 
@@ -1600,121 +1383,55 @@ def _export_matplotlib(
 
                 n_m = max(1, len(rows))
                 slot = (x1 - x0) / n_m
-                if chart_kind == "scatter":
-                    xmin_sc, xmax_sc = bp.x_min, bp.x_max
-                    xspan_sc = (xmax_sc - xmin_sc) or 1.0
-
-                    def _sxpt(xv: float) -> float:
-                        return x0 + ((xv - xmin_sc) / xspan_sc) * (x1 - x0)
-
-                    ref_vs = list(getattr(bp, "ref_vlines", None) or [])
-                    for txv in (getattr(bp, "x_ticks", None) or []):
-                        tx = _sxpt(txv)
-                        if tx < x0 - 0.5 or tx > x1 + 0.5:
-                            continue
-                        near_rv = any(abs(tx - rv["x1"]) < 0.85 for rv in ref_vs)
-                        if abs(txv - xmin_sc) > 1e-9 and not near_rv:
-                            ax.plot([tx, tx], [y0, y1], color="#E2E8F0", linewidth=0.60 * fs, linestyle="--", zorder=4)
-                        ax.plot([tx, tx], [y1, y1 + 3.0], color="#334155", linewidth=0.70 * fs, zorder=5)
-                        ax.text(tx, y1 + 5.5, _format_num(txv), fontsize=max(4.8, 5.8 * fs),
-                                color="#334155", ha="center", va="top", zorder=6)
-
-                    markers_sc = ("o", "s", "D", "^")
-                    if color_by_col and len(y_cols) == 1:
-                        yc0 = y_cols[0]
-                        ec0 = err_cols[0] if err_cols else ""
-                        s_groups = [(i_g, g_nm, yc0, ec0) for i_g, g_nm in enumerate(categories)]
-                    else:
-                        s_groups = [(i_g, yc, yc, err_cols[i_g] if i_g < len(err_cols) else "") for i_g, yc in enumerate(y_cols)]
-                    for s_i, g_nm, yc, ec in s_groups:
-                        col = bp.color_map.get(g_nm, "#0072B2")
-                        mk = markers_sc[s_i % len(markers_sc)]
-                        sxs, sys_l = [], []
-                        for rw in rows:
-                            if color_by_col and len(y_cols) == 1 and (rw.get(color_by_col, "").strip() or yc) != g_nm:
-                                continue
-                            xv = _parse_float(rw.get(x_col, ""))
-                            yv = _parse_float(rw.get(yc, ""))
-                            if xv is None or yv is None:
-                                continue
-                            if is_log_y and yv <= 0:
-                                continue
-                            cx, cy = _sxpt(xv), _ypt(yv)
-                            sxs.append(cx)
-                            sys_l.append(cy)
-                            if ec:
-                                ev_raw = _parse_float(rw.get(ec, ""))
-                                ev = abs(ev_raw) if ev_raw is not None else 0.0
-                                if ev > 0:
-                                    ey_hi = _ypt(min(ymax_v, yv + ev))
-                                    ey_lo = _ypt(max(ymin_v, yv - ev))
-                                    ax.plot([cx, cx], [ey_hi, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
-                                    ax.plot([cx - 2.8, cx + 2.8], [ey_hi, ey_hi], color=col, linewidth=0.85 * fs, zorder=5)
-                                    ax.plot([cx - 2.8, cx + 2.8], [ey_lo, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
-                        if sxs:
-                            ax.scatter(sxs, sys_l, s=(4.6 * fs) ** 2, c=col, marker=mk, edgecolors="none", alpha=0.90, zorder=6)
-
-                    for ols_m in (getattr(bp, "scatter_ols", None) or []):
-                        ax.plot(
-                            [ols_m["x1"], ols_m["x2"]], [ols_m["y1"], ols_m["y2"]],
-                            color=ols_m["color"], linewidth=1.15 * fs, linestyle="--", dashes=(4, 2.5), zorder=7,
-                        )
-                        if ols_m.get("pill"):
-                            px, py, pw, ph = ols_m["pill"]
-                            ax.add_patch(FancyBboxPatch(
-                                (px, py), pw, ph, boxstyle="round,pad=0,rounding_size=1.6",
-                                facecolor="#FFFFFF", alpha=0.93, edgecolor=ols_m["color"], linewidth=0.50 * fs, zorder=8,
-                            ))
-                            ax.text(
-                                ols_m["tx"], ols_m["ty"], _to_mpl_mathtext(ols_m["label"]),
-                                fontsize=max(4.4, 5.4 * fs), fontweight="bold", color=ols_m["color"],
-                                ha="center", va="center", zorder=9,
-                            )
-                elif chart_kind == "line":
-                    x_nums_m: list[Optional[float]] = [_parse_float(rw.get(x_col, "")) for rw in rows]
+                if chart_kind == "line":
+                    x_nums_m: list[Optional[float]] = []
+                    for rw in rows:
+                        try:
+                            xv_f = float(str(rw.get(x_col, "")).replace(",", ""))
+                            x_nums_m.append(None if (math.isnan(xv_f) or math.isinf(xv_f)) else xv_f)
+                        except ValueError:
+                            x_nums_m.append(None)
                     if all(v is not None for v in x_nums_m) and len(set(x_nums_m)) > 1:
-                        raw_lo = min(v for v in x_nums_m if v is not None)
-                        raw_hi = max(v for v in x_nums_m if v is not None)
-                        xm_lo = min(raw_lo, bp.x_min) if getattr(bp, "x_max", 0.0) > getattr(bp, "x_min", 0.0) else raw_lo
-                        xm_hi = max(raw_hi, bp.x_max) if getattr(bp, "x_max", 0.0) > getattr(bp, "x_min", 0.0) else raw_hi
+                        xm_lo = min(v for v in x_nums_m if v is not None)
+                        xm_hi = max(v for v in x_nums_m if v is not None)
                         pad_m = (x1 - x0) * 0.06
-                        use_log_xm = (getattr(bp, "x_scale", "") == "log") or (raw_lo > 0.0 and (raw_hi / raw_lo) >= 100.0)
-                        if use_log_xm and xm_lo > 0.0:
-                            lxm_lo = math.log10(max(xm_lo, 1e-300))
-                            lxm_sp = (math.log10(max(xm_hi, 1e-300)) - lxm_lo) or 1.0
-                            _lxpt = lambda i_m: x0 + pad_m + ((math.log10(max(x_nums_m[i_m], 1e-300)) - lxm_lo) / lxm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[arg-type]
+                        if xm_lo > 0.0 and (xm_hi / xm_lo) >= 100.0:
+                            lxm_lo = math.log10(xm_lo)
+                            lxm_sp = (math.log10(xm_hi) - lxm_lo) or 1.0
+                            _lxpt = lambda i_m: x0 + pad_m + ((math.log10(x_nums_m[i_m]) - lxm_lo) / lxm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[arg-type]
                         else:
                             xm_sp = (xm_hi - xm_lo) or 1.0
                             _lxpt = lambda i_m: x0 + pad_m + ((x_nums_m[i_m] - xm_lo) / xm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[operator]
                     else:
                         _lxpt = lambda i_m: x0 + (i_m + 0.5) * slot
-                    # Pre-series X-tick loop so ticks always appear even if series 0 skips yv<=0 on scale=log (SVG parity)
-                    for idx_m, rw in enumerate(rows):
-                        cx_t = _lxpt(idx_m)
-                        ax.plot([cx_t, cx_t], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
-                        ax.text(cx_t, y1 + 5.5, _to_mpl_mathtext(str(rw.get(x_col, ""))),
-                                fontsize=max(4.8, 6.0 * fs), fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
                     for s_i, yc in enumerate(y_cols):
                         col = bp.color_map.get(yc, "#0072B2")
                         use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and len(y_cols) == 1 else "")
                         lxs, lys = [], []
                         for idx_m, rw in enumerate(rows):
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None or (is_log_y and yv <= 0):
+                            try:
+                                yv = float(str(rw.get(yc, "")).replace(",", ""))
+                            except ValueError:
                                 continue
                             cx = _lxpt(idx_m)
                             cy = _ypt(yv)
                             lxs.append(cx)
                             lys.append(cy)
                             if use_ec:
-                                ev_raw = _parse_float(rw.get(use_ec, ""))
-                                ev = abs(ev_raw) if ev_raw is not None else 0.0
+                                try:
+                                    ev = abs(float(str(rw.get(use_ec, "")).replace(",", "")))
+                                except ValueError:
+                                    ev = 0.0
                                 if ev > 0:
                                     ey_hi = _ypt(min(ymax_v, yv + ev))
                                     ey_lo = _ypt(max(ymin_v, yv - ev))
                                     ax.plot([cx, cx], [ey_hi, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
                                     ax.plot([cx - 3.2, cx + 3.2], [ey_hi, ey_hi], color=col, linewidth=0.85 * fs, zorder=5)
                                     ax.plot([cx - 3.2, cx + 3.2], [ey_lo, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
+                            if s_i == 0:
+                                ax.plot([cx, cx], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
+                                ax.text(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(x_col, ""))),
+                                        fontsize=max(4.8, 6.0 * fs), fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
                         if lxs:
                             ax.plot(
                                 lxs, lys, color=col, linewidth=1.4 * fs,
@@ -1723,7 +1440,7 @@ def _export_matplotlib(
                 else:
                     n_s = max(1, len(y_cols))
                     bw = min(42.0, (slot * 0.62) / n_s)
-                    zero_y = _ypt(ymin_v if is_log_y else min(max(ymin_v, 0.0), ymax_v))
+                    zero_y = _ypt(min(max(ymin_v, 0.0), ymax_v))
                     max_xt_m = max((measure_text_pt(str(rw.get(x_col, "")), 6.4, bold=True) for rw in rows), default=0.0)
                     rot_xt_m = bool(n_m > 1 and max_xt_m > slot - 2.5)
                     for idx_m, rw in enumerate(rows):
@@ -1738,8 +1455,9 @@ def _export_matplotlib(
                             ax.text(cx, y1 + 5.5, _to_mpl_mathtext(xlbl), fontsize=max(4.8, 6.2 * fs),
                                     fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
                         for s_i, yc in enumerate(y_cols):
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None or (is_log_y and yv <= 0):
+                            try:
+                                yv = float(str(rw.get(yc, "")).replace(",", ""))
+                            except ValueError:
                                 continue
                             vy = _ypt(yv)
                             by = min(vy, zero_y)
@@ -1755,8 +1473,10 @@ def _export_matplotlib(
                             ev = 0.0
                             use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and n_s == 1 else "")
                             if use_ec:
-                                ev_raw = _parse_float(rw.get(use_ec, ""))
-                                ev = abs(ev_raw) if ev_raw is not None else 0.0
+                                try:
+                                    ev = abs(float(str(rw.get(use_ec, "")).replace(",", "")))
+                                except ValueError:
+                                    ev = 0.0
                             ex = bx + bw * 0.5
                             val_top_y = by
                             val_bot_y = by + bh
@@ -1775,7 +1495,6 @@ def _export_matplotlib(
                                 else:
                                     ax.text(ex, val_top_y - 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
                                             fontweight="bold", color="#0F172A", ha="center", va="bottom", zorder=7)
-                _draw_ref_lines_mpl(bp)
 
         # 5. Title, Panel a letter, schematic legend (with real arrowheads/T-bars/dots), caption
         if layout.title_rect and layout.title_lines:
@@ -1822,17 +1541,6 @@ def _export_matplotlib(
                         ax.add_patch(Polygon(t_l, closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
                         ax.add_patch(Polygon(t_r, closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
                     tx = li.rect.x + 24.0
-                elif li.kind == "swatch_title":
-                    ax.text(li.rect.x + 2.0, ym, _to_mpl_mathtext(li.label), fontsize=max(4.8, leg_fs * fs),
-                            fontweight="bold", color="#475569", ha="left", va="center", zorder=9)
-                    continue
-                elif li.kind == "swatch":
-                    sw_fill = getattr(li, "fill", "") or li.stroke
-                    ax.add_patch(FancyBboxPatch(
-                        (li.rect.x + 1.0, ym - 3.25), 8.5, 6.5, boxstyle="round,pad=0,rounding_size=1.2",
-                        facecolor=sw_fill, edgecolor=li.stroke, linewidth=0.90 * fs, zorder=10,
-                    ))
-                    tx = li.rect.x + 12.5
                 else:
                     ax.add_patch(Circle((li.rect.x + 4.0, ym), radius=2.2, facecolor=li.stroke, edgecolor="none", zorder=10))
                     tx = li.rect.x + 10.0

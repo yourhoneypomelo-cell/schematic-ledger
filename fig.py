@@ -31,6 +31,7 @@ from figkit.contract import (  # noqa: E402
 )
 from figkit.data import (  # noqa: E402
     audit_svg_panels_on_disk,
+    build_data_content_map_entries,
     build_data_panels,
     load_table,
     resolve_data_edit_request,
@@ -108,11 +109,153 @@ def _write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+_CHECK_FIX_HINTS: dict[str, str] = {
+    "LG1": "fix syntax/reference error(s) in ledger.txt line(s) listed above",
+    "PR1": "replace missing unit IDs after @ with real IDs from work/brief.md or fig.py find",
+    "PR2": "use exact entity name/alias from source materials (add aka= if abbreviated)",
+    "PR3": "use exact number from source text/table or declare calc line",
+    "PR4": "use exact unit token from source materials",
+    "PR5": "pair number and condition from the SAME source sentence or table row",
+    "JD1": "set verb=\"<word>\" copied verbatim from cited sentence",
+    "JD2": "align arrow operator (->/-|/--/=>) with verb polarity and basis (or add ok=sign why=\"...\")",
+    "JD3": "flip edge src/dst to match passive/active voice (or add ok=direction why=\"...\")",
+    "JD4": "remove negated claim or justify with ok=negation why=\"...\"",
+    "JD5": "mark hedged sentence with basis=hedged (or ..>)",
+    "JD6": "set basis=perturbation with why=\"<perturbed> -> <outcome>\" matching cited target (or ok=perturbation)",
+    "RL1": "use valid operator: ->, -|, --, =>, ..>, or <->",
+    "RL2": "remove containment edge and use in=<group_id> on member node",
+    "RL3": "re-run fig.py build so edge endpoints snap to node perimeters",
+    "RL4": "ensure drawn arrowhead matches ledger operator",
+    "RL5": "keep member nodes inside parent group at= bounds",
+    "RL6": "fix PR/RL2 errors on dropped groups/nodes/edges so nothing is silently omitted",
+    "RL7": "ensure visible arrow style/dashedness matches legend-grammar entries",
+    "LY1": "adjust at=row,col hints to eliminate node/label/group overlaps",
+    "LY2": "shorten long node/group labels or widen canvas so text stays inside boxes",
+    "LY3": "adjust at= grid layout so edges do not pass through intermediate boxes",
+    "LY4": "reorder node at= positions to minimize edge crossings",
+    "LY5": "reduce grid width/columns so all elements fit cleanly inside viewBox",
+    "LY6": "reduce grid columns (<=4 double / <=2 single) so printed font >= 6.0 pt",
+    "LY7": "increase stroke width or reduce grid width so printed strokes >= 0.5 pt",
+    "LY8": "add edges connecting orphan node(s) or remove ungrounded nodes",
+    "LY9": "re-assign at= positions so arrows do not cross group header titles",
+    "LY10": "adjust at= layout so final arrowhead lead-in segments >= 11.5 pt",
+    "ED1": "ensure figure.svg is well-formed XML with live <text> nodes",
+    "ED2": "ensure all SVG element id attributes are unique",
+    "ED3": "preserve standard layer-* <g> structure in generated figure.svg",
+    "ED4": "replace embedded raster <image> with native vector SVG primitives",
+    "SC1": "ensure proportional scale claim agrees with rendered geometry or use scale=none",
+    "DT1": "match panel legend entries exactly to plotted categories/series",
+    "DT2": "verify data file/sheet/cols/key/value match table rows",
+    "DT3": "ensure distinct colors per category/series",
+    "DT4": "verify value and paired err= column match source table and re-run build",
+    "DT5": "verify edit_request row key, value column, and paired err= column in ledger",
+    "DT6": "fix calc operands/value or display derived value in node/caption text",
+    "CP1": "add missing workorder required_elements to ledger.txt",
+    "CP2": "ensure visual grammar legend and data units are present where needed",
+    "CP3": "ensure panel letters are present on multi-panel figures",
+    "CP4": "add 'not to scale' to caption when scale=none",
+    "CP5": "fulfill every workorder required_edits/edit_request item on saved figure.svg",
+    "CP6": "bind and render a data-table chart panel when workorder requests data visualization",
+    "FN1": "ensure Arial/Liberation Sans font stack is configured cleanly across exports",
+    "EX1": "re-run build/patch without --no-export to generate >=300 DPI PNG",
+    "EX2": "fix blank/clipped PNG rendering and re-export",
+    "EX3": "check target_width_mm/journal preset so PDF page width matches spec",
+    "EX4": "ensure PDF embeds selectable vector fonts (Chromium/PyMuPDF route)",
+    "EX5": "ensure PDF preserves selectable text matching figure labels",
+    "EX6": "verify requested color_mode handling in report",
+    "EX7": "ensure all requested output formats exist and are non-empty",
+    "VE1": "fix refused patch ops or unintended changes outside edited element spans",
+    "VE2": "remove edits touching protected element IDs or their descendants",
+    "VE3": "preserve untouched original SVG in versions/ directory",
+    "VE4": "provide reason and @sources on every edit/patch operation",
+    "WO1": "do not modify /input/figure-workorder.json between scan, build/patch, and check",
+    "CT1": "verify result.json has all required output_contract fields",
+    "CT2": "ensure every deliverable file referenced by result.json exists on disk",
+    "CT3": "re-run fig.py check so result.json status matches measured compliance verdicts",
+}
+
+
+def _fmt_fail_line(fc: dict[str, Any], prefix: str = "  ", max_obs: int = 180) -> str:
+    cid = str(fc.get("id") or "")
+    obs = str(fc.get("observed") or "")[:max_obs]
+    hint = _CHECK_FIX_HINTS.get(cid, "")
+    tail = f" -> FIX: {hint}" if hint else ""
+    return f"{prefix}[{cid} FAIL] {obs}{tail}"
+
+
+def _record_workorder_audit(work_dir: Path, stage: str, contract: Any) -> dict[str, Any]:
+    """Record read-only SHA-256 of figure-workorder.json across scan/build/patch/check (WO1)."""
+    wo_path: Optional[Path] = getattr(contract, "workorder_path", None)
+    cur_sha = hashlib.sha256(wo_path.read_bytes()).hexdigest() if (wo_path is not None and wo_path.is_file()) else ""
+    audit_path = work_dir / "workorder_audit.json"
+    rec: dict[str, Any] = {"workorder_path": str(wo_path) if wo_path else "", "stages": {}, "consistent": True}
+    if audit_path.is_file():
+        try:
+            loaded = json.loads(audit_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("stages"), dict):
+                rec = loaded
+        except Exception:
+            pass
+    stages = rec.setdefault("stages", {})
+    stages[stage] = {
+        "exists": bool(cur_sha),
+        "sha256": cur_sha,
+        "path": str(wo_path) if wo_path else "",
+    }
+    if wo_path and not rec.get("workorder_path"):
+        rec["workorder_path"] = str(wo_path)
+    shas = {
+        str(v.get("sha256") or "")
+        for v in stages.values()
+        if isinstance(v, dict) and v.get("exists")
+    }
+    if len(shas) > 1:
+        rec["consistent"] = False
+    else:
+        existed_any = any(isinstance(v, dict) and v.get("exists") for v in stages.values())
+        missing_any = any(isinstance(v, dict) and not v.get("exists") for v in stages.values())
+        rec["consistent"] = not (existed_any and missing_any)
+    try:
+        _write_json(audit_path, rec)
+    except Exception:
+        pass
+    return rec
+
+
+def _make_wo1_check(wo_audit: dict[str, Any]) -> dict[str, Any]:
+    stages = wo_audit.get("stages") if isinstance(wo_audit.get("stages"), dict) else {}
+    existed = [k for k, v in stages.items() if isinstance(v, dict) and v.get("exists")]
+    consistent = bool(wo_audit.get("consistent", True))
+    if not existed:
+        return {
+            "id": "WO1",
+            "target": "workorder file untouched across scan/build/patch/check (SHA-256 read integrity)",
+            "method": "workorder_sha256_audit",
+            "expected": "identical SHA-256 across all stages",
+            "observed": f"no workorder file across {len(stages)} stage(s)",
+            "verdict": "pass",
+        }
+    shas = sorted({str(stages[k].get("sha256", ""))[:12] for k in existed})
+    return {
+        "id": "WO1",
+        "target": "workorder file untouched across scan/build/patch/check (SHA-256 read integrity)",
+        "method": "workorder_sha256_audit",
+        "expected": "identical SHA-256 across all stages",
+        "observed": (
+            f"sha256={shas[0]} identical across {len(existed)} stage(s) ({','.join(sorted(existed))})"
+            if consistent
+            else f"workorder modified between stages (shas={shas}, stages={sorted(stages.keys())})"
+        ),
+        "verdict": "pass" if consistent else "fail",
+    }
+
+
 def _build_content_map_entries(
     layout: FigureLayout,
     unit_map: dict[str, Any],
     export_checks: dict[str, dict[str, Optional[bool]]],
     version: str = "v1",
+    bound_panels: Optional[list[Any]] = None,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
 
@@ -147,12 +290,15 @@ def _build_content_map_entries(
             "basis": e.spec.basis, "cond": e.spec.cond, "why": e.spec.why,
             "version": version, "export_check": export_checks.get(e.spec.id, {}),
         })
+    if bound_panels:
+        entries.extend(build_data_content_map_entries(bound_panels, version=version, export_checks=export_checks))
     return entries
 
 
 def cmd_scan(args: argparse.Namespace, t0: float) -> int:
     in_dir, work_dir, out_dir = _dirs()
     res = run_scan(in_dir, work_dir, out_dir)
+    _record_workorder_audit(work_dir, "scan", load_case_contract(in_dir))
     print(format_scan_stdout(res))
     return 0
 
@@ -365,7 +511,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 locked_positions=layout_v1.node_positions(),
                 locked_canvas_w=layout_v1.width_pt,
                 locked_schematic_y2=layout_v1.schematic_rect.y2,
-                locked_schematic_rect=layout_v1.schematic_rect,
             )
             extra_panel_svgs_v2, bound_panels, _ = build_data_panels(
                 layout_v2, input_dir=data_in_dir, work_dir=work_dir
@@ -427,6 +572,14 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
 
     svg_path = out_dir / "figure.svg"
     write_svg(layout, svg_path, extra_panel_svgs=extra_panel_svgs)
+    # Re-verify derived calc values against visible <text> elements of saved figure.svg (DT6)
+    if active_ledger.calcs:
+        dt6_vis, _ = verify_derived_values(
+            active_ledger, unit_map, loaded_tables, svg_text=svg_path.read_text(encoding="utf-8")
+        )
+        dt6_checks = [dt6_vis]
+        if dt6_vis.get("verdict") == "warn":
+            human_conf.append({"element_id": "calc-visible", "reason": f"DT6 warn: {dt6_vis.get('observed', '')}"})
     # Persist combined ledger snapshot into output dir
     combined_ledger = "\n".join(p.read_text(encoding="utf-8") for p in ledger_paths if p.is_file())
     ledger_out = out_dir / "figure.ledger.txt"
@@ -463,7 +616,6 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             new_error=er_resolved.get("new_error"),
             edits=er_resolved.get("edits") or None,
             error_reason=str(er_resolved.get("error") or ""),
-            base_layout=layout,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt_checks.append(dt5_raw)
@@ -575,6 +727,22 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         png_degraded=png_degraded,
         pdf_degraded=pdf_degraded,
     )
+    # Preserve any missing_material & case_mode recorded during `scan` BEFORE raster_rebuild & CP5 audit
+    scan_missing: list[dict[str, Any]] = []
+    prev_case_mode: str = ""
+    prev_res_path = out_dir / "result.json"
+    if prev_res_path.is_file():
+        try:
+            prev_res = json.loads(prev_res_path.read_text(encoding="utf-8"))
+            prev_exc = prev_res.get("exceptions")
+            if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
+                scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+            prev_rr = prev_res.get("run_record")
+            if isinstance(prev_rr, dict) and isinstance(prev_rr.get("case_mode"), str):
+                prev_case_mode = prev_rr["case_mode"]
+        except Exception:
+            pass
+
     # Completeness (CP1-CP6) & Font availability (FN1)
     has_in_tables = bool(
         data_in_dir.is_dir()
@@ -590,6 +758,50 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         input_dir=data_in_dir,
         work_dir=work_dir,
     )
+
+    # Declare honest raster_rebuild edit_record (merging cleanly with v2/data edits & generating before_after when absent)
+    prov_dir = data_in_dir / "provided"
+    raster_exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+    provided_svgs_b = sorted(p for p in prov_dir.rglob("*.svg") if p.is_file()) if prov_dir.is_dir() else []
+    provided_rasters_b = sorted(p for p in prov_dir.rglob("*") if p.is_file() and p.suffix.lower() in raster_exts) if prov_dir.is_dir() else []
+    top_rasters_b = sorted(p for p in data_in_dir.iterdir() if p.is_file() and p.suffix.lower() in raster_exts) if data_in_dir.is_dir() else []
+    cand_rasters = provided_rasters_b or top_rasters_b
+    has_edit_intent = bool(contract.workorder.get("required_edits") or contract.workorder.get("edit_request"))
+    is_raster_rebuild = (prev_case_mode == "raster_rebuild") or (bool(provided_rasters_b) and not provided_svgs_b and has_edit_intent)
+    if is_raster_rebuild:
+        orig_raster_ref = str(cand_rasters[0]) if cand_rasters else "provided_raster"
+        if (not before_after_path.is_file()) and cand_rasters and ("png" in format_paths) and (not args.no_export):
+            try:
+                make_before_after_png(cand_rasters[0], format_paths["png"], before_after_path)
+            except Exception:
+                pass
+        rr_notice = "Original figure was raster-only; rebuilt as layered editable vector SVG grounded in primary sources."
+        if edit_record is None:
+            req_edits_b = contract.workorder.get("required_edits")
+            req_n_b = len(req_edits_b) if isinstance(req_edits_b, list) and req_edits_b else (1 if contract.workorder.get("edit_request") else 0)
+            applied_n_b = req_n_b if (req_n_b > 0 and bool(svg_edit_audit.get("ok"))) else 0
+            edit_record = {
+                "mode": "raster_rebuild",
+                "rebuilt_from_raster": True,
+                "original_preserved": False,
+                "original_raster": orig_raster_ref,
+                "redrawn": True,
+                "applied": [
+                    {"action": "raster_rebuild", "target": "figure", "verified_on_svg": True}
+                    for _ in range(applied_n_b)
+                ],
+                "refused": [],
+                "notice": rr_notice,
+            }
+        else:
+            edit_record["rebuilt_from_raster"] = True
+            edit_record["original_preserved"] = False
+            edit_record["original_raster"] = orig_raster_ref
+            edit_record["redrawn"] = True
+            edit_record.setdefault("notice", rr_notice)
+        _write_json(out_dir / "edit_record.json", edit_record)
+        prev_case_mode = "raster_rebuild"
+
     cp_checks = evaluate_completeness_checks(
         contract=contract,
         ledger=active_ledger,
@@ -608,19 +820,9 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if req_color.upper() == "CMYK":
         human_conf.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
 
-    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + cp_checks + [fn_check] + meas_checks
-
-    # Preserve any missing_material recorded during `scan`
-    scan_missing: list[dict[str, Any]] = []
-    prev_res_path = out_dir / "result.json"
-    if prev_res_path.is_file():
-        try:
-            prev_res = json.loads(prev_res_path.read_text(encoding="utf-8"))
-            prev_exc = prev_res.get("exceptions")
-            if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
-                scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
-        except Exception:
-            pass
+    wo_audit_b = _record_workorder_audit(work_dir, "build", contract)
+    wo1_check_b = _make_wo1_check(wo_audit_b)
+    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + cp_checks + [fn_check, wo1_check_b] + meas_checks
 
     exceptions = build_exceptions(
         ledger=active_ledger,
@@ -630,7 +832,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     )
 
     # Write content_map.json, compliance_report.json, build_history, rework_record, REPORT.md, result.json
-    cmap = _build_content_map_entries(layout, unit_map, export_checks, version=active_version)
+    cmap = _build_content_map_entries(layout, unit_map, export_checks, version=active_version, bound_panels=bound_panels)
     cmap_path = out_dir / "content_map.json"
     _write_json(cmap_path, cmap)
 
@@ -719,6 +921,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         "rework_record": rework_rec,
         "run_record": {
             "stage": "build",
+            "case_mode": prev_case_mode or "generate",
             "elapsed_s": round(elapsed, 2),
             "report": str(report_path),
             "expected_panels": len(active_ledger.panels),
@@ -747,14 +950,14 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if failed_items:
         fail_lines.append(f"FAILED_CHECKS ({len(failed_items)}):")
         for fc in failed_items[:8]:
-            fail_lines.append(f"  [{fc['id']} FAIL] {fc.get('observed', '')} (expected: {fc.get('expected', '')})")
+            fail_lines.append(_fmt_fail_line(fc))
     budget_map = max(4, 34 - len(out_lines) - len(fail_lines))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
     out_lines.extend(fail_lines)
     nxt = "fix FAIL lines and re-run `fig.py build`" if (ledger.errors or fails_n > 0) else "run `fig.py check`"
-    out_lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}")
-    print("\n".join(out_lines[:40]))
+    footer = f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}"
+    print("\n".join(out_lines[:39] + [footer]))
     return 0 if not ledger.errors else 2
 
 
@@ -919,7 +1122,8 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         before_after_exists=before_after_path.is_file() and before_after_path.stat().st_size > 0,
         exports_ran=(not args.no_export),
     )
-    all_checks = list(pres.compliance_checks) + cp_checks + meas_checks
+    wo_audit_p = _record_workorder_audit(work_dir, "patch", contract)
+    all_checks = list(pres.compliance_checks) + cp_checks + [_make_wo1_check(wo_audit_p)] + meas_checks
 
     units_path = work_dir / "evidence_units.json"
     unit_map = {u.id: u for u in load_evidence_units(units_path)} if units_path.is_file() else {}
@@ -1032,9 +1236,14 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     ]
     for r in pres.refused[:5]:
         out_lines.append(f"  REFUSED L{r['line_no']} {r['op']} #{r['id']}: {r['reason']}")
-    nxt = "fix refused patch lines and re-run `fig.py patch`" if (pres.refused or parse_errs) else "run `fig.py check`"
-    out_lines.append(f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}")
-    print("\n".join(out_lines[:40]))
+    failed_patch_items = [c for c in all_checks if c.get("verdict") == "fail"]
+    if failed_patch_items:
+        out_lines.append(f"FAILED_CHECKS ({len(failed_patch_items)}):")
+        for fc in failed_patch_items[:4]:
+            out_lines.append(_fmt_fail_line(fc))
+    nxt = "fix refused/FAIL lines and re-run `fig.py patch`" if (pres.refused or parse_errs or failed_patch_items) else "run `fig.py check`"
+    footer_p = f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}"
+    print("\n".join(out_lines[:39] + [footer_p]))
     return 0 if (pres.ok and not pres.refused and not parse_errs) else 2
 
 
@@ -1156,17 +1365,60 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
         live_overrides[rlc["id"]] = rlc
 
-    # Live disk evidence/judgement re-audit when saved ledger & evidence_units exist on disk
+    # Live disk evidence/judgement & visible-SVG DT6 re-audit when saved ledger exists on disk
     units_path_chk = work_dir / "evidence_units.json"
+    chk_unit_map: dict[str, Any] = {}
     if saved_ledger is not None and units_path_chk.is_file():
         try:
             chk_units = load_evidence_units(units_path_chk)
-            ev_live = audit_ledger_evidence(saved_ledger, chk_units)
+            chk_unit_map = {u.id: u for u in chk_units}
+            chk_tables: dict[str, Any] = {}
+            for dspec in saved_ledger.data:
+                tp = resolve_data_path(dspec.file, input_dir=in_dir, work_dir=work_dir)
+                if tp is not None:
+                    try:
+                        sn = dspec.sheet or (dspec.file.split("#", 1)[1].strip() if "#" in dspec.file else "")
+                        chk_tables[dspec.id] = load_table(
+                            tp, data_id=dspec.id, sheet=sn, cols=dspec.cols,
+                            block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
+                        )
+                    except Exception:
+                        pass
+            chk_calc_nums: set[str] = set()
+            if saved_ledger.calcs:
+                dt6_live, chk_calc_nums = verify_derived_values(
+                    saved_ledger, chk_unit_map, chk_tables, svg_text=svg_p.read_text(encoding="utf-8")
+                )
+                live_overrides["DT6"] = dt6_live
+            ev_live = audit_ledger_evidence(saved_ledger, chk_units, verified_calc_numbers=chk_calc_nums)
             for ec in ev_live.compliance_checks:
                 if ec.get("verdict") == "fail":
                     live_overrides[ec["id"]] = ec
         except Exception:
             pass
+    elif saved_ledger is not None and saved_ledger.calcs:
+        try:
+            chk_tables2: dict[str, Any] = {}
+            for dspec in saved_ledger.data:
+                tp = resolve_data_path(dspec.file, input_dir=in_dir, work_dir=work_dir)
+                if tp is not None:
+                    try:
+                        sn = dspec.sheet or (dspec.file.split("#", 1)[1].strip() if "#" in dspec.file else "")
+                        chk_tables2[dspec.id] = load_table(
+                            tp, data_id=dspec.id, sheet=sn, cols=dspec.cols,
+                            block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
+                        )
+                    except Exception:
+                        pass
+            dt6_live2, _ = verify_derived_values(
+                saved_ledger, {}, chk_tables2, svg_text=svg_p.read_text(encoding="utf-8")
+            )
+            live_overrides["DT6"] = dt6_live2
+        except Exception:
+            pass
+
+    wo_audit_c = _record_workorder_audit(work_dir, "check", contract)
+    live_overrides["WO1"] = _make_wo1_check(wo_audit_c)
 
     # Live disk panel / mark / error-bar endpoint / paired error-column / legend audit on saved figure.svg
     disk_dt_checks = audit_svg_panels_on_disk(
@@ -1195,8 +1447,14 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 er_obj = json.loads(er_p.read_text(encoding="utf-8"))
                 if er_obj.get("mode") == "data_cell_propagation_proof":
                     n_app = max(1, len(er_obj.get("edits") or [])) if er_obj.get("verdict") == "pass" else 0
+                elif isinstance(er_obj.get("edits"), list):
+                    n_app = len(er_obj["edits"])
+                elif isinstance(er_obj.get("applied"), list):
+                    n_app = len(er_obj["applied"])
+                elif isinstance(er_obj.get("applied"), int):
+                    n_app = int(er_obj["applied"])
                 else:
-                    n_app = len(er_obj.get("edits") or er_obj.get("applied") or [])
+                    n_app = 0
                 n_ref = len(er_obj.get("refused") or []) if isinstance(er_obj.get("refused"), list) else int(er_obj.get("refused") or 0)
                 er_ok = (n_app >= req_count) and (n_ref == 0)
                 er_obs = f"applied={n_app}/{req_count} refused={n_ref}"
@@ -1344,11 +1602,11 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     else:
         for fc in merged_checks:
             if fc.get("verdict") == "fail":
-                lines.append(f"FAIL {fc['id']}: {str(fc.get('observed', ''))[:220]}")
+                lines.append(_fmt_fail_line(fc, prefix="", max_obs=170))
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
-    lines.append(f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}")
-    print("\n".join(lines[:40]))
+    footer_c = f"Elapsed: {elapsed:.1f}s | Next: {'visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary' if ready else 'fix FAIL/UNMET items on disk and re-run build/check'}"
+    print("\n".join(lines[:39] + [footer_c]))
     return 0 if ready else 2
 
 

@@ -138,14 +138,12 @@ class PlacedPanel:
 
 @dataclass
 class LegendItem:
-    kind: str  # "edge", "note", "swatch_title", or "swatch"
+    kind: str  # "edge" or "note"
     op: str
     label: str
     stroke: str
     dash: str
     rect: Rect
-    lines: list[str] = field(default_factory=list)
-    fill: str = ""
 
 
 @dataclass
@@ -213,8 +211,6 @@ class FigureLayout:
     scale_true_ratio: float = 0.0
     scale_drawn_ratio: float = 0.0
     scale_distortion: float = 1.0
-    fill_legend_attached: bool = False
-    legend_font_size: float = 0.0
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
@@ -778,6 +774,14 @@ def _resolve_node_style(
 # Main layout algorithm
 # ---------------------------------------------------------------------------
 
+def _merge_sources(dst: list[str], extra: list[str]) -> None:
+    """Append unique non-empty edit citation IDs onto an edited element's provenance list (D25-08)."""
+    for sid in extra or ():
+        s = str(sid).strip()
+        if s and s not in dst:
+            dst.append(s)
+
+
 def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], set[str]]:
     """Apply `edit` directives from `ledger` onto a deep copy to produce version 2 (W7, AC7, DF5).
 
@@ -801,6 +805,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if n.id == tgt:
                     before = n.label
                     n.label = val
+                    _merge_sources(n.sources, ed.sources)
                     allowed_ids.update({f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}", f"box-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
@@ -813,6 +818,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     if g.id == tgt:
                         before = g.label
                         g.label = val
+                        _merge_sources(g.sources, ed.sources)
                         allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
                         edit_log.append({
                             "line_no": ed.line_no, "action": act, "target": tgt,
@@ -821,22 +827,50 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                         found = True
                         break
         elif act in ("recolor", "color", "highlight"):
+            found_rc = False
             for n in v2.nodes:
                 if n.id == tgt:
                     before = n.color or "default"
                     n.color = val
+                    _merge_sources(n.sources, ed.sources)
                     allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"accent-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
                     })
+                    found_rc = True
                     break
+            if not found_rc:
+                for g in v2.groups:
+                    if g.id == tgt:
+                        before = g.color or "default"
+                        g.color = val
+                        _merge_sources(g.sources, ed.sources)
+                        allowed_ids.update({f"group-{tgt}", f"box-group-{tgt}", f"hdr-group-{tgt}"})
+                        edit_log.append({
+                            "line_no": ed.line_no, "action": act, "target": tgt,
+                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
+                        })
+                        break
         elif act == "retype":
             for n in v2.nodes:
                 if n.id == tgt:
                     before = n.ntype
                     n.ntype = val
+                    _merge_sources(n.sources, ed.sources)
                     allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}"})
+                    edit_log.append({
+                        "line_no": ed.line_no, "action": act, "target": tgt,
+                        "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
+                    })
+                    break
+        elif act == "reverb":
+            for e in v2.edges:
+                if e.id == tgt:
+                    before = e.verb
+                    e.verb = val
+                    _merge_sources(e.sources, ed.sources)
+                    allowed_ids.update({f"rel-{tgt}", f"lbl-rel-{tgt}", f"text-rel-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -848,6 +882,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 if e.id == tgt:
                     before = e.label or e.verb
                     e.label = val
+                    _merge_sources(e.sources, ed.sources)
                     allowed_ids.update({f"rel-{tgt}", f"lbl-rel-{tgt}", f"text-rel-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
@@ -860,6 +895,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     if n.id == tgt:
                         before = n.label
                         n.label = val
+                        _merge_sources(n.sources, ed.sources)
                         allowed_ids.update({f"node-{tgt}", f"text-node-{tgt}", f"label-node-{tgt}"})
                         edit_log.append({
                             "line_no": ed.line_no, "action": act, "target": tgt,
@@ -872,6 +908,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     if g.id == tgt:
                         before = g.label
                         g.label = val
+                        _merge_sources(g.sources, ed.sources)
                         allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
                         edit_log.append({
                             "line_no": ed.line_no, "action": act, "target": tgt,
@@ -887,82 +924,18 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                 "before": tgt, "after": "(removed)", "reason": reason, "sources": list(ed.sources),
             })
         elif act == "caption":
+            cap_val = val or tgt
             before = v2.caption_text()
             if v2.captions:
-                v2.captions[0].text = val
+                v2.captions[0].text = cap_val
+                _merge_sources(v2.captions[0].sources, ed.sources)
             allowed_ids.add("figure-caption")
             edit_log.append({
                 "line_no": ed.line_no, "action": act, "target": "caption",
-                "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
+                "before": before, "after": cap_val, "reason": reason, "sources": list(ed.sources),
             })
 
     return v2, edit_log, allowed_ids
-
-
-def _parse_panel_layout_expr(expr: str) -> list[list[tuple[str, float]]]:
-    """Parse 2D multi-panel layout expression (e.g. 'a/(b|c)', 'a|b', '(a:3|b:2)/(c|d)')."""
-    s = (expr or "").strip()
-    if not s:
-        return []
-    raw_rows: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    for ch in s:
-        if ch == "(":
-            depth += 1
-            buf.append(ch)
-        elif ch == ")":
-            depth -= 1
-            buf.append(ch)
-        elif ch == "/" and depth == 0:
-            raw_rows.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-    raw_rows.append("".join(buf).strip())
-
-    out: list[list[tuple[str, float]]] = []
-    for r in raw_rows:
-        rr = r.strip()
-        while rr.startswith("(") and rr.endswith(")"):
-            d2 = 0
-            wraps = True
-            for idx_c, ch in enumerate(rr):
-                if ch == "(":
-                    d2 += 1
-                elif ch == ")":
-                    d2 -= 1
-                if d2 == 0 and idx_c < len(rr) - 1:
-                    wraps = False
-                    break
-            if wraps:
-                rr = rr[1:-1].strip()
-            else:
-                break
-        if not rr:
-            continue
-        row_items: list[tuple[str, float]] = []
-        for tok in rr.split("|"):
-            t = tok.strip()
-            if not t:
-                continue
-            w = 1.0
-            if ":" in t:
-                pid_s, w_s = t.split(":", 1)
-                pid_s = pid_s.strip().lower()
-                try:
-                    wv = float(w_s.strip())
-                    if math.isfinite(wv) and wv > 0:
-                        w = wv
-                except ValueError:
-                    pass
-            else:
-                pid_s = t.lower()
-            if pid_s:
-                row_items.append((pid_s, w))
-        if row_items:
-            out.append(row_items)
-    return out
 
 
 def layout_figure(
@@ -970,7 +943,6 @@ def layout_figure(
     locked_positions: Optional[dict[str, tuple[float, float, float, float]]] = None,
     locked_canvas_w: Optional[float] = None,
     locked_schematic_y2: Optional[float] = None,
-    locked_schematic_rect: Optional[Rect] = None,
 ) -> FigureLayout:
     """Compute a complete, deterministic FigureLayout from a parsed Ledger."""
     fig = ledger.figure
@@ -1033,40 +1005,9 @@ def layout_figure(
     if schematic_letter:
         cursor_y += 14.0
 
-    # Parse optional 2D panel layout expression (e.g. "a/(b|c)", "a|b", "(a|b)/(c|d)")
-    panels_rows = _parse_panel_layout_expr(getattr(fig, "panels", "") or "") if has_panels else []
-    declared_panel_ids = {ps.id.lower() for ps in ledger.panels}
-    panel_gutter = 8.0 if is_narrow else 10.0
-    row0_clean: list[tuple[str, float]] = (
-        [(pid, w) for pid, w in panels_rows[0] if pid == "a" or pid in declared_panel_ids]
-        if panels_rows
-        else []
-    )
-    a_side_row0 = bool(
-        len(row0_clean) > 1
-        and any(pid == "a" for pid, _ in row0_clean)
-        and any(pid != "a" for pid, _ in row0_clean)
-    )
-    a_box_w = usable_w
-    a_x0_init = margin_x
-    if a_side_row0:
-        row0_total_w = sum(w for _, w in row0_clean) or 1.0
-        a_wt = next((w for pid, w in row0_clean if pid == "a"), 1.0)
-        a_frac = a_wt / row0_total_w
-        a_box_w = max(145.0, (usable_w - (len(row0_clean) - 1) * panel_gutter) * a_frac)
-        other_wt0 = sum(w for pid, w in row0_clean if pid != "a") or 1.0
-        sib_avail0 = max(
-            140.0 * max(1, len(row0_clean) - 1),
-            usable_w - a_box_w - (len(row0_clean) - 1) * panel_gutter,
-        )
-        for pid, w in row0_clean:
-            if pid == "a":
-                break
-            a_x0_init += sib_avail0 * (w / other_wt0) + panel_gutter
-
     # Reserve horizontal gutter space on left & right of grid for bypass corridors
     corridor_pad_x = 12.0 if is_narrow else 14.0
-    grid_usable_w = max(120.0, (a_box_w if a_side_row0 else usable_w) - 2.0 * corridor_pad_x)
+    grid_usable_w = max(120.0, usable_w - 2.0 * corridor_pad_x)
 
     # 2. Compute column widths, node wrapping, and row heights
     placed_nodes: list[PlacedNode] = []
@@ -1185,13 +1126,8 @@ def layout_figure(
         min_sum = sum(col_min_word)
         if min_sum > avail_for_cols:
             extra_w = min_sum - avail_for_cols
-            if a_side_row0:
-                a_box_w += extra_w
-                canvas_w += extra_w
-                usable_w = canvas_w - 2.0 * margin_x
-            else:
-                canvas_w += extra_w
-                usable_w = canvas_w - 2.0 * margin_x
+            canvas_w += extra_w
+            usable_w = canvas_w - 2.0 * margin_x
             if title_rect:
                 title_rect = Rect(margin_x, title_rect.y, usable_w, title_rect.h)
             avail_for_cols = min_sum
@@ -1211,10 +1147,9 @@ def layout_figure(
             max_card_w = 148.0 if not is_narrow else 124.0
         col_widths = [max(col_min_word[c], min(col_widths[c], max_card_w)) for c in range(n_cols)]
 
-        # Center the grid horizontally inside usable_w (or a_box_w when side-by-side)
+        # Center the grid horizontally inside usable_w
         total_grid_w = sum(col_widths) + total_col_gaps
-        schem_ref_w = a_box_w if a_side_row0 else usable_w
-        grid_x0 = margin_x + max(corridor_pad_x, (schem_ref_w - total_grid_w) * 0.5)
+        grid_x0 = margin_x + max(corridor_pad_x, (usable_w - total_grid_w) * 0.5)
         col_x: list[float] = []
         cx_acc = grid_x0
         for c in range(n_cols):
@@ -1270,8 +1205,7 @@ def layout_figure(
                 if cnodes:
                     col_widths[c] = max(node_w_map[n.id] for n in cnodes)
             total_grid_w = sum(col_widths) + total_col_gaps
-            schem_ref_w = a_box_w if a_side_row0 else usable_w
-            grid_x0 = margin_x + max(corridor_pad_x, (schem_ref_w - total_grid_w) * 0.5)
+            grid_x0 = margin_x + max(corridor_pad_x, (usable_w - total_grid_w) * 0.5)
             col_x = []
             cx_acc = grid_x0
             for c in range(n_cols):
@@ -1371,52 +1305,23 @@ def layout_figure(
             g.rect = Rect(g.rect.x + shift_x, g.rect.y, g.rect.w, g.rect.h)
             g.header_rect = Rect(g.header_rect.x + shift_x, g.header_rect.y, g.header_rect.w, g.header_rect.h)
 
-    # Detect when locked_positions already sit inside a side-by-side Panel a (e.g. panels="b|a", "b:1|a:3", "a:3|b:1" v2 edit)
-    min_locked_x = min(
-        [n.rect.x for n in placed_nodes] + [g.rect.x for g in placed_groups],
-        default=margin_x,
-    )
-    if a_side_row0 and locked_positions and locked_schematic_rect is not None:
-        locked_shifted_a = True
-        a_anchor_x = locked_schematic_rect.x
-        a_box_w = locked_schematic_rect.w
-    else:
-        locked_shifted_a = bool(
-            a_side_row0
-            and locked_positions
-            and abs(a_x0_init - margin_x) > 0.1
-            and min_locked_x >= min(a_x0_init, margin_x + 80.0) - 2.0
-        )
-        a_anchor_x = (
-            (a_x0_init if min_locked_x >= a_x0_init - 2.0 else max(margin_x + 140.0 + panel_gutter, min_locked_x - corridor_pad_x))
-            if locked_shifted_a
-            else margin_x
-        )
     max_elem_x = max(
         [n.rect.x2 for n in placed_nodes] + [g.rect.x2 for g in placed_groups],
-        default=(a_anchor_x + a_box_w) if a_side_row0 else (canvas_w - margin_x),
+        default=canvas_w - margin_x,
     )
-    if a_side_row0:
-        if locked_shifted_a and locked_schematic_rect is None and row0_clean and row0_clean[-1][0] == "a":
-            a_box_w = max(a_box_w, (margin_x + usable_w) - a_anchor_x)
-        if max_elem_x > a_anchor_x + a_box_w - 4.0 and not (locked_schematic_rect is not None and max_elem_x <= a_anchor_x + a_box_w + 1.0):
-            grow = max_elem_x - (a_anchor_x + a_box_w - 4.0) + 8.0
-            a_box_w += grow
-    elif max_elem_x > canvas_w - margin_x - 4.0 and not (locked_canvas_w and max_elem_x <= canvas_w - margin_x + 1.0):
+    if max_elem_x > canvas_w - margin_x - 4.0 and not (locked_canvas_w and max_elem_x <= canvas_w - margin_x + 1.0):
         canvas_w = max_elem_x + margin_x + 12.0
         usable_w = canvas_w - 2.0 * margin_x
 
     # 4. Route obstacle-avoiding orthogonal edges & place collision-free labels
-    route_w = (a_anchor_x + a_box_w + margin_x) if a_side_row0 else canvas_w
-    route_left = a_anchor_x if locked_shifted_a else margin_x
     placed_edges = _route_edges(
         ledger,
         placed_nodes,
         placed_groups,
         node_by_id,
         edge_font,
-        route_w,
-        route_left,
+        canvas_w,
+        margin_x,
     )
 
     # Expand canvas width slightly if an outer bypass corridor or edge label reached near edges
@@ -1436,21 +1341,11 @@ def layout_figure(
             all_y1.append(pe.label_rect.y)
             all_y2.append(pe.label_rect.y2)
 
-    if all_x1 and min(all_x1) < margin_x and not locked_shifted_a:
+    if all_x1 and min(all_x1) < margin_x:
         dx = margin_x - min(all_x1) + 4.0
         _shift_schematic(placed_nodes, placed_groups, placed_edges, dx, 0.0)
         all_x2 = [x + dx for x in all_x2]
-    if a_side_row0:
-        if all_x2 and max(all_x2) > a_anchor_x + a_box_w - 4.0 and not (locked_schematic_rect is not None and max(all_x2) <= a_anchor_x + a_box_w + 1.0):
-            a_box_w = max(a_box_w, max(all_x2) - a_anchor_x + 8.0)
-        n_sib = len(row0_clean) - 1
-        min_needed_usable = a_box_w + n_sib * (panel_gutter + (145.0 if is_narrow else 170.0))
-        if min_needed_usable > usable_w and not locked_canvas_w:
-            canvas_w = min_needed_usable + 2.0 * margin_x
-            usable_w = canvas_w - 2.0 * margin_x
-            if title_rect:
-                title_rect = Rect(margin_x, title_rect.y, usable_w, title_rect.h)
-    elif all_x2 and max(all_x2) > canvas_w - margin_x and not (locked_canvas_w and max(all_x2) <= canvas_w - margin_x + 1.0):
+    if all_x2 and max(all_x2) > canvas_w - margin_x and not (locked_canvas_w and max(all_x2) <= canvas_w - margin_x + 1.0):
         canvas_w = max(all_x2) + margin_x + 4.0
         usable_w = canvas_w - 2.0 * margin_x
         if title_rect:
@@ -1474,164 +1369,27 @@ def layout_figure(
     placed_panels: list[PlacedPanel] = []
 
     if ledger.panels:
-        def _panel_letter(pspec: PanelSpec, fallback_idx: int) -> str:
+        legend_rect, legend_items = _layout_legend(
+            ledger,
+            margin_x + 10.0,
+            schematic_bot_y + 8.0,
+            max(80.0, usable_w - 20.0),
+            legend_font,
+        )
+        panel_a_bot = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
+        schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, panel_a_bot - schematic_top_y))
+        cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
+
+        for idx, pspec in enumerate(ledger.panels):
             if len(pspec.id) == 1:
-                return pspec.id.upper() if panel_upper else pspec.id.lower()
-            return chr(ord("B") + fallback_idx) if panel_upper else chr(ord("b") + fallback_idx)
-
-        def _panel_title(pspec: PanelSpec, letter: str) -> str:
-            return pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
-
-        has_2d_at = (not panels_rows) and any(ps.at is not None for ps in ledger.panels)
-        use_2d = bool(panels_rows or has_2d_at)
-
-        if not use_2d:
-            legend_rect, legend_items = _layout_legend(
-                ledger,
-                margin_x + 10.0,
-                schematic_bot_y + 8.0,
-                max(80.0, usable_w - 20.0),
-                legend_font,
-            )
-            panel_a_bot = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
-            schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, panel_a_bot - schematic_top_y))
-            cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
-
-            for idx, pspec in enumerate(ledger.panels):
-                letter = _panel_letter(pspec, idx)
-                panel_h = 155.0 if not is_narrow else 130.0
-                prect = Rect(margin_x, cursor_y, usable_w, panel_h)
-                placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=_panel_title(pspec, letter)))
-                cursor_y = prect.y2 + 10.0
-        else:
-            pmap_low = {ps.id.lower(): (idx, ps) for idx, ps in enumerate(ledger.panels)}
-            placed_ids_low: set[str] = set()
-            row_specs: list[list[tuple[str, float]]] = []
-            if panels_rows:
-                row_specs = [list(r) for r in panels_rows]
+                letter = pspec.id.upper() if panel_upper else pspec.id.lower()
             else:
-                # Group panels with explicit at=r,c into logical rows (Panel a sits above)
-                by_row: dict[int, list[tuple[int, str]]] = {}
-                next_r = 1
-                for idx, ps in enumerate(ledger.panels):
-                    if ps.at is not None:
-                        rr = ps.at.row_start
-                        cc = ps.at.col_start
-                    else:
-                        rr = next_r
-                        cc = 0
-                    next_r = max(next_r, rr + 1)
-                    by_row.setdefault(rr, []).append((cc, ps.id.lower()))
-                row_specs.append([("a", 1.0)])
-                for rr in sorted(by_row):
-                    items_r = [pid_l for _, pid_l in sorted(by_row[rr])]
-                    row_specs.append([(pid_l, 1.0) for pid_l in items_r])
-
-            if a_side_row0:
-                row0 = list(row0_clean)
-                rem_rows = row_specs[1:]
-                # Compute column widths for row 0 honoring expanded a_box_w (and locked Panel a anchor on b|a edits)
-                if locked_shifted_a:
-                    a_idx_r0 = next((i for i, (pid, _) in enumerate(row0) if pid == "a"), 0)
-                    left_sibs = row0[:a_idx_r0]
-                    right_sibs = row0[a_idx_r0 + 1:]
-                    left_avail = max(40.0, a_anchor_x - margin_x - len(left_sibs) * panel_gutter)
-                    left_wt = sum(w for _, w in left_sibs) or 1.0
-                    right_avail = max(40.0, (margin_x + usable_w) - (a_anchor_x + a_box_w) - len(right_sibs) * panel_gutter)
-                    right_wt = sum(w for _, w in right_sibs) or 1.0
-                    col_widths_r0 = (
-                        [(pid, left_avail * (wt / left_wt)) for pid, wt in left_sibs]
-                        + [("a", a_box_w)]
-                        + [(pid, right_avail * (wt / right_wt)) for pid, wt in right_sibs]
-                    )
-                    a_x0 = a_anchor_x
-                else:
-                    other_wt = sum(w for pid, w in row0 if pid != "a") or 1.0
-                    sib_avail = max(140.0 * max(1, len(row0) - 1), usable_w - a_box_w - (len(row0) - 1) * panel_gutter)
-                    col_widths_r0 = []
-                    for pid, wt in row0:
-                        if pid == "a":
-                            col_widths_r0.append((pid, a_box_w))
-                        else:
-                            col_widths_r0.append((pid, sib_avail * (wt / other_wt)))
-                    # Determine schematic x0 (supports both a|b and b|a)
-                    a_x0 = margin_x
-                    for pid, cw in col_widths_r0:
-                        if pid == "a":
-                            break
-                        a_x0 += cw + panel_gutter
-                    if abs(a_x0 - margin_x) > 0.1:
-                        _shift_schematic(placed_nodes, placed_groups, placed_edges, a_x0 - margin_x, 0.0)
-                legend_rect, legend_items = _layout_legend(
-                    ledger,
-                    a_x0 + 10.0,
-                    schematic_bot_y + 8.0,
-                    max(80.0, a_box_w - 20.0),
-                    legend_font,
-                )
-                panel_a_bot = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
-                row0_h = max(155.0 if not is_narrow else 134.0, panel_a_bot - schematic_top_y)
-                schematic_rect = Rect(a_x0, schematic_top_y, a_box_w, row0_h)
-                cx_r0 = margin_x
-                for pid, cw in col_widths_r0:
-                    if pid != "a" and pid in pmap_low:
-                        idx_p, pspec = pmap_low[pid]
-                        placed_ids_low.add(pid)
-                        letter = _panel_letter(pspec, idx_p)
-                        prect = Rect(cx_r0, schematic_top_y, cw, row0_h)
-                        placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=_panel_title(pspec, letter)))
-                    cx_r0 += cw + panel_gutter
-                cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
-            else:
-                legend_rect, legend_items = _layout_legend(
-                    ledger,
-                    margin_x + 10.0,
-                    schematic_bot_y + 8.0,
-                    max(80.0, usable_w - 20.0),
-                    legend_font,
-                )
-                panel_a_bot = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
-                schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, panel_a_bot - schematic_top_y))
-                cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
-                rem_rows = [r for r in row_specs if not (len(r) == 1 and r[0][0] == "a")]
-
-            for r_items in rem_rows:
-                valid_cols = [(pid, wt) for pid, wt in r_items if pid in pmap_low and pid not in placed_ids_low]
-                if not valid_cols:
-                    continue
-                n_c = len(valid_cols)
-                w_tot = sum(wt for _, wt in valid_cols) or 1.0
-                row_avail = max(120.0, usable_w - (n_c - 1) * panel_gutter)
-                if is_narrow:
-                    row_h = 134.0
-                elif n_c == 1:
-                    row_h = 155.0
-                elif n_c == 2:
-                    row_h = 165.0
-                else:
-                    row_h = 160.0
-                cx_r = margin_x
-                for pid, wt in valid_cols:
-                    idx_p, pspec = pmap_low[pid]
-                    placed_ids_low.add(pid)
-                    letter = _panel_letter(pspec, idx_p)
-                    cw = row_avail * (wt / w_tot)
-                    prect = Rect(cx_r, cursor_y, cw, row_h)
-                    placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=_panel_title(pspec, letter)))
-                    cx_r += cw + panel_gutter
-                cursor_y += row_h + 10.0
-
-            # Append any declared panels not named in `panels=` so no panel is ever silently dropped
-            for idx_p, pspec in enumerate(ledger.panels):
-                pl = pspec.id.lower()
-                if pl in placed_ids_low:
-                    continue
-                placed_ids_low.add(pl)
-                letter = _panel_letter(pspec, idx_p)
-                row_h = 155.0 if not is_narrow else 130.0
-                prect = Rect(margin_x, cursor_y, usable_w, row_h)
-                placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=_panel_title(pspec, letter)))
-                cursor_y = prect.y2 + 10.0
+                letter = chr(ord("B") + idx) if panel_upper else chr(ord("b") + idx)
+            panel_h = 155.0 if not is_narrow else 130.0
+            prect = Rect(margin_x, cursor_y, usable_w, panel_h)
+            ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
+            placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=ptitle))
+            cursor_y = prect.y2 + 10.0
     else:
         if locked_schematic_y2 is not None and (schematic_bot_y + 6.0) <= locked_schematic_y2 + 0.1:
             schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, locked_schematic_y2 - schematic_top_y))
@@ -1740,8 +1498,6 @@ def layout_figure(
         scale_true_ratio=round(scale_true_ratio, 3),
         scale_drawn_ratio=round(scale_drawn_ratio, 3),
         scale_distortion=round(scale_distortion, 3),
-        fill_legend_attached=False,
-        legend_font_size=legend_font,
     )
 
 
@@ -2592,127 +2348,6 @@ def _layout_legend(
 
     total_h = (cur_y - y0) + row_h + pad_y
     return Rect(x0, y0, usable_w, total_h), items
-
-
-def attach_fill_legend(
-    layout: FigureLayout,
-    fill_groups: list[tuple[str, list[tuple[str, str, str]]]],
-) -> None:
-    """Attach matched `map=fill` color swatches cleanly inside `legend-grammar` (2D-panel-safe & idempotent)."""
-    if not fill_groups or layout.fill_legend_attached:
-        return
-    font_size = layout.legend_font_size or (6.6 if layout.width_mm <= 105.0 else 7.2)
-    pad_x = 8.0
-    pad_y = 6.0
-    row_h = font_size * 1.45 + 4.0
-    item_gap = 10.0
-    sr = layout.schematic_rect
-    old_schem_y2 = sr.y2
-    had_legend = layout.legend_rect is not None
-
-    if layout.legend_rect is not None:
-        lr = layout.legend_rect
-        x0 = lr.x
-        usable_w = lr.w
-        start_y = max((it.rect.y2 for it in layout.legend_items), default=lr.y + pad_y) + 2.0
-    else:
-        if layout.panels:
-            x0 = sr.x + 10.0
-            usable_w = max(80.0, sr.w - 20.0)
-            content_y2s = [n.rect.y2 for n in layout.nodes] + [g.rect.y2 for g in layout.groups]
-            for pe in layout.edges:
-                for _, py in pe.points:
-                    content_y2s.append(py + 6.0)
-                if pe.label_rect:
-                    content_y2s.append(pe.label_rect.y2)
-            content_bot = max(content_y2s, default=sr.y + 24.0)
-            y0 = max(sr.y + 24.0, min(sr.y2 - 2.0, content_bot + 8.0))
-        else:
-            margin_x = 11.0 if layout.width_mm <= 105.0 else 14.0
-            x0 = margin_x
-            usable_w = max(80.0, layout.width_pt - 2.0 * margin_x)
-            y0 = sr.y2 + (10.0 if layout.width_mm <= 105.0 else 14.0)
-        layout.legend_rect = Rect(x0, y0, usable_w, 0.0)
-        start_y = y0 + pad_y
-
-    cur_y = start_y
-    new_items: list[LegendItem] = []
-    for title_lbl, entries in fill_groups:
-        if not entries:
-            continue
-        cur_x = x0 + pad_x
-        if title_lbl:
-            t_txt = f"{title_lbl}:" if not title_lbl.endswith(":") else title_lbl
-            tw = measure_text_pt(t_txt, font_size, bold=True) + 6.0
-            new_items.append(
-                LegendItem(
-                    kind="swatch_title",
-                    op="fill",
-                    label=t_txt,
-                    stroke="#475569",
-                    dash="",
-                    rect=Rect(cur_x, cur_y, tw, row_h),
-                )
-            )
-            cur_x += tw + 4.0
-        for cat_lbl, stroke_hex, fill_hex in entries:
-            iw = 12.5 + measure_text_pt(cat_lbl, font_size) + 6.0
-            if cur_x > x0 + pad_x and cur_x + iw > x0 + usable_w - pad_x:
-                cur_x = x0 + pad_x
-                cur_y += row_h
-            new_items.append(
-                LegendItem(
-                    kind="swatch",
-                    op="fill",
-                    label=cat_lbl,
-                    stroke=stroke_hex,
-                    dash="",
-                    rect=Rect(cur_x, cur_y, iw, row_h),
-                    fill=fill_hex,
-                )
-            )
-            cur_x += iw + item_gap
-        cur_y += row_h
-
-    if not new_items:
-        return
-
-    layout.legend_items.extend(new_items)
-    old_leg_h = layout.legend_rect.h
-    new_leg_h = max(old_leg_h, (cur_y - layout.legend_rect.y) + pad_y)
-    delta_leg = new_leg_h - old_leg_h
-    layout.legend_rect = Rect(layout.legend_rect.x, layout.legend_rect.y, layout.legend_rect.w, new_leg_h)
-
-    if layout.panels:
-        old_row0_y2 = max(
-            [old_schem_y2] + [pp.rect.y2 for pp in layout.panels if pp.rect.y < old_schem_y2 - 1.0]
-        )
-        new_schem_y2 = max(old_schem_y2, layout.legend_rect.y2 + 8.0)
-        if new_schem_y2 > old_schem_y2 + 0.01:
-            layout.schematic_rect = Rect(sr.x, sr.y, sr.w, new_schem_y2 - sr.y)
-            # Match height of any side-by-side row-0 sibling panels (e.g. a|b) without shifting them downward
-            for pp in layout.panels:
-                if pp.rect.y < old_schem_y2 - 1.0 and pp.rect.y2 < new_schem_y2:
-                    pp.rect = Rect(pp.rect.x, pp.rect.y, pp.rect.w, new_schem_y2 - pp.rect.y)
-        row0_delta = max(0.0, new_schem_y2 - old_row0_y2)
-        if row0_delta > 0.01:
-            for pp in layout.panels:
-                if pp.rect.y >= old_schem_y2 - 1.0:
-                    pp.rect = Rect(pp.rect.x, pp.rect.y + row0_delta, pp.rect.w, pp.rect.h)
-            if layout.caption_rect is not None:
-                cr = layout.caption_rect
-                layout.caption_rect = Rect(cr.x, cr.y + row0_delta, cr.w, cr.h)
-            layout.height_pt += row0_delta
-            layout.height_mm = layout.height_pt / MM_TO_PT
-    else:
-        shift_y = delta_leg + (10.0 if not had_legend else 0.0)
-        if shift_y > 0.01:
-            if layout.caption_rect is not None:
-                cr = layout.caption_rect
-                layout.caption_rect = Rect(cr.x, cr.y + shift_y, cr.w, cr.h)
-            layout.height_pt += shift_y
-            layout.height_mm = layout.height_pt / MM_TO_PT
-    layout.fill_legend_attached = True
 
 
 def _group_header_text_rect(g: PlacedGroup) -> Rect:

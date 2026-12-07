@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.4.6"
+__version__ = "0.4.7"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
@@ -14,7 +14,6 @@ EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
 BASIS_VALUES = ("direct", "perturbation", "hedged", "figure", "workorder")
 GAP_KINDS = ("missing", "conflict", "undecidable")
-VALID_CHARTS = ("bar", "hbar", "line", "scatter")
 
 # Journal width presets in mm (final print width).
 SIZE_WIDTH_MM = {
@@ -61,6 +60,16 @@ NODE_STYLES = {
     # Device / material layers
     "layer":        {"fill": "#FEF3C7", "stroke": "#92400E", "accent": "#D97706", "rx": 2.0,  "text": "#111827"},
     "electrode":    {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 2.0,  "text": "#111827"},
+    # Discipline-neutral entities / sites / materials / methods / cells / states / steps / modules
+    "entity":       {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 6.0,  "text": "#111827"},
+    "site":         {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 6.0,  "text": "#111827"},
+    "surface":      {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 3.0,  "text": "#111827"},
+    "material":     {"fill": "#F1F5F9", "stroke": "#475569", "accent": "#64748B", "rx": 4.0,  "text": "#111827"},
+    "method":       {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
+    "cell":         {"fill": "#FFF7ED", "stroke": "#C2410C", "accent": "#EA580C", "rx": 9.0,  "text": "#111827"},
+    "state":        {"fill": "#F5F3FF", "stroke": "#6D28D9", "accent": "#7C3AED", "rx": 8.0,  "text": "#111827"},
+    "step":         {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
+    "module":       {"fill": "#F1F5F9", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
     # Default
     "default":      {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
 }

@@ -16,13 +16,12 @@ A bad line produces a LedgerError with its line number and never voids other lin
 from __future__ import annotations
 
 import copy
-import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import BASIS_VALUES, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS, VALID_CHARTS
+from . import BASIS_VALUES, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _AT_RE = re.compile(r"^r?(\d+)(?:-r?(\d+))?,c?(\d+)(?:-c?(\d+))?$", re.IGNORECASE)
@@ -70,7 +69,6 @@ class FigureSpec:
     source_file: str = "ledger.txt"
     sources: list[str] = field(default_factory=list)
     extra: dict[str, str] = field(default_factory=dict)
-    panels: str = ""
 
 
 @dataclass
@@ -138,7 +136,7 @@ class DataSpec:
     value: str = ""
     err: str = ""
     unit: str = ""
-    map_target: str = ""
+    map_target: str = "fill"
     legend: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -178,13 +176,6 @@ class PanelSpec:
     source_file: str = "ledger.txt"
     raw_line: str = ""
     extra: dict[str, str] = field(default_factory=dict)
-    xlabel: str = ""
-    ylabel: str = ""
-    scale: str = "linear"
-    fit: str = ""
-    color_by: str = ""
-    hline: str = ""
-    vline: str = ""
 
 
 @dataclass
@@ -248,89 +239,6 @@ class Ledger:
 
     def caption_text(self) -> str:
         return " ".join(c.text.strip() for c in self.captions if c.text.strip())
-
-
-def _validate_panels_expr(expr: str) -> Optional[str]:
-    """Validate 2D multi-panel layout expression like 'a/(b|c)', 'a|b', or '(a:3|b:2)/(c|d)'."""
-    s = (expr or "").strip()
-    if not s:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_|/:.\s()-]+", s):
-        return "contains invalid characters; use panel ids with '/', '|', '()', optional ':weight'"
-    depth = 0
-    for ch in s:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                return "unmatched ')'"
-    if depth != 0:
-        return "unmatched '('"
-    # Split top-level rows by '/'
-    rows: list[str] = []
-    buf: list[str] = []
-    d = 0
-    for ch in s:
-        if ch == "(":
-            d += 1
-            buf.append(ch)
-        elif ch == ")":
-            d -= 1
-            buf.append(ch)
-        elif ch == "/" and d == 0:
-            rows.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-    rows.append("".join(buf).strip())
-    if any(not r for r in rows):
-        return "empty row around '/'"
-    seen_ids: set[str] = set()
-    for r in rows:
-        rr = r
-        while rr.startswith("(") and rr.endswith(")"):
-            # Only strip outer parens if they match each other
-            d2 = 0
-            wraps = True
-            for idx_c, ch in enumerate(rr):
-                if ch == "(":
-                    d2 += 1
-                elif ch == ")":
-                    d2 -= 1
-                if d2 == 0 and idx_c < len(rr) - 1:
-                    wraps = False
-                    break
-            if wraps:
-                rr = rr[1:-1].strip()
-            else:
-                break
-        if not rr:
-            return "empty group '()'"
-        if "/" in rr:
-            return "nested '/' inside row is not supported; use top-level '/' for rows and '|' for columns"
-        cols = [c.strip() for c in rr.split("|")]
-        if any(not c for c in cols):
-            return "empty column around '|'"
-        for tok in cols:
-            if ":" in tok:
-                pid_s, w_s = tok.split(":", 1)
-                pid_s = pid_s.strip()
-                try:
-                    wv = float(w_s.strip())
-                except ValueError:
-                    return f"non-numeric weight in {tok!r}"
-                if (not math.isfinite(wv)) or wv <= 0:
-                    return f"weight must be a finite positive number in {tok!r}"
-            else:
-                pid_s = tok.strip()
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", pid_s):
-                return f"invalid panel token {tok!r}"
-            pl = pid_s.lower()
-            if pl in seen_ids:
-                return f"duplicate panel id {pid_s!r} in panels expression"
-            seen_ids.add(pl)
-    return None
 
 
 def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[str]]:
@@ -543,21 +451,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            panels_expr = kv.get("panels", ledger.figure.panels).strip()
-            if panels_expr:
-                p_err = _validate_panels_expr(panels_expr)
-                if p_err:
-                    ledger.errors.append(
-                        LedgerError(
-                            line_no=line_no,
-                            code="INVALID_PANELS",
-                            message=f"Invalid panels={panels_expr!r}: {p_err}",
-                            source_file=source_name,
-                            raw_line=raw,
-                        )
-                    )
-                    panels_expr = ""
-            known = {"kind", "size", "font", "title", "subtitle", "scale", "journal", "width_mm", "panels"}
+            known = {"kind", "size", "font", "title", "subtitle", "scale", "journal", "width_mm"}
             ledger.figure = FigureSpec(
                 kind=kind,
                 size=kv.get("size", ledger.figure.size).lower(),
@@ -571,7 +465,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 source_file=source_name,
                 sources=sources,
                 extra={k: v for k, v in kv.items() if k not in known},
-                panels=panels_expr,
             )
 
         elif cmd == "group":
@@ -825,7 +718,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     value=kv.get("value", ""),
                     err=kv.get("err", ""),
                     unit=kv.get("unit", ""),
-                    map_target=kv.get("map", "").strip().lower(),
+                    map_target=kv.get("map", "fill"),
                     legend=kv.get("legend", ""),
                     sources=sources,
                     line_no=line_no,
@@ -917,39 +810,13 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            chart_t = kv.get("chart", "bar").strip().lower()
-            if chart_t not in VALID_CHARTS:
+            chart_t = kv.get("chart", "bar").lower()
+            if chart_t not in ("bar", "line"):
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
                         code="INVALID_CHART",
-                        message=f"panel {pid!r} unsupported chart {chart_t!r}; expected {'|'.join(VALID_CHARTS)}",
-                        source_file=source_name,
-                        raw_line=raw,
-                    )
-                )
-                continue
-            scale_raw = kv.get("scale", "linear").strip().lower()
-            scale_t = "log" if scale_raw in ("log", "log10") else ("linear" if scale_raw in ("linear", "lin", "") else scale_raw)
-            if scale_t not in ("linear", "log"):
-                ledger.errors.append(
-                    LedgerError(
-                        line_no=line_no,
-                        code="INVALID_SCALE",
-                        message=f"panel {pid!r} unsupported scale {scale_raw!r}; expected linear|log",
-                        source_file=source_name,
-                        raw_line=raw,
-                    )
-                )
-                continue
-            fit_raw = kv.get("fit", "").strip().lower()
-            fit_t = "linear" if fit_raw in ("linear", "ols") else ("" if fit_raw in ("", "none") else fit_raw)
-            if fit_t not in ("", "linear"):
-                ledger.errors.append(
-                    LedgerError(
-                        line_no=line_no,
-                        code="INVALID_FIT",
-                        message=f"panel {pid!r} unsupported fit {fit_raw!r}; expected ols|linear",
+                        message=f"panel {pid!r} unsupported chart {chart_t!r}; expected bar|line",
                         source_file=source_name,
                         raw_line=raw,
                     )
@@ -957,11 +824,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
             seen_panels.add(pid)
-            known = {
-                "chart", "data", "x", "y", "err", "unit", "title", "at",
-                "xlabel", "x_label", "ylabel", "y_label", "scale", "fit",
-                "color_by", "group", "hline", "vline",
-            }
+            known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
             ledger.panels.append(
                 PanelSpec(
                     id=pid,
@@ -978,13 +841,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     source_file=source_name,
                     raw_line=raw,
                     extra={k: v for k, v in kv.items() if k not in known},
-                    xlabel=kv.get("xlabel", kv.get("x_label", "")).strip(),
-                    ylabel=kv.get("ylabel", kv.get("y_label", "")).strip(),
-                    scale=scale_t,
-                    fit=fit_t,
-                    color_by=kv.get("color_by", kv.get("group", "")).strip(),
-                    hline=kv.get("hline", "").strip(),
-                    vline=kv.get("vline", "").strip(),
                 )
             )
 
@@ -1142,6 +998,13 @@ def _validate_cross_references(ledger: Ledger) -> None:
             )
 
 
+def _merge_edit_sources(dst: list[str], extra: list[str]) -> None:
+    for sid in extra or ():
+        s = str(sid).strip()
+        if s and s not in dst:
+            dst.append(s)
+
+
 def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
     """Return (v2_ledger, change_records) by applying `edit` lines to a copy of ledger."""
     v2 = copy.deepcopy(ledger)
@@ -1163,33 +1026,68 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].label
                 nmap[ed.target].label = ed.value
+                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].label
                 gmap[ed.target].label = ed.value
+                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "recolor":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].color
                 nmap[ed.target].color = ed.value
+                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].color
                 gmap[ed.target].color = ed.value
+                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "retype" and ed.target in nmap:
             rec["before"] = nmap[ed.target].ntype
             nmap[ed.target].ntype = ed.value
+            _merge_edit_sources(nmap[ed.target].sources, ed.sources)
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "reverb" and ed.target in emap:
             rec["before"] = emap[ed.target].verb
             emap[ed.target].verb = ed.value
+            _merge_edit_sources(emap[ed.target].sources, ed.sources)
             rec["after"] = ed.value
+            rec["applied"] = True
+        elif ed.action in ("relabel", "verb"):
+            if ed.target in emap:
+                rec["before"] = emap[ed.target].label or emap[ed.target].verb
+                emap[ed.target].label = ed.value
+                _merge_edit_sources(emap[ed.target].sources, ed.sources)
+                rec["after"] = ed.value
+                rec["applied"] = True
+            elif ed.target in nmap:
+                rec["before"] = nmap[ed.target].label
+                nmap[ed.target].label = ed.value
+                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
+                rec["after"] = ed.value
+                rec["applied"] = True
+            elif ed.target in gmap:
+                rec["before"] = gmap[ed.target].label
+                gmap[ed.target].label = ed.value
+                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
+                rec["after"] = ed.value
+                rec["applied"] = True
+        elif ed.action == "caption":
+            cap_val = ed.value or ed.target
+            rec["before"] = v2.caption_text()
+            if v2.captions:
+                v2.captions[0].text = cap_val
+                _merge_edit_sources(v2.captions[0].sources, ed.sources)
+            else:
+                v2.captions = [CaptionSpec(text=cap_val, sources=list(ed.sources), line_no=ed.line_no)]
+            rec["after"] = cap_val
             rec["applied"] = True
         elif ed.action == "remove":
             if ed.target in nmap:

@@ -455,6 +455,25 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
             return trimmed
 
+    # 0.5 Offload per-mark data_mark/error_bar content_map rows to content_map.json first
+    # so schematic groups/nodes/edges, full 6-key compliance_checks, and top-level sources stay 100% intact.
+    cm_val = trimmed.get("content_map")
+    if isinstance(cm_val, list):
+        core_cm = [
+            r for r in cm_val
+            if not (isinstance(r, dict) and r.get("kind") in ("data_mark", "error_bar"))
+        ]
+        if len(core_cm) < len(cm_val):
+            trimmed["content_map"] = core_cm
+            trimmed.setdefault("_truncated", {})["content_map"] = {
+                "shown": len(core_cm),
+                "total": len(cm_val),
+                "full_file": "content_map.json",
+                "offloaded_kinds": ["data_mark", "error_bar"],
+            }
+            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
+                return trimmed
+
     # 1. Trim bulky list fields FIRST while preserving 100% full-schema compliance_checks (D62)
     trim_targets = (
         ("content_map", "content_map.json", 12),
@@ -466,10 +485,11 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     for key, ptr, head_n in trim_targets:
         val = trimmed.get(key)
         if isinstance(val, list) and len(val) > head_n:
+            total_prev = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
             trimmed[key] = val[:head_n]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
-                "total": len(val),
+                "total": total_prev,
                 "full_file": ptr,
             }
             if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:

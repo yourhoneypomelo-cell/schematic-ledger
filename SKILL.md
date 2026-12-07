@@ -4,7 +4,7 @@ description: "Generate, edit, and verify editable_relationship_schematic, mechan
 ---
 # Schematic Ledger Skill
 
-Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` (and `before_after.png`) after `fig.py check` when available.
+Deterministic pipeline turning `/input` into evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. CLI: `/skills/weekly-skill/fig.py` (`python3` Linux / `python` Windows). Inspect `/app/output/figure.png` after `fig.py check` when available.
 
 ## Core Verification Standard
 
@@ -13,11 +13,12 @@ Read the target panel, its caption, and the source data before drawing. For each
 For a data edit, resolve the exact table, row key, value column, paired error column, and requested new value. Read the resulting mark and error-bar endpoints back from the saved figure. For an SVG edit, compare every requested element, property, and final value with the saved SVG. List each unmet requirement and return partial when a required item is missing, ambiguous, or incorrect.
 
 ## 5-Step Workflow (Quality First, Within 64-Request / 900 s Cap)
-1. **Scan**: run `python3 /skills/weekly-skill/fig.py scan`, then read `/app/work/brief.md` (work order, ranked Excel blocks, SVG IDs, evidence sentences; full dump `brief_full.md`, crops `source_pages/`, read `/input/task.md` if clipped). Do NOT read `figkit/*.py` or `examples/`.
-2. **Lookup & verify tables**: run `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions. On multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
-3. **Author ONE complete file concisely (first build by request <= 8)**: draft `/app/work/ledger.txt` (compact grids `<= 4` cols double / `<= 2` cols single for `>= 5.0 pt` printed font, `0` orphans/header crossings; add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations. Keep reasoning concise in any single turn to avoid hitting the 16,384-token `max-tokens` cap before building.
-4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`; use `--no-export` on intermediate fix rounds if needed, then full export on final pass). While any `FAIL`, `UNMET`, `PARSE_ERRORS`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
-5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) when an image inspection tool (`read_image`) is available and fix any visual defects; if image inspection is unavailable/unsupported after `READY_TO_FINISH`, deliver immediately without writing OCR/PIL or ad-hoc scripts.
+1. **Scan**: run `python3 /skills/weekly-skill/fig.py scan`, then read `/app/work/brief.md` (work order, ranked Excel blocks, SVG IDs, evidence; full dump `brief_full.md`, crops `source_pages/`, `/input/task.md` if clipped). Do NOT read `figkit/*.py` or `examples/`.
+2. **Lookup & tables**: run `python3 /skills/weekly-skill/fig.py find TERMS` for missing facts. On multi-block `.xlsx`, verify sheet, `cols="A:C"`, header row, exact row key, value column, and **paired error column**; never mix blocks.
+3. **Author concisely**: draft `/app/work/ledger.txt` (`<= 4` cols double / `<= 2` single for `>= 5.0 pt` font, `0` orphans/header crossings; add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs auto; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations. Keep reasoning concise per turn (`< 16,384` `max-tokens`).
+4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `PARSE_ERRORS`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix until `fail=0`.
+   - **Optional Refine (Narrow Opt-In)**: standard workflows, charts, and simple patches **skip `refine`**. ONLY for complex mechanisms/structures needing bespoke geometry beyond grid boxes (after `build fail=0`, `< 480 s`, max 2 tries) or complex provided-SVG edits (`--mode patch`), write `/app/work/refined.svg` and run `fig.py inspect` / `fig.py refine /app/work/refined.svg` (auto-rollback keeps `v1_base` on regression; never edit `/app/output/figure.svg` directly or alter `<g id="panel-*">` without `--data-script`).
+5. **Audit & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`, `CT1`-`CT3` + 20-defect selfcheck). Inspect `/app/output/figure.png` (and `before_after.png`) when `read_image` is available; if unavailable after `READY_TO_FINISH`, deliver without ad-hoc OCR/PIL scripts.
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
 - `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] font=Arial title="..." scale=none|proportional`
@@ -31,7 +32,7 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - `caption "Text ... Schematic, not to scale." @<unit_id>`
 - `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
 - `gap     missing|conflict about=<id> note="reason" @<id1>,<id2>`
-- **Modeling**: concise noun-phrase node labels (not sentences); model abnormal excess inhibiting Y as a separate condition node instead of `-|` on active X; for >10:1 structure stacks use `scale=none` with explicit thicknesses and `"not to scale"`.
+- **Modeling**: concise noun-phrase labels (not sentences); model excess inhibiting Y as a condition node; for >10:1 stacks use `scale=none`, explicit thicknesses, and `"not to scale"`.
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...`
@@ -46,10 +47,10 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **Containment**: NEVER draw "located in / part of / subunit of" as an edge; use `in=<group_id>`.
 
 ## Hard Rules & Exceptions
-- Names, numbers, units, and paired conditions MUST co-occur in the same source sentence/row (`PR1`-`PR5`) or `calc` (`DT6`). Never swap conditions, mix error columns, invent data/citations, or deliver a plan instead of files.
-- `gap missing` -> `exceptions.missing_material` (`partial`); `gap conflict` -> `exceptions.undecidable`.
-- Fallback ladder (`FN1=warn`): Chromium -> Chromium CLI -> CairoSVG/rsvg -> PyMuPDF -> matplotlib -> stdlib -> SVG-only.
-- Budget: `<420 s`: fix warnings if needed; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check` now.
+- Names, numbers, units, and conditions MUST co-occur in the same source sentence/row (`PR1`-`PR5`) or `calc` (`DT6`). Never swap conditions, mix error cols, invent citations, or deliver plans instead of files.
+- `gap missing` -> `missing_material` (`partial`); `gap conflict` -> `undecidable`.
+- Fallback ladder (`FN1=warn`): Chromium -> CLI -> CairoSVG/rsvg -> PyMuPDF -> matplotlib -> stdlib -> SVG-only.
+- Budget: `<420 s`: fix warns; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check`.
 
 ## On-Demand Docs (Read ONLY When Troubleshooting)
 - `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md` | `templates/chart.ledger.txt`

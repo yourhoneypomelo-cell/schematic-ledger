@@ -99,6 +99,7 @@ class ExportItem:
 class ExportBundle:
     items: dict[str, ExportItem] = field(default_factory=dict)
     run_failures: list[dict[str, Any]] = field(default_factory=list)
+    dom_raw: Optional[dict[str, Any]] = None
 
     def path_of(self, fmt: str) -> Optional[Path]:
         it = self.items.get(fmt)
@@ -250,8 +251,11 @@ def _export_chromium(
     w_mm: float,
     h_mm: float,
     dpi: int,
+    *,
+    dom_eval_js: Optional[str] = None,
+    dom_out: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, bool, str, str]:
-    """Return (png_ok, pdf_ok, version_str, err_msg)."""
+    """Return (png_ok, pdf_ok, version_str, err_msg); optionally evaluates `dom_eval_js` on the same page."""
     try:
         import playwright  # type: ignore
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -272,6 +276,13 @@ def _export_chromium(
                     else route.continue_(),
                 )
                 page.set_content(html, wait_until="load", timeout=30000)
+                if dom_eval_js and dom_out is not None:
+                    try:
+                        ev = page.evaluate(dom_eval_js)
+                        if isinstance(ev, dict) and "vb" in ev:
+                            dom_out["raw"] = ev
+                    except Exception:
+                        pass
                 if png_path is not None:
                     png_path.parent.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(png_path), full_page=False, timeout=30000)
@@ -1904,6 +1915,7 @@ def export_figure(
     target_width_mm: Optional[float] = None,
     stem: str = "figure",
     disabled_routes: Optional[set[str]] = None,
+    dom_eval_js: Optional[str] = None,
 ) -> ExportBundle:
     """Export requested raster/vector formats through tested routes, validating each output before accepting."""
     disabled = _disabled_set(disabled_routes)
@@ -1945,17 +1957,25 @@ def export_figure(
             return False
         return True
 
-    def _validate_pdf(path: Path, require_embedded: bool = True) -> bool:
+    def _validate_pdf(path: Path, require_embedded: bool = True, require_no_missing: bool = False) -> bool:
         m = measure_pdf(path)
         if not m.get("valid") or m.get("text_length", 0) <= 0:
             return False
         if require_embedded and (not m.get("fonts") or m.get("unembedded_fonts")):
             return False
+        if require_no_missing and int(m.get("missing_glyphs") or 0) > 0:
+            return False
         return True
 
-    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF in one browser launch
+    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF (and optional fused DOM audit) in one launch
     if "chromium" not in disabled and (png_target or pdf_target):
-        p_ok, d_ok, ver, err = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi)
+        dom_box: dict[str, Any] = {}
+        p_ok, d_ok, ver, err = _export_chromium(
+            svg_path, png_target, pdf_target, w_mm, h_mm, dpi,
+            dom_eval_js=dom_eval_js, dom_out=(dom_box if dom_eval_js else None),
+        )
+        if "raw" in dom_box:
+            bundle.dom_raw = dom_box["raw"]
         if png_target:
             if p_ok and _validate_png(png_target, check_black=(layout is not None)):
                 attempts_png.append(f"chromium({ver}):ok")
@@ -1964,11 +1984,14 @@ def export_figure(
                 attempts_png.append(f"chromium:{err or 'validation_failed'}")
                 if png_target.is_file():
                     png_target.unlink()
+        _chr_pdf_bak: Optional[tuple[bytes, str]] = None
         if pdf_target:
-            if d_ok and _validate_pdf(pdf_target, require_embedded=True):
+            if d_ok and _validate_pdf(pdf_target, require_embedded=True, require_no_missing=("pymupdf" not in disabled)):
                 attempts_pdf.append(f"chromium({ver}):ok")
                 pdf_done = ExportItem("pdf", pdf_target, True, "chromium", ver, False, "", list(attempts_pdf))
             else:
+                if d_ok and pdf_target.is_file() and _validate_pdf(pdf_target, require_embedded=True, require_no_missing=False):
+                    _chr_pdf_bak = (pdf_target.read_bytes(), ver)
                 attempts_pdf.append(f"chromium:{err or 'pdf_validation_failed'}")
                 if pdf_target.is_file():
                     pdf_target.unlink()
@@ -1991,7 +2014,7 @@ def export_figure(
                 if need_p.is_file():
                     need_p.unlink()
         if need_d:
-            if d_ok and _validate_pdf(need_d, require_embedded=True):
+            if d_ok and _validate_pdf(need_d, require_embedded=True, require_no_missing=("pymupdf" not in disabled)):
                 attempts_pdf.append(f"chromium_cli({ver}):ok")
                 pdf_done = ExportItem("pdf", need_d, True, "chromium_cli", ver, False, "", list(attempts_pdf))
             elif err != "chromium_cli_not_found":
@@ -2044,6 +2067,10 @@ def export_figure(
             if strict_ok:
                 attempts_pdf.append(f"pymupdf({ver}):ok")
                 pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
+            elif "_chr_pdf_bak" in locals() and _chr_pdf_bak is not None:
+                need_d.write_bytes(_chr_pdf_bak[0])
+                attempts_pdf.append(f"chromium({_chr_pdf_bak[1]}):restored_embedded")
+                pdf_done = ExportItem("pdf", need_d, True, "chromium", _chr_pdf_bak[1], False, "", list(attempts_pdf))
             elif d_ok and _validate_pdf(need_d, require_embedded=False) and (layout is None or "matplotlib" in disabled):
                 attempts_pdf.append(f"pymupdf({ver}):ok_no_embed_fallback")
                 pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
@@ -2198,10 +2225,74 @@ def export_figure(
 # Side-by-side Before/After comparison image for source-preserving edits
 # ---------------------------------------------------------------------------
 
-def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi: int = 150) -> bool:
-    """Create a side-by-side Before vs After comparison PNG (Pillow fast path or pure-Python fallback)."""
+def compute_pixel_diff_png(before_png: Path, after_png: Path, diff_png: Path, threshold: int = 12, dpi: int = 150) -> dict[str, Any]:
+    """Generate pixel-diff PNG (dimmed grayscale + crimson) and changed_pixel_bounds (G4)."""
+    res: dict[str, Any] = {"ok": False, "diff_path": str(diff_png), "width": 0, "height": 0, "changed_pixels": 0, "total_pixels": 0, "changed_frac": 0.0, "changed_pixel_bounds": None}
+    if not before_png.is_file() or not after_png.is_file():
+        return res
+    diff_png.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image, ImageChops, ImageDraw  # type: ignore
+        with Image.open(before_png) as bi, Image.open(after_png) as ai:
+            def _rgb(im):
+                if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+                    ra = im.convert("RGBA"); bg = Image.new("RGB", ra.size, (255, 255, 255)); bg.paste(ra, mask=ra.split()[3]); return bg
+                return im.convert("RGB")
+            br, ar = _rgb(bi), _rgb(ai)
+            if br.size != ar.size: ar = ar.resize(br.size, Image.LANCZOS)
+            w, h = br.size
+            dr, dg, db = ImageChops.difference(br, ar).split()
+            mask = ImageChops.lighter(ImageChops.lighter(dr, dg), db).point(lambda p: 255 if p > threshold else 0)
+            bbox, changed = mask.getbbox(), int(mask.histogram()[255])
+            base = ar.convert("L").point(lambda p: int(185 + p * 0.25)).convert("RGB")
+            base.paste(Image.new("RGB", (w, h), (220, 38, 38)), mask=mask)
+            if bbox: ImageDraw.Draw(base).rectangle([max(0, bbox[0] - 2), max(0, bbox[1] - 2), min(w - 1, bbox[2] + 1), min(h - 1, bbox[3] + 1)], outline=(185, 28, 28), width=2)
+            base.save(str(diff_png), format="PNG")
+        inject_png_phys(diff_png, dpi)
+        tot = max(1, w * h)
+        res.update({"ok": True, "width": w, "height": h, "changed_pixels": changed, "total_pixels": tot, "changed_frac": round(changed / tot, 6), "changed_pixel_bounds": list(bbox) if bbox else None})
+        return res
+    except Exception:
+        pass
+    try:
+        bw, bh, brgb = decode_png_rgb_pure_python(before_png)
+        aw, ah, argb = decode_png_rgb_pure_python(after_png)
+        w, h = bw, bh
+        if w <= 0 or h <= 0 or aw <= 0 or ah <= 0: return res
+        out, ch, x1, y1, x2, y2 = bytearray(w * h * 3), 0, w, h, -1, -1
+        for y in range(h):
+            ay = (y * ah) // h
+            for x in range(w):
+                ax = (x * aw) // w
+                bi, ai, oi = (y * bw + x) * 3, (ay * aw + ax) * 3, (y * w + x) * 3
+                if max(abs(brgb[bi] - argb[ai]), abs(brgb[bi + 1] - argb[ai + 1]), abs(brgb[bi + 2] - argb[ai + 2])) > threshold:
+                    ch += 1; x1, y1, x2, y2 = min(x1, x), min(y1, y), max(x2, x), max(y2, y); out[oi : oi + 3] = b"\xdc\x26\x26"
+                else:
+                    g = int(185 + ((argb[ai] + argb[ai + 1] + argb[ai + 2]) // 3) * 0.25); out[oi] = out[oi + 1] = out[oi + 2] = g
+        diff_png.write_bytes(encode_rgb_png(w, h, bytes(out), dpi=dpi))
+        tot = max(1, w * h)
+        res.update({"ok": True, "width": w, "height": h, "changed_pixels": ch, "total_pixels": tot, "changed_frac": round(ch / tot, 6), "changed_pixel_bounds": [x1, y1, x2 + 1, y2 + 1] if ch > 0 else None})
+        return res
+    except Exception:
+        return res
+
+
+def make_before_after_png(
+    before_png: Path,
+    after_png: Path,
+    out_png: Path,
+    dpi: int = 150,
+    *,
+    diff_out: Optional[Path] = None,
+    diff_stats: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Create a side-by-side Before vs After comparison PNG (and optional pixel difference.png)."""
     if not before_png.is_file() or not after_png.is_file():
         return False
+    if diff_out is not None:
+        st = compute_pixel_diff_png(before_png, after_png, diff_out, dpi=dpi)
+        if diff_stats is not None:
+            diff_stats.update(st)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     try:
         from PIL import Image, ImageDraw  # type: ignore

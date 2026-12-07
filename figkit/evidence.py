@@ -981,8 +981,9 @@ def _detect_direction_conflict(
                     # Ensure active verb form (not nominalization or past participle preceded by preposition)
                     v_word = vm.group(0)
                     _active_nom_stems = {
-                        "enhance", "influence", "silence", "augment", "fragment",
-                        "advance", "balance", "supplement", "partition", "position", "condition",
+                        "enhance", "influence", "silence", "augment", "augments", "fragment", "fragments",
+                        "advance", "balance", "supplement", "supplements", "partition", "partitions",
+                        "position", "positions", "condition", "conditions",
                     }
                     if v_word not in _active_nom_stems and v_word.endswith(("tion", "tions", "sion", "sions", "ment", "ments", "sis", "ity", "ance", "ence")):
                         continue

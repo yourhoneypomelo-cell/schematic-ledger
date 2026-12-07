@@ -961,7 +961,7 @@ def extract_table_units(
                                 pairs.append(f"{cref}[{c}]={v}" if cref else f"{c}={v}")
                         if not pairs:
                             continue
-                        if len(meta["preview"]) < 6 and r_pos < 2:
+                        if len(meta["preview"]) < 6 and r_pos < (5 if len(selected_sheets) == 1 and len(blocks) == 1 else 2):
                             tag_pv = f"[{sname}!{blk.block_id}] " if (rank_pos > 1 or b_idx > 1) else ""
                             meta["preview"].append(tag_pv + "; ".join(pairs[:6]))
                         ttl_tag = f"{blk.title} | " if blk.title else ""
@@ -1176,7 +1176,10 @@ def _compile_fig_ref_regex(wo: dict[str, Any], contract: CaseContract) -> Option
     er_blob = str(wo.get("edit_request") or "")[:1000]
     search_blob = " ".join(x for x in (raw_fig, contract.case_id, er_blob, contract.task_text[:2000], req_blob) if x)
     nums: list[str] = []
-    want_supp = bool(re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+)\b", search_blob, re.IGNORECASE))
+    want_supp = bool(
+        re.search(r"\b(?:supp(?:lementary)?|extended\s+data|s\d+)\b", raw_fig, re.IGNORECASE)
+        or re.search(r"\b(?:(?:supp(?:lementary)?\.?|extended\s+data)\s+(?:figs?\.?|figures?)|(?:figs?\.?|figures?)\s*s\d+)\b", search_blob, re.IGNORECASE)
+    )
     for m in re.finditer(r"(?:\bfigs?\.?|\bfigure|图)[\s_\-]*0*(\d+)", search_blob, re.IGNORECASE):
         n = str(int(m.group(1)))
         if n not in nums:
@@ -2201,11 +2204,12 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
                     b0 = tm["blocks"][0]
                     sh_part = f' sheet="{b0["sheet"]}" cols="{b0["cols"]}"'
                     cite_pref = b0.get("prefix") or tm["id"]
+                _qc = lambda s: f'"{s}"' if re.search(r'[\s()"\']', s) else s
                 extra_hints.append(
-                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}"{sh_part} key={cols[0]} value={cols[1]} unit="" map=fill legend="{cols[0]}"'
+                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}"{sh_part} key={_qc(cols[0])} value={_qc(cols[1])} unit="" map=fill legend="{cols[0]}"'
                 )
                 extra_hints.append(
-                    f'# Panel hint: panel b chart=bar data={tm["id"]} x={cols[0]} y={cols[1]} unit="" title="{cols[1]} by {cols[0]}" @{cite_pref}:r1-r{tm["row_count"]}'
+                    f'# Panel hint: panel b chart=bar data={tm["id"]} x={_qc(cols[0])} y={_qc(cols[1])} unit="" title="{cols[1]} by {cols[0]}" @{cite_pref}:r1-r{tm["row_count"]}'
                 )
         er_raw = wo.get("edit_request")
         er_str = json.dumps(er_raw, ensure_ascii=False) if isinstance(er_raw, (dict, list)) else str(er_raw or "")

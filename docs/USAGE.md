@@ -26,12 +26,16 @@ Reads all `/app/work/ledger*.txt` files in sorted name order (or explicit `--led
 Inspects a provided third-party SVG (`FILE` absolute or relative to `FIG_INPUT`), lists live `<text>` IDs, coordinates, fills, groups, shapes, connectors, and whether the file is raster-only. Saves full inventory to `/app/work/svg_inventory.json`.
 
 ### 5. `fig.py patch [--svg PATH] [--patch PATH] [--dpi 300] [--no-export]`
-Applies `/app/work/patch.txt` operations (`protect`, `set`, `style`, `attr`, `move`, `add`, `remove`) byte-preservingly to the provided SVG, verifies `old=` text and protected IDs, keeps the original file untouched in `versions/original.svg`, generates `before_after.png`, exports PNG/PDF, maps every element to `#id` or justifying source unit, and updates all audit records.
+Applies `/app/work/patch.txt` ops byte-preservingly to the provided SVG, verifies `old=` and protected subtrees via XML `c14n` SHA-256 (`VE2`/`VE2b`), preserves `versions/original.svg`, generates `before_after.png` + `difference.png`, exports PNG/PDF, and updates audit records.
 
-### 6. `fig.py check`
-Re-audits actual files on disk (SHA-256 `artifact_hashes` cache invalidation, live PNG/PDF physical width & ink, SVG marks/error bars/legend, `edit_record.json` & `before_after.png` presence), verifies `/app/output/result.json` against `case.json` (`CT1`-`CT3`), executes the `< 10 s` 20-defect in-run self-check in a temporary directory, records `selfcheck` into `result.json` and `selfcheck_record.json`, and prints the final summary (<= 40 lines). When an image-reading tool is available, visually inspect `/app/output/figure.png` (and `before_after.png` if present) before finalizing.
+### 6. `fig.py inspect [SVG] [--width-mm FLOAT]` & `fig.py refine [SVG] [--mode auto|build|patch] [--data-script PATH] [--reason TEXT]`
+- `inspect`: offline Chromium DOM (`getScreenCTM()`/`getPointAtLength()`) or XML fallback geometry audit (`LY1`-`LY10`, ports in printed `pt`) saved to `/app/work/inspect_report.json`.
+- `refine`: optional monotonic visual polish staged in `_refine_stage/` (after `build` `fail=0`, `<480 s`, max 2 tries). Runs full verification (`PR`/`JD`/`RL`/`SV1`/`LY1`-`LY10`/`DT1`-`DT6`/`VE1`-`VE4`/`VE2b`/`CP1`-`CP6`/`EX1`-`EX7`/`WO1`), locks data panels via `c14n` SHA-256 unless `--data-script` is given, renders `before_after.png` + `difference.png`, and auto-rolls back to `versions/v1_base.svg` on regression.
 
-### 7. `fig.py selftest`
+### 7. `fig.py check`
+Re-audits files on disk (SHA-256 invalidation, live PNG/PDF width & ink, SVG marks/error bars/legend, live `LY1`-`LY10`/`SV1`/`VE2b` on refined SVGs, `Decimal` `DT6`, `edit_record.json` & `before_after.png`), verifies `result.json` (`CT1`-`CT3`), runs the `<10 s` 20-defect self-check, and prints the summary (<= 40 lines). Visually inspect `figure.png` (and `before_after.png`) when image tools are available.
+
+### 8. `fig.py selftest`
 Runs the 20-defect self-check and deterministic rebuild of the bundled minimal example inside a temporary folder. Used for installation verification, not during case runs.
 
 ## Reviewer Audit Path (Under 3 Minutes)

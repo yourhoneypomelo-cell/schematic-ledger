@@ -4,7 +4,7 @@ description: "Generate, edit, and verify editable_relationship_schematic, mechan
 ---
 # Schematic Ledger Skill
 
-Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` after `fig.py check` when available.
+Deterministic pipeline turning `/input` into an evidence-grounded editable SVG, 300 DPI PNG, embedded-font PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` (and `before_after.png`) after `fig.py check` if an image tool exists.
 
 ## Core Verification Standard
 
@@ -14,21 +14,21 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 
 ## Execution Discipline (Quality First, Within 64-Request / 900 s Cap)
 - **Start with `fig.py scan`**, then read `/app/work/brief.md` (work order, Excel blocks, SVG IDs, ranked sentences; full dump `brief_full.md`, crops `source_pages/`). Run `fig.py find TERMS` for missing items.
-- **Verify tables first**: on multi-block `.xlsx`, check sheet, block (`cols="A:C"`), header row, exact row key, value col, and **paired error col**; never mix blocks.
-- **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) for `>= 6.0 pt` printed font (`LY6`), 0 orphans (`LY8`), 0 header crossings (`LY9`), clean arrowheads (`LY10`).
-- **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/`; fix every `FAIL`/`UNMET`, run `fig.py check` (`CT1`-`CT3` + 20-defect `selfcheck`).
+- **Verify tables first**: on multi-block `.xlsx`, verify sheet, block (`cols="A:C"`), local header row, exact row key, value column, and **paired error column**; never mix series/blocks.
+- **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) so printed PDF keeps `>= 6.0 pt` font (`LY6`), 0 orphans (`LY8`), 0 header crossings (`LY9`), clean arrowheads (`LY10`).
+- **Zero source-code detour**: author `ledger.txt`/`patch.txt` from the Syntax Card and run `fig.py build`/`patch`. Do NOT read `figkit/*.py` or `examples/` beforehand; fix every `FAIL`/`UNMET`, run `fig.py check` (disk audit + `CT1`-`CT3` + 20-defect `selfcheck`), and list unmet items.
 
 ## 5-Step Workflow
-1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (`/input/task.md` if clipped).
-2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing facts (`source_pages/` if unclear).
-3. **Author ONE complete file**: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs auto; `"not to scale"` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations. Keep reasoning concise (`< 16,384 max-tokens`).
-4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `PARSE_ERRORS`, `LEDGER_ERRORS`, `CP1`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains (`Elapsed < 660 s`), fix in `ledger.txt`/`patch.txt` and re-run until `fail=0`.
-5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`status=complete`, `fail=0`) or `READY_PARTIAL` (`status=partial` for declared `gap missing` only — disclose gaps, never claim complete). Inspect `figure.png` when `read_image` exists; deliver without ad-hoc scripts.
+1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (read `/input/task.md` if clipped).
+2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing entities/conditions (`source_pages/` crops only if unclear).
+3. **Author ONE complete file**: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` runs automatically; `"not to scale"` in `caption` when `scale=none`) OR `/app/work/patch.txt` (every `W:/required_edits` item) with `@` citations.
+4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`, `UNMET`, `LEDGER_ERRORS`, `RL6`, `CP5`, `DT4`, `DT5`, `LY6`, or `EX3` remains and `Elapsed < 660 s`, fix and re-run until `fail=0`.
+5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`fail=0`, `status=complete`). Inspect `/app/output/figure.png` (and `before_after.png`) if an image tool exists and fix defects. Once verified, deliver immediately — do NOT write extra custom OCR or ad-hoc verification scripts.
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
 - `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] font=Arial title="..." scale=none|proportional`
-- `group   <id> "Label" [in=<pgid>] at=1-2,1-3 @<unit_id>`
-- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
+- `group   <id> "Label" at=1-2,1-3 @<unit_id>`
+- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
 - `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
 - `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" map=fill legend="..."`
@@ -41,8 +41,8 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...`
-- `set <id> old="<old>" new="<new>"` | `add <id> tag=text text=".." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits`
-- `style <id> fill=#HEX` | `attr <id> k=v` | `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id> [from=#a to=#b]` | `rebar <id> ticks="0:0,1:1" value=V` `@<src>,W:/required_edits`
+- `set   <id> old="<exact_old>" new="<new_text>" [reason="..."] @<src>,W:/required_edits`
+- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when the cited sentence states the relation directly.
@@ -58,4 +58,4 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - Budget: `<420 s`: fix warnings if needed; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check` now.
 
 ## On-Demand Docs (Read ONLY When Troubleshooting)
-- `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md` | `templates/chart.ledger.txt`
+- `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md`

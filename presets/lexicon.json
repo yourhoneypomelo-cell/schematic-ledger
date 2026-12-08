@@ -4,34 +4,17 @@
   "polarity_stems": {
     "positive": [
       "activat", "promot", "enhanc", "increas", "induc", "stimulat", "upregulat", "up-regulat",
-      "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
+      "phosphorylat", "trigger", "elevat", "rais", "driv", "drove", "aggravat", "boost",
       "potenti", "facilitat", "restor", "accelerat", "amplif", "stabiliz", "recruits", "recruit",
-      "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to", "caus",
-      "激活", "促进", "增强", "上调", "诱导", "刺激", "升高", "加重", "驱动", "提高", "增加", "放大"
+      "exacerbat", "proliferat", "transcrib", "express", "response", "signal", "leads to", "lead to",
+      "激活", "促进", "增强", "上调", "诱导", "刺激", "磷酸化", "升高", "加重", "驱动", "提高", "增加", "放大"
     ],
     "negative": [
       "inhibit", "suppress", "repress", "block", "silenc", "reduc", "decreas", "attenuat",
-      "abolish", "abrogat", "demethylat", "downregulat", "down-regulat",
-      "degrad", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
+      "abolish", "abrogat", "demethylat", "dephosphorylat", "downregulat", "down-regulat",
+      "degrad", "cleav", "antagoniz", "impair", "disrupt", "prevent", "diminish", "reliev",
       "negative regulator", "deplet", "neutraliz", "counteract", "arrest", "eliminat", "alleviat",
-      "mitigat", "ameliorat", "limit", "avoid",
-      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "降解", "负调控", "消除", "阻止", "拮抗",
-      "限制", "缓解", "避免"
-    ],
-    "neutral_modification": [
-      "phosphorylat", "dephosphorylat", "ubiquitinat", "acetylat", "methylat", "sumoylat",
-      "glycosylat", "palmitoylat", "depalmitoylat", "crotonylat", "lactylat", "succinylat", "cleav",
-      "磷酸化", "去磷酸化", "泛素化", "乙酰化", "甲基化", "糖基化", "棕榈酰化", "去棕榈酰化",
-      "乳酸化", "琥珀酰化", "切割", "裂解"
-    ],
-    "neutral_relation": [
-      "reach", "exhibit", "keep", "allow", "permit", "provid", "support", "target",
-      "recogniz", "coordinat", "bridg", "tether", "contact", "delay", "overcom",
-      "segregat", "revers", "protect", "influenc", "rise",
-      "rescue", "engulf", "sequester", "exclud", "permeat", "regulat", "mediat", "affect",
-      "govern", "control", "correlat", "participat", "involv", "determin",
-      "延迟", "支持", "允许", "保留", "配位", "识别", "接触",
-      "调控", "影响", "介导", "参与", "保护", "隔离", "逆转", "吞噬", "排斥", "渗透"
+      "抑制", "阻断", "下调", "沉默", "降低", "减少", "去甲基化", "去磷酸化", "降解", "负调控", "消除", "阻止", "拮抗"
     ],
     "binding": [
       "bind", "bound", "interact", "associat", "complex", "captur", "adsorb", "colocaliz",
@@ -89,12 +72,10 @@
   ],
   "perturbation_loss_cues": [
     "knockout", "knock-out", "knockdown", "knock-down", "deletion", "deleted", "deficiency",
-    "deficient", "loss of", "loss-of-function", "loss of function", "depletion", "depleted",
-    "inactivation", "genetic silencing", "gene silencing", "dko", "tko", "inhibitor", "antagonist",
-    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "crispri", "crispr-cas9", "crispr/cas9",
-    "null", "ablation", "ablated", "blockade", "pharmacological inhibition", "genetic deletion",
-    "absence of", "lack of", "-/-", "−/−",
-    "敲除", "敲低", "缺失", "缺陷", "耗竭", "基因沉默", "失活", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
+    "deficient", "loss of", "inhibitor", "antagonist",
+    "dominant-negative", "dn-", "shrna", "sirna", "crispr", "null", "ablation", "ablated",
+    "blockade", "pharmacological inhibition", "genetic deletion", "absence of", "lack of",
+    "敲除", "敲低", "缺失", "缺陷", "抑制剂", "阻断剂", "拮抗剂", "失活突变"
   ],
   "perturbation_gain_cues": [
     "overexpression", "overexpressed", "overexpressing", "agonist", "mimic", "mimics",

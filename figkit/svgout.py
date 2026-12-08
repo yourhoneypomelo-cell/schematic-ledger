@@ -36,16 +36,13 @@ _KNOWN_CHEM_FORMULAS = {
     "CO2", "H2O", "NH3", "CH4", "NO2", "SO2", "SO3", "NO3", "PO4",
     "SnO2", "TiO2", "SiO2", "ZnO2", "ZrO2", "MnO2", "RuO2", "IrO2",
     "PbI2", "PbI3", "MAPbI3", "FAPbI3", "CsPbI3", "CsPbBr3",
-    "Cu2O", "Ag2O", "Ag2Se", "Cu2Se", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2", "SnS2",
-    "FeSO4", "CuSO4", "ZnSO4", "MgSO4", "CaCl2", "MgCl2", "FeCl3", "FeCl2", "AlCl3", "LiPF6", "LiBF4",
-    "KMnO4", "AgNO3", "NaNO3", "KNO3", "Na2S", "K2S",
+    "Cu2O", "Ag2O", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2",
     "CaCO3", "NaHCO3", "KHCO3", "Na2CO3", "K2CO3", "Na2SO4", "H2SO4", "HNO3", "H3PO4",
-    "LiFePO4", "LiCoO2", "LaNiO3", "BaTiO3", "SrTiO3", "CH3OH", "NH2OH", "C60", "O3", "CF4", "SF6",
     "CHx", "CH2", "CH3", "NH2", "NH4", "OH2",
 }
 
 _UNIT_EXP_RE = re.compile(
-    r"^(?:(cm|mm|nm|μm|um|Å|min|mL|mol|mmol|mg|kg)([-−]?\d)|(m)([-−]\d|[23])|(s|h|L|K|g|V)([-−]\d))$"
+    r"^(?:(cm|mm|nm|μm|um|min|mL|mol|mmol|mg|kg)([-−]?\d)|(m)([-−]\d|[23])|(s|h|L|K|g)([-−]\d))$"
 )
 _EXPLICIT_SCRIPT_RE = re.compile(r"([_^])\{([^}]+)\}")
 _CJK_ASCII_SPLIT_RE = re.compile(r"([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)")
@@ -55,7 +52,7 @@ _SIMPLE_ION_RE = re.compile(
 )
 _CARBON_ION_RE = re.compile(r"^(C)(\d[+\-−]|δ[+\-−])$")
 _POLY_ION_RE = re.compile(
-    r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO|PF6|BF4)(\d?[+\-−])$"
+    r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO)(\d?[+\-−])$"
 )
 _PAREN_CHEM_RE = re.compile(
     rf"^({_ELEMENTS_2}|H|C|N|O|P|S|K)\(([A-Za-z0-9]+)\)(\d{{1,2}}|x)$"
@@ -186,9 +183,6 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
     if not body:
         return runs
 
-    if body in ("->", "=>", "<->"):
-        runs.append(({"->": "\u2192", "=>": "\u2192", "<->": "\u2194"}[body], ""))
-        return runs
     # Unit exponent e.g. cm-2, cm−2, min-1, s-1, cm-3, m2 (protects K63/S655/H3)
     m_unit = _UNIT_EXP_RE.match(body)
     if m_unit:
@@ -534,8 +528,8 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
     ]
     if n.show_accent_bar:
         out.append(
-            f'      <rect id="accent-node-{_esc(nid)}" x="{_f(r.x + 1.2)}" y="{_f(r.y + 2.5)}" '
-            f'width="2.80" height="{_f(max(4.0, r.h - 5.0))}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>'
+            f'      <rect id="accent-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
+            f'width="3.20" height="{_f(r.h)}" rx="1.50" ry="1.50" fill="{_esc(n.accent)}" stroke="none"/>'
         )
     total_text_h = len(n.lines) * n.line_height
     y0 = r.y + (r.h - total_text_h) * 0.5 + n.font_size * 0.85
@@ -674,8 +668,8 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
     out = [
         '    <g id="legend-grammar" class="legend" data-kind="legend">',
         f'      <rect id="box-legend-grammar" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-        f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="3.00" ry="3.00" '
-        f'fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.60"/>',
+        f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="4.00" ry="4.00" '
+        f'fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.75"/>',
     ]
     for idx, item in enumerate(layout.legend_items):
         r = item.rect
@@ -807,7 +801,7 @@ def render_svg(
         lines.append(
             f'    <rect id="box-panel-a" x="{_f(sr.x)}" y="{_f(sr.y)}" '
             f'width="{_f(sr.w)}" height="{_f(sr.h)}" rx="4.00" ry="4.00" '
-            f'fill="#FFFFFF" stroke="none"/>'
+            f'fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.75"/>'
         )
     lines.append("  </g>")
 

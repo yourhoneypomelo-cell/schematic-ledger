@@ -983,28 +983,17 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     for _ in range(20):
         if cur > y_max + step * 1e-6:
             break
-        ticks.append(float(f"{cur:.10g}"))
+        ticks.append(round(cur, 6))
         cur += step
     return y_min, y_max, ticks
 
 
-def _f_exact(v: float) -> str:
-    if abs(v) < 1e-12:
-        return "0"
-    return f"{v:.10g}"
-
-
 def _format_num(v: float) -> str:
-    if abs(v) < 1e-12:
-        return "0"
-    if abs(v) >= 0.5 and abs(v - round(v)) < 1e-6:
+    if abs(v - round(v)) < 1e-6:
         return str(int(round(v)))
     if abs(v) >= 100:
         return f"{v:.1f}"
-    if abs(v) < 0.01:
-        return f"{v:.2g}"
-    s = f"{v:.2f}".rstrip("0").rstrip(".")
-    return s if s not in ("", "-") else f"{v:.2g}"
+    return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
 def _format_sci_label(raw: str) -> str:
@@ -1012,13 +1001,6 @@ def _format_sci_label(raw: str) -> str:
     if not raw:
         return ""
     s = raw.strip().replace("_to_", " / ")
-    s = re.sub(r"([a-z]{3,})\(", r"\1 (", s)
-    s = re.sub(r"\(\s+", "(", s)
-    s = re.sub(r"\s+\)", ")", s)
-    # Split glued scientific unit exponents (e.g. cm-2v-1s-1 -> cm-2 V-1 s-1) without splitting chemical formulas (H2O, Ag2Se, H3K9me2)
-    s = re.sub(r"(?<![A-Za-z])(cm|mm|nm|μm|um|mol|min|mA|mW|eV)([-−]\d|[23])(?=[A-Za-z])", r"\1\2 ", s)
-    s = re.sub(r"(?<![A-Za-z])(m|s|v|V|k|K|g|h)([-−]\d)(?=[A-Za-z])", r"\1\2 ", s)
-    s = re.sub(r"\bv([-−]\d)\b", r"V\1", s)
     # Preserve already-braced _{...} / ^{...} notation AND convert FE_Oxygenates -> FE_{Oxygenates}
     s = re.sub(r"_\{([^}]+)\}", r"<SUB>{\1}", s)
     s = re.sub(r"\^\{([^}]+)\}", r"<SUP>{\1}", s)
@@ -1125,10 +1107,7 @@ def render_data_panel_svg(
         if leg_title:
             cur_x0 += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
         for cat in categories:
-            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
-                disp_cat0 = _format_sci_label(explicit_ylabel)
-            else:
-                disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
             item_w0 = 10.0 + measure_text_pt(disp_cat0, leg_font) + 11.0
             if cur_x0 > plot_x1 + 1.0 and cur_x0 + item_w0 > max_leg_x:
                 cur_x0 = plot_x1
@@ -1145,10 +1124,7 @@ def render_data_panel_svg(
             cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
         for c_idx, cat in enumerate(categories):
             col_hex = cmap[cat]
-            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
-                disp_cat = _format_sci_label(explicit_ylabel)
-            else:
-                disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
             item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
             if cur_x > plot_x1 + 1.0 and cur_x + item_w > max_leg_x:
                 cur_x = plot_x1
@@ -1187,14 +1163,14 @@ def render_data_panel_svg(
         f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
         f'data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" '
         f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" '
-        f'data-y-min="{_f_exact(y_min)}" data-y-max="{_f_exact(y_max)}" '
+        f'data-y-min="{_f(y_min)}" data-y-max="{_f(y_max)}" '
         f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
         f'data-zero-y="{_f(zero_y_pt)}" '
         f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
         f'data-expected-legend="{len(categories)}">',
         f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
         f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="none"/>',
+        f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.80"/>',
         "      "
         + _render_multiline_text(
             f"letter-panel-{letter}",
@@ -1270,11 +1246,16 @@ def render_data_panel_svg(
             out.append("        </g>")
         out.append("      </g>")
 
-    # Y ticks (clean gridless CNS styling)
+    # Horizontal gridlines & Y ticks
     for t_idx, tv in enumerate(ticks):
         ty = y_to_pt(tv)
         if ty < plot_y1 - 0.5 or ty > plot_y2 + 0.5:
             continue
+        if abs(tv - y_min) > 1e-6:
+            out.append(
+                f'      <line id="grid-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1)}" y1="{_f(ty)}" '
+                f'x2="{_f(plot_x2)}" y2="{_f(ty)}" stroke="#E2E8F0" stroke-width="0.60" stroke-dasharray="3,2"/>'
+            )
         out.append(
             f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" '
             f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>'
@@ -1417,12 +1398,12 @@ def render_data_panel_svg(
                 by = min(val_y, zero_y)
                 bh = max(0.5, abs(zero_y - val_y))
                 mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                err_attr = f' data-err="{_f_exact(ev)}"' if ev is not None else ""
+                err_attr = f' data-err="{_f(ev)}"' if ev is not None else ""
                 out.append(
                     f'      <rect id="{_esc(mark_id)}" class="data-mark bar-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f_exact(fv)}"{err_attr} '
+                    f'data-value="{_f(fv)}"{err_attr} '
                     f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.80" '
                     f'fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>'
                 )
@@ -1437,7 +1418,7 @@ def render_data_panel_svg(
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
                         f'stroke="#1E293B" stroke-width="0.90"/>'
                     )
@@ -1550,7 +1531,7 @@ def render_data_panel_svg(
                     out.append(
                         f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
                         f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
+                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f(ev)}" '
                         f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
                         f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
                     )
@@ -1566,7 +1547,7 @@ def render_data_panel_svg(
                     f'      <circle id="{_esc(mark_id)}" class="data-mark line-mark" '
                     f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
                     f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f_exact(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
+                    f'data-value="{_f(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
                     f'fill="{_esc(stroke_hex)}" stroke="none"/>'
                 )
 
@@ -1715,209 +1696,125 @@ def build_data_panels(
     return extra_svgs, bound, errors
 
 
-def build_data_content_map_entries(
-    bound_panels: list[BoundPanel],
-    *,
-    version: str = "v1",
-    export_checks: Optional[dict[str, dict[str, Optional[bool]]]] = None,
-) -> list[dict[str, Any]]:
-    """Build lossless per-mark data_mark and error_bar provenance entries for content_map.json."""
-    entries: list[dict[str, Any]] = []
-    ec_map = export_checks or {}
-    for bp in bound_panels:
-        letter = bp.panel.letter
-        chart = (bp.panel.spec.chart or "bar").lower()
-        x_col = _resolve_col_selector(
-            bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""),
-            bp.table,
-        )
-        y_cols = [
-            _resolve_col_selector(c.strip(), bp.table)
-            for c in (bp.panel.spec.y or bp.data_spec.value).split(",")
-            if c.strip()
-        ]
-        err_spec = bp.panel.spec.err or bp.data_spec.err
-        err_cols = [
-            _resolve_col_selector(c.strip(), bp.table)
-            for c in err_spec.split(",")
-            if c.strip()
-        ] if err_spec else []
-        src_file = bp.data_spec.file or (bp.table.path.name if bp.table.path else "")
-        sheet = bp.table.sheet_name or bp.data_spec.sheet or ""
-        data_id = bp.data_spec.id or bp.table.data_id or "D"
-
-        for r_i, row in enumerate(bp.table.rows):
-            row_idx = str(row.get("_row_idx", str(r_i + 1)))
-            k_val = row.get(x_col, "")
-            for s_idx, yc in enumerate(y_cols):
-                fv = _parse_float(row.get(yc, ""))
-                if fv is None:
-                    continue
-                if chart == "bar" and len(y_cols) == 1:
-                    mark_id = f"mark-{letter}-r{row_idx}"
-                    cat_lbl = k_val
-                else:
-                    mark_id = f"mark-{letter}-s{s_idx}-r{row_idx}"
-                    cat_lbl = yc
-                loc = f"{src_file}" + (f"#{sheet}" if sheet else "") + f" r{row_idx} ({x_col}={k_val}, {yc}={row.get(yc, '')})"
-                src_id = f"{data_id}:r{row_idx}"
-                entries.append({
-                    "id": mark_id,
-                    "kind": "data_mark",
-                    "panel": letter,
-                    "label": f"{cat_lbl}: {k_val} = {_format_num(fv)}",
-                    "source_id": src_id,
-                    "source_file": src_file,
-                    "sheet": sheet,
-                    "key_col": x_col,
-                    "key_value": k_val,
-                    "value_col": yc,
-                    "value": fv,
-                    "locator": loc,
-                    "version": version,
-                    "export_check": ec_map.get(mark_id, ec_map.get(f"panel-{letter}", {})),
-                })
-                if s_idx < len(err_cols) and err_cols[s_idx]:
-                    ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                    ev_f = abs(ev_raw) if ev_raw is not None else None
-                    if ev_f is not None and ev_f > 0:
-                        err_id = f"err-{mark_id}"
-                        err_loc = f"{src_file}" + (f"#{sheet}" if sheet else "") + f" r{row_idx} ({x_col}={k_val}, {err_cols[s_idx]}={row.get(err_cols[s_idx], '')})"
-                        entries.append({
-                            "id": err_id,
-                            "kind": "error_bar",
-                            "panel": letter,
-                            "label": f"{cat_lbl}: {k_val} +/- {_format_num(ev_f)}",
-                            "source_id": src_id,
-                            "source_file": src_file,
-                            "sheet": sheet,
-                            "key_col": x_col,
-                            "key_value": k_val,
-                            "err_col": err_cols[s_idx],
-                            "value": ev_f,
-                            "locator": err_loc,
-                            "version": version,
-                            "export_check": ec_map.get(err_id, ec_map.get(f"panel-{letter}", {})),
-                        })
-    return entries
-
-
 # ---------------------------------------------------------------------------
 # Derived-number arithmetic verification DT6 (non-statistical: diff/ratio/fold/pct_change)
 # ---------------------------------------------------------------------------
 
-def _extract_visible_svg_text_corpus(svg_text: str) -> str:
-    """Extract concatenated visible text from all SVG <text> elements (skipping <defs>/<title>/<desc>)."""
-    try:
-        root = ET.fromstring(svg_text)
-    except Exception:
-        return ""
-    from .svgin import extract_svg_element_text
-    chunks: list[str] = []
-
-    def _walk(el: ET.Element) -> None:
-        tag = _local_tag(el.tag).lower()
-        if tag in ("defs", "title", "desc", "metadata", "style", "script"):
-            return
-        if tag == "text":
-            txt = extract_svg_element_text(el)
-            if txt:
-                chunks.append(txt)
-            return
-        for ch in el:
-            _walk(ch)
-
-    _walk(root)
-    return " ".join(chunks)
-
-
-def _strip_thousands_commas(text: str) -> str:
-    prev = text
-    while True:
-        nxt = re.sub(r"(\d),(\d{3})(?!\d)", r"\1\2", prev)
-        if nxt == prev:
-            return nxt
-        prev = nxt
-
-
-def _resolve_calc_operand_dec(ref: str, tables: dict[str, TableData], cited_text: str) -> tuple[Optional[Any], str]:
-    from decimal import Decimal, InvalidOperation
-    from .evidence import has_exact_numeric_token
-    s = ref.strip(); mc = re.match(r"^([A-Za-z0-9]+):r(\d+)\.(.+)$", s)
-    if mc:
-        did, rno, cr = mc.group(1), mc.group(2), mc.group(3); tbl = tables.get(did)
-        if tbl is None: return None, f"table {did!r} not loaded"
-        row = next((r for r in tbl.rows if r.get("_row_idx") == rno), None)
-        if row is None: return None, f"row r{rno} missing in {did}"
-        cn, mci = cr, re.match(r"^c(\d+)$", cr)
-        if cr not in row and mci and 0 <= int(mci.group(1)) - 1 < len(tbl.columns): cn = tbl.columns[int(mci.group(1)) - 1]
-        rc = str(row.get(cn, "")).strip().replace(",", "").replace("−", "-").rstrip("%")
-        try: return Decimal(rc), ""
-        except (InvalidOperation, ValueError):
-            fv = _parse_float(rc)
-            return (Decimal(str(fv)), "") if fv is not None else (None, f"non-numeric cell {s}")
-    ns = s.replace(",", "").replace("−", "-").rstrip("%")
-    try: dv = Decimal(ns)
-    except (InvalidOperation, ValueError): return None, f"cannot parse operand {s!r}"
-    if has_exact_numeric_token(ns, cited_text) or (ns in ("0", "1", "100") and bool(re.search(rf"(?<!\d){re.escape(ns)}(?!\d)", _strip_thousands_commas(cited_text)))):
-        return dv, ""
-    return None, f"operand literal {s!r} not found in cited source text"
+def _resolve_calc_operand(
+    ref: str,
+    tables: dict[str, TableData],
+    cited_text: str,
+) -> tuple[Optional[float], str]:
+    """Resolve `B:r2.Col`, `B:r2.c3`, or a numeric literal verified in cited_text."""
+    s = ref.strip()
+    m_cell = re.match(r"^([A-Za-z0-9]+):r(\d+)\.(.+)$", s)
+    if m_cell:
+        did, r_no_s, col_ref = m_cell.group(1), m_cell.group(2), m_cell.group(3)
+        tbl = tables.get(did)
+        if tbl is None:
+            return None, f"table {did!r} not loaded"
+        row = next((r for r in tbl.rows if r.get("_row_idx") == r_no_s), None)
+        if row is None:
+            return None, f"row r{r_no_s} missing in {did}"
+        col_name = col_ref
+        m_cidx = re.match(r"^c(\d+)$", col_ref)
+        if col_ref not in row and m_cidx:
+            idx = int(m_cidx.group(1)) - 1
+            if 0 <= idx < len(tbl.columns):
+                col_name = tbl.columns[idx]
+        fv = _parse_float(row.get(col_name, ""))
+        if fv is None:
+            return None, f"non-numeric cell {s}"
+        return fv, ""
+    fv = _parse_float(s.rstrip("%"))
+    if fv is not None:
+        # Ensure literal operand appears in cited source material
+        norm_s = s.replace(",", "").rstrip("%")
+        hay = re.sub(r"(\d),(\d{3})\b", r"\1\2", cited_text)
+        if re.search(rf"(?<!\d){re.escape(norm_s)}(?!\d)", hay):
+            return fv, ""
+        return None, f"operand literal {s!r} not found in cited source text"
+    return None, f"cannot parse operand {s!r}"
 
 
-def _extract_svg_target_text(svg_text: str, target_id: str) -> Optional[str]:
-    try: root = ET.fromstring(svg_text)
-    except Exception: return None
-    from .svgin import extract_svg_element_text
-    cands = {target_id, f"node-{target_id}", f"rel-{target_id}", f"group-{target_id}"}
-    return next((extract_svg_element_text(el) for el in root.iter() if el.attrib.get("id") in cands), None)
-
-
-def verify_derived_values(ledger: Ledger, unit_map: dict[str, Any], tables: dict[str, TableData], *, svg_text: Optional[str] = None) -> tuple[dict[str, Any], set[str]]:
-    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-    from .evidence import has_exact_numeric_token
-    vnums: set[str] = set()
+def verify_derived_values(
+    ledger: Ledger,
+    unit_map: dict[str, Any],
+    tables: dict[str, TableData],
+) -> tuple[dict[str, Any], set[str]]:
+    """Verify `calc` lines via exact 2-operand arithmetic (DT6). Returns (check_dict, verified_num_strings)."""
+    verified_nums: set[str] = set()
     if not ledger.calcs:
-        return ({"id": "DT6", "target": "derived numbers match source arithmetic", "method": "decimal_round_half_up_audit", "expected": "n/a", "observed": "no derived calc entries", "verdict": "not_run", "reason": "no derived values declared"}, vnums)
-    iss, mvis, okc = [], [], 0
-    vis = _strip_thousands_commas(_extract_visible_svg_text_corpus(svg_text)) if svg_text is not None else ""
+        return (
+            {
+                "id": "DT6",
+                "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change)",
+                "method": "deterministic_arithmetic_audit",
+                "expected": "n/a",
+                "observed": "no derived calc entries",
+                "verdict": "not_run",
+                "reason": "no derived values declared",
+            },
+            verified_nums,
+        )
+
+    issues: list[str] = []
+    ok_count = 0
     for c in ledger.calcs:
-        ct = " ".join(getattr(unit_map[sid], "text", "") for sid in c.sources if sid in unit_map)
-        ad, ae = _resolve_calc_operand_dec(c.a, tables, ct); bd, be = _resolve_calc_operand_dec(c.b, tables, ct)
-        if ad is None or bd is None or not (ad.is_finite() and bd.is_finite()): iss.append(f"{c.id}: {ae or be or 'non-finite operand'}"); continue
-        if c.op == "diff" and (c.unit.strip() in ("%", "pct") or (c.a.strip().endswith("%") and c.b.strip().endswith("%"))):
-            iss.append(f"{c.id}: diff on '%' is ambiguous; use op=pp or op=pct_change"); continue
-        if c.op in ("diff", "pp"): comp = ad - bd
-        elif c.op in ("ratio", "fold", "pct_change", "pct_decrease"):
-            if abs(bd) < Decimal("1e-12"): iss.append(f"{c.id}: division by zero ({c.op})"); continue
-            comp = (ad / bd) if c.op in ("ratio", "fold") else ((((ad - bd) if c.op == "pct_change" else (bd - ad)) / bd) * Decimal("100"))
-        else: iss.append(f"{c.id}: unsupported op {c.op}"); continue
-        rvs = (getattr(c, "raw_value", "") or str(c.value)).strip().replace(",", "").replace("−", "-")
-        try: cd = Decimal(rvs)
-        except (InvalidOperation, ValueError): cd = Decimal(str(c.value))
-        if not cd.is_finite(): iss.append(f"{c.id}: non-finite claimed value"); continue
-        pl = getattr(c, "places", None)
-        if pl is None: pl = max(0, -cd.as_tuple().exponent) if isinstance(cd.as_tuple().exponent, int) else 0
-        qu = Decimal("1") if pl <= 0 else Decimal("10") ** (-pl)
-        try: qc = comp.quantize(qu, rounding=ROUND_HALF_UP)
-        except (InvalidOperation, ValueError):
-            iss.append(f"{c.id}: quantize overflow for {comp} at places={pl}"); continue
-        dd = abs(qc - cd)
-        if not ((dd == 0) or (pl >= 2 and dd <= qu)):
-            iss.append(f"{c.id}: claimed={cd} != computed={qc} ({c.op} {ad}, {bd})"); continue
-        okc += 1
-        cands = {rvs, str(cd), str(qc), _format_num(float(cd)), f"{float(cd):g}"}
-        cands.update(re.sub(r"([eE][+-])0+(\d)", r"\1\2", cv) for cv in list(cands))
-        if pl == 0 and cd == int(cd): cands.add(str(int(cd)))
-        vnums.update(s for s in cands if s)
-        if svg_text is not None:
-            tid = (getattr(c, "target", "") or "").strip()
-            if tid:
-                tt = _extract_svg_target_text(svg_text, tid)
-                if tt is None or not any(has_exact_numeric_token(sv, tt) for sv in cands): iss.append(f"{c.id}: target #{tid} missing exact value {cd}")
-            elif not any(has_exact_numeric_token(sv, vis) for sv in cands): mvis.append(f"{c.id}={cd}")
-    vd = "fail" if iss else ("warn" if mvis else "pass")
-    ob = "; ".join(iss[:4]) if iss else (f"{okc}/{len(ledger.calcs)} Decimal verified; not visible in SVG <text>: {', '.join(mvis[:4])}" if mvis else f"{okc}/{len(ledger.calcs)} Decimal ROUND_HALF_UP verified" + (" & visible in SVG" if svg_text is not None else ""))
-    return ({"id": "DT6", "target": "derived numbers match exact Decimal arithmetic & visible SVG tokens", "method": "decimal_round_half_up_svg_audit" if svg_text is not None else "decimal_round_half_up_audit", "expected": f"{len(ledger.calcs)}/{len(ledger.calcs)} verified" + (" & visible in SVG" if svg_text is not None else ""), "observed": ob, "verdict": vd}, vnums)
+        cited_chunks = []
+        for sid in c.sources:
+            u = unit_map.get(sid)
+            if u is not None:
+                cited_chunks.append(getattr(u, "text", ""))
+        cited_text = " ".join(cited_chunks)
+        a_val, a_err = _resolve_calc_operand(c.a, tables, cited_text)
+        b_val, b_err = _resolve_calc_operand(c.b, tables, cited_text)
+        if a_val is None or b_val is None:
+            issues.append(f"{c.id}: {a_err or b_err}")
+            continue
+        if c.op == "diff":
+            comp = a_val - b_val
+        elif c.op in ("ratio", "fold"):
+            if abs(b_val) < 1e-12:
+                issues.append(f"{c.id}: division by zero ({c.a}/{c.b})")
+                continue
+            comp = a_val / b_val
+        elif c.op == "pct_change":
+            if abs(b_val) < 1e-12:
+                issues.append(f"{c.id}: division by zero in pct_change")
+                continue
+            comp = ((a_val - b_val) / b_val) * 100.0
+        elif c.op == "pct_decrease":
+            if abs(b_val) < 1e-12:
+                issues.append(f"{c.id}: division by zero in pct_decrease")
+                continue
+            comp = ((b_val - a_val) / b_val) * 100.0
+        elif c.op == "pp":
+            comp = a_val - b_val
+        else:
+            issues.append(f"{c.id}: unsupported op {c.op}")
+            continue
+        tol = max(0.02, 0.015 * abs(comp))
+        if abs(comp - c.value) > tol:
+            issues.append(f"{c.id}: claimed={c.value} != computed={comp:.3f} ({c.op} {a_val}, {b_val})")
+        else:
+            ok_count += 1
+            verified_nums.add(_format_num(c.value))
+            verified_nums.add(f"{c.value:g}")
+            verified_nums.add(f"{c.value:.2f}")
+            verified_nums.add(f"{c.value:.1f}")
+
+    return (
+        {
+            "id": "DT6",
+            "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change/pct_decrease/pp)",
+            "method": "deterministic_arithmetic_audit",
+            "expected": f"{len(ledger.calcs)}/{len(ledger.calcs)} verified",
+            "observed": f"{ok_count}/{len(ledger.calcs)} verified" if not issues else "; ".join(issues[:4]),
+            "verdict": "pass" if not issues else "fail",
+        },
+        verified_nums,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1994,24 +1891,10 @@ _ERR_COL_HINT_RE = re.compile(
 )
 
 
-_UNIT_PAREN_RE = re.compile(
-    r"\(\s*(?:%|pct|mv|ma|nm|um|µm|μm|mm|cm|ev|mev|kev|k|c|°c|s|ms|min|h|hr|mg|ug|µg|ng|g|kg|mol|mmol|m|mm|um|nm|l|ml|pa|kpa|mpa|bar|atm|w|mw|v|a|hz|khz|mhz|rpm|wt|wt%|vol|vol%|at%|au|a\.u\.|deg|kda|da)\s*\)\s*$",
-    re.IGNORECASE,
-)
-
-
 def _col_qualifiers(col_name: str) -> set[str]:
     """Extract lowercase discriminating qualifiers from a column header (generic across English/Chinese/camelCase)."""
     s = re.sub(r"([a-z])([A-Z])", r"\1 \2", col_name or "")
-    s_stripped = _UNIT_PAREN_RE.sub("", s).strip()
-    if s_stripped != s:
-        # Only drop a trailing unit (...) when non-generic qualifiers still remain outside parentheses
-        rem_toks = [
-            t for t in re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,4}", s_stripped.lower())
-            if t not in _COL_GENERIC_TOKS and not t.isdigit() and (len(t) >= 2 or ("\u4e00" <= t[0] <= "\u9fff"))
-        ]
-        if rem_toks:
-            s = s_stripped
+    s = re.sub(r"\([A-Za-z]+\)\s*$", "", s).strip()
     toks = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,4}", s.lower())
     out: set[str] = set()
     for t in toks:
@@ -2038,26 +1921,18 @@ def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Opt
     if err_col not in err_like_cols:
         err_like_cols.append(err_col)
 
-    # 1. Check if another error column in the table shares strictly stronger qualifiers with y_col (exact > Jaccard > overlap)
-    def _qual_score(ct: set[str]) -> tuple[int, float, int]:
-        ov = len(y_toks & ct)
-        union = len(y_toks | ct)
-        exact = 1 if (y_toks and ct == y_toks) else 0
-        jacc = (ov / union) if union else 0.0
-        return (exact, jacc, ov)
-
+    # 1. Check if another error column in the table shares strictly stronger qualifiers with y_col
     ov_self = len(y_toks & e_toks)
-    sc_self = _qual_score(e_toks)
     best_alt_err = ""
-    best_alt_sc = sc_self
+    best_alt_ov = ov_self
     for cand in err_like_cols:
         if cand == err_col:
             continue
-        sc_c = _qual_score(_col_qualifiers(cand))
-        if sc_c > best_alt_sc and sc_c[2] > 0:
-            best_alt_sc = sc_c
+        ov_c = len(y_toks & _col_qualifiers(cand))
+        if ov_c > best_alt_ov:
+            best_alt_ov = ov_c
             best_alt_err = cand
-    if best_alt_err and best_alt_sc > sc_self:
+    if best_alt_err and best_alt_ov > ov_self:
         return (
             f"mismatched error column: value column {y_col!r} paired with {err_col!r}, "
             f"expected {best_alt_err!r}"
@@ -2239,8 +2114,6 @@ def _parse_data_edit_clauses(er_str: str) -> tuple[list[tuple[int, int]], list[d
             hit = None
             for cm in re.finditer(r"[,，]\s*", cur):
                 lhs, rhs = cur[: cm.start()], cur[cm.end() :]
-                if (lhs.count("(") - lhs.count(")") > 0) or (lhs.count("（") - lhs.count("）") > 0) or (lhs.count("[") - lhs.count("]") > 0):
-                    continue
                 if re.search(r"\d", lhs) and change_cue_re.search(rhs):
                     hit = cm
                     break
@@ -2797,11 +2670,6 @@ def verify_data_svg(
     geo_vals = extract_geometry_values(svg_text)
     err_endpoints = extract_error_bar_endpoints(svg_text)
 
-    n_panels = len(bound_panels)
-    n_marks_total = 0
-    n_err_checked_total = 0
-    n_cats_total = 0
-    n_colors_total = 0
     for bp in bound_panels:
         letter = bp.panel.letter
         panel_el = next((e for e in root.iter() if e.attrib.get("id") == f"panel-{letter}"), None)
@@ -2820,7 +2688,6 @@ def verify_data_svg(
         legend_colors = [e.attrib.get("data-color", "").lower() for e in legend_items]
 
         mark_els = [e for e in panel_el.iter() if "data-mark" in e.attrib.get("class", "")]
-        n_marks_total += len(mark_els)
         if not mark_els:
             dt2_issues.append(f"panel {letter}: 0 plotted marks in SVG")
             dt4_issues.append(f"panel {letter}: 0 plotted marks in SVG")
@@ -2851,11 +2718,9 @@ def verify_data_svg(
         )
         if set(used_cats) != set(expected_cats):
             dt2_issues.append(f"panel {letter}: drawn={used_cats} != table={expected_cats}")
-        n_cats_total += len(used_cats)
 
         # DT3: Distinct colors across categories
         color_list = [used_colors_by_cat[c] for c in used_cats if c in used_colors_by_cat]
-        n_colors_total += len(set(color_list))
         if len(color_list) != len(set(color_list)) or len(legend_colors) != len(set(legend_colors)):
             dt3_issues.append(f"panel {letter}: duplicate color across categories ({color_list})")
 
@@ -2900,7 +2765,6 @@ def verify_data_svg(
                             )
 
         if expected_err_n > 0:
-            n_err_checked_total += expected_err_n
             err_els = [
                 e for e in panel_el.iter()
                 if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")
@@ -2913,7 +2777,7 @@ def verify_data_svg(
         "target": "legend equals used set",
         "method": "svg_legend_vs_marks",
         "expected": "exact match",
-        "observed": f"{n_panels} panel(s) legend matches used marks" if not dt1_issues else "; ".join(dt1_issues),
+        "observed": "ok" if not dt1_issues else "; ".join(dt1_issues),
         "verdict": "pass" if not dt1_issues else "fail",
     })
     checks.append({
@@ -2921,7 +2785,7 @@ def verify_data_svg(
         "target": "categories equal data",
         "method": "svg_marks_vs_table",
         "expected": "exact match",
-        "observed": f"{n_cats_total} categories match source table across {n_panels} panel(s)" if not dt2_issues else "; ".join(dt2_issues),
+        "observed": "ok" if not dt2_issues else "; ".join(dt2_issues),
         "verdict": "pass" if not dt2_issues else "fail",
     })
     checks.append({
@@ -2929,7 +2793,7 @@ def verify_data_svg(
         "target": "distinct category colors",
         "method": "svg_fill_uniqueness",
         "expected": "all unique",
-        "observed": f"{n_colors_total} distinct category colors across {n_panels} panel(s)" if not dt3_issues else "; ".join(dt3_issues),
+        "observed": "ok" if not dt3_issues else "; ".join(dt3_issues),
         "verdict": "pass" if not dt3_issues else "fail",
     })
     checks.append({
@@ -2937,7 +2801,7 @@ def verify_data_svg(
         "target": "plotted marks, paired error columns & error-bar endpoints equal table cells",
         "method": "svg_geometry_readback",
         "expected": "all marks, paired error columns, and error-bar endpoints match table",
-        "observed": f"{n_marks_total} marks, {n_err_checked_total} error bars match source table" if not dt4_issues else "; ".join(dt4_issues),
+        "observed": "ok" if not dt4_issues else "; ".join(dt4_issues),
         "verdict": "pass" if not dt4_issues else "fail",
     })
     return checks
@@ -3119,7 +2983,6 @@ def run_propagation_proof(
     new_error: Optional[float] = None,
     edits: Optional[list[dict[str, Any]]] = None,
     error_reason: str = "",
-    include_layout: bool = False,
 ) -> dict[str, Any]:
     """Prove DT5: changing one or more target cells (and optional paired SD) updates ONLY those marks & error bars."""
     if error_reason:
@@ -3375,7 +3238,7 @@ def run_propagation_proof(
         }
         for rt in resolved_targets
     ]
-    res_dt5: dict[str, Any] = {
+    return {
         "id": "DT5",
         "target": "single-cell data change propagation",
         "method": "copy_mutate_rebuild_geom_diff",
@@ -3396,7 +3259,3 @@ def run_propagation_proof(
         "edits": edits_public,
         "svg_after": svg_after,
     }
-    if include_layout:
-        res_dt5["_layout_after"] = layout_base
-        res_dt5["_bound_panels_after"] = mut_bound
-    return res_dt5

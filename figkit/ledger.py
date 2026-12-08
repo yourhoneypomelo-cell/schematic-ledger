@@ -154,9 +154,6 @@ class CalcSpec:
     b: str
     value: float
     unit: str = ""
-    raw_value: str = ""
-    target: str = ""
-    places: Optional[int] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -368,7 +365,7 @@ def _extract_sources_and_kv(
 def parse_ledger_text(text: str, source_name: str = "ledger.txt") -> Ledger:
     """Parse ledger text into a Ledger dataclass without throwing on bad lines."""
     ledger = Ledger(source_files=[source_name])
-    _parse_into_ledger(ledger, text.lstrip("\ufeff"), source_name)
+    _parse_into_ledger(ledger, text, source_name)
     _validate_cross_references(ledger)
     return ledger
 
@@ -378,7 +375,7 @@ def parse_ledger_files(paths: Iterable[Path]) -> Ledger:
     sorted_paths = sorted((Path(p) for p in paths), key=lambda p: p.name)
     ledger = Ledger(source_files=[str(p) for p in sorted_paths])
     for p in sorted_paths:
-        content = p.read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
+        content = p.read_text(encoding="utf-8", errors="replace")
         _parse_into_ledger(ledger, content, p.name)
     _validate_cross_references(ledger)
     return ledger
@@ -773,9 +770,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            pl_opt: Optional[int] = None
-            if kv.get("places", "").isdigit():
-                pl_opt = int(kv["places"])
             ledger.calcs.append(
                 CalcSpec(
                     id=cid,
@@ -784,9 +778,6 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     b=b_ref,
                     value=val_f,
                     unit=kv.get("unit", ""),
-                    raw_value=val_raw.replace(",", "").rstrip("%x"),
-                    target=kv.get("target", "").lstrip("#"),
-                    places=pl_opt,
                     sources=sources,
                     line_no=line_no,
                     source_file=source_name,
@@ -1007,13 +998,6 @@ def _validate_cross_references(ledger: Ledger) -> None:
             )
 
 
-def _merge_edit_sources(dst: list[str], extra: list[str]) -> None:
-    for sid in extra or ():
-        s = str(sid).strip()
-        if s and s not in dst:
-            dst.append(s)
-
-
 def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
     """Return (v2_ledger, change_records) by applying `edit` lines to a copy of ledger."""
     v2 = copy.deepcopy(ledger)
@@ -1035,68 +1019,33 @@ def apply_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]]]:
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].label
                 nmap[ed.target].label = ed.value
-                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].label
                 gmap[ed.target].label = ed.value
-                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "recolor":
             if ed.target in nmap:
                 rec["before"] = nmap[ed.target].color
                 nmap[ed.target].color = ed.value
-                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
             elif ed.target in gmap:
                 rec["before"] = gmap[ed.target].color
                 gmap[ed.target].color = ed.value
-                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
                 rec["after"] = ed.value
                 rec["applied"] = True
         elif ed.action == "retype" and ed.target in nmap:
             rec["before"] = nmap[ed.target].ntype
             nmap[ed.target].ntype = ed.value
-            _merge_edit_sources(nmap[ed.target].sources, ed.sources)
             rec["after"] = ed.value
             rec["applied"] = True
         elif ed.action == "reverb" and ed.target in emap:
             rec["before"] = emap[ed.target].verb
             emap[ed.target].verb = ed.value
-            _merge_edit_sources(emap[ed.target].sources, ed.sources)
             rec["after"] = ed.value
-            rec["applied"] = True
-        elif ed.action in ("relabel", "verb"):
-            if ed.target in emap:
-                rec["before"] = emap[ed.target].label or emap[ed.target].verb
-                emap[ed.target].label = ed.value
-                _merge_edit_sources(emap[ed.target].sources, ed.sources)
-                rec["after"] = ed.value
-                rec["applied"] = True
-            elif ed.target in nmap:
-                rec["before"] = nmap[ed.target].label
-                nmap[ed.target].label = ed.value
-                _merge_edit_sources(nmap[ed.target].sources, ed.sources)
-                rec["after"] = ed.value
-                rec["applied"] = True
-            elif ed.target in gmap:
-                rec["before"] = gmap[ed.target].label
-                gmap[ed.target].label = ed.value
-                _merge_edit_sources(gmap[ed.target].sources, ed.sources)
-                rec["after"] = ed.value
-                rec["applied"] = True
-        elif ed.action == "caption":
-            cap_val = ed.value or ed.target
-            rec["before"] = v2.caption_text()
-            if v2.captions:
-                v2.captions[0].text = cap_val
-                _merge_edit_sources(v2.captions[0].sources, ed.sources)
-            else:
-                v2.captions = [CaptionSpec(text=cap_val, sources=list(ed.sources), line_no=ed.line_no)]
-            rec["after"] = cap_val
             rec["applied"] = True
         elif ed.action == "remove":
             if ed.target in nmap:

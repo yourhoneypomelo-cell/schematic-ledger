@@ -59,7 +59,6 @@ _CSS_SIMPLE_CLASS_RE = re.compile(r"^\.([A-Za-z_][\w-]*)$")
 _STYLE_PRESENTATION_KEYS = (
     "fill", "stroke", "stroke-width", "stroke-dasharray", "marker-end", "marker-start",
     "opacity", "fill-opacity", "stroke-opacity", "font-size", "font-weight", "font-family",
-    "display", "visibility",
 )
 _DEFS_CONTAINERS = {
     "defs", "marker", "clipPath", "mask", "pattern", "symbol",
@@ -241,10 +240,10 @@ def _parse_path_points(d: str) -> list[tuple[float, float]]:
                 start_x, start_y = cx, cy
                 pts.append((cx, cy))
                 cmd = "l"
-            elif cmd in ("L", "T"):
+            elif cmd == "L":
                 cx, cy = _next_num(), _next_num()
                 pts.append((cx, cy))
-            elif cmd in ("l", "t"):
+            elif cmd == "l":
                 cx += _next_num()
                 cy += _next_num()
                 pts.append((cx, cy))
@@ -725,11 +724,9 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
         })
 
     # Check RL5: geometric nesting of every node/group with `in=`
-    n_nested = 0
     for n in ledger.nodes:
         if not n.group:
             continue
-        n_nested += 1
         nb = node_rects.get(n.id)
         gb = group_rects.get(n.group)
         if not nb or not gb:
@@ -745,31 +742,19 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
         {
             "id": "RL3", "target": "every drawn edge starts on source and ends on target perimeter",
             "method": "svg_geometry_readback", "expected": "0 endpoint/direction mismatches",
-            "observed": (
-                f"{len(parsed_edges)}/{len(ledger.edges)} edges anchored on src/dst perimeter"
-                if not rl3_fails
-                else "; ".join(rl3_fails[:4])
-            ),
+            "observed": "ok" if not rl3_fails else "; ".join(rl3_fails[:4]),
             "verdict": "pass" if not rl3_fails else "fail",
         },
         {
             "id": "RL4", "target": "every drawn arrowhead geometry matches ledger operator",
             "method": "svg_geometry_readback", "expected": "0 head-type mismatches",
-            "observed": (
-                f"{len(parsed_edges)}/{len(ledger.edges)} arrowheads match ledger operators"
-                if not rl4_fails
-                else "; ".join(rl4_fails[:4])
-            ),
+            "observed": "ok" if not rl4_fails else "; ".join(rl4_fails[:4]),
             "verdict": "pass" if not rl4_fails else "fail",
         },
         {
             "id": "RL5", "target": "every member node geometrically nested inside its `in=` group box",
             "method": "svg_geometry_readback", "expected": "0 nesting violations",
-            "observed": (
-                f"{n_nested}/{n_nested} member nodes nested inside groups"
-                if not rl5_fails
-                else "; ".join(rl5_fails[:4])
-            ),
+            "observed": "ok" if not rl5_fails else "; ".join(rl5_fails[:4]),
             "verdict": "pass" if not rl5_fails else "fail",
         },
     ]
@@ -786,54 +771,6 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 3. SVG-to-SVG element diff for generated figure v1 -> v2 edits (VE1)
 # ---------------------------------------------------------------------------
-
-def canonical_subtree_sha256(el: ET.Element, anc_ctx: str = "") -> str:
-    import hashlib
-    raw = ET.tostring(el, encoding="unicode")
-    try: raw = ET.canonicalize(raw, strip_text=False)
-    except Exception: pass
-    return hashlib.sha256(f"{anc_ctx}\n{raw}".encode("utf-8")).hexdigest()
-
-def audit_protected_c14n(orig_svg: Any, patched_svg: Any, protected_ids: list[str]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    hs: dict[str, dict[str, Any]] = {}
-    mk = lambda v, o: {"id": "VE2b", "target": "protected subtrees c14n SHA-256 unchanged", "method": "stdlib_c14n_sha256", "expected": "0 altered", "observed": o, "verdict": v}
-    if not protected_ids: return mk("pass", "0 protected IDs"), hs
-    _NA = ("transform", "opacity", "clip-path", "display", "visibility", "mask", "filter", "class")
-    _INH = ("fill", "stroke", "fill-opacity", "stroke-opacity", "stroke-width", "stroke-dasharray", "font-size", "font-weight", "font-family", "text-anchor", "color", "marker-start", "marker-end")
-    _RND = {"rect", "circle", "ellipse", "polygon", "polyline", "line", "path", "text"}
-    def _mp(src: Any) -> dict[str, tuple[ET.Element, str]]:
-        rt = ET.parse(src).getroot() if isinstance(src, Path) else ET.fromstring(str(src))
-        pm, css = {c: pr for pr in rt.iter() for c in pr}, parse_svg_css_classes(rt)
-        sb = "|".join("".join(s.itertext()).strip() for s in rt.iter() if _ltag(s.tag) == "style")
-        out: dict[str, tuple[ET.Element, str]] = {}
-        for el in rt.iter():
-            eid = el.attrib.get("id", "")
-            if not eid or eid in out: continue
-            own_s = _resolve_el_style(el, css)
-            leaves = [d for d in el.iter() if _ltag(d.tag) in _RND] if _ltag(el.tag) == "g" else [el]
-            ow = set(own_s) | {k.lower() for k in el.attrib}
-            if _ltag(el.tag) == "g" and leaves:
-                ow |= {k for k in _INH if all(k in _resolve_el_style(d, css) or k in {a.lower() for a in d.attrib} for d in leaves)}
-            ap, cur = [], pm.get(el)
-            while cur is not None:
-                ps = [f"{k}={cur.attrib[k]}" for k in _NA if k in cur.attrib]
-                cs = _resolve_el_style(cur, css)
-                ea = ";".join(f"{k}:{v}" for k, v in sorted(cs.items()) if k in _NA or (k in _INH and k not in ow))
-                if ea: ps.append("st=" + ea)
-                if ps: ap.append(";".join(ps))
-                cur = pm.get(cur)
-            out[eid] = (el, "|".join(ap) + "||" + sb)
-        return out
-    try: mo, mp = _mp(orig_svg), _mp(patched_svg)
-    except Exception as exc: return mk("fail", f"parse error: {exc}"), hs
-    bad = []
-    for pid in sorted(dict.fromkeys(protected_ids)):
-        if pid not in mo: continue
-        ho, hp = canonical_subtree_sha256(*mo[pid]), (canonical_subtree_sha256(*mp[pid]) if pid in mp else "")
-        ok = bool(hp and ho == hp); hs[pid] = {"before_sha256": ho[:16], "after_sha256": hp[:16], "unchanged": ok}
-        if not ok: bad.append(pid)
-    return mk("fail" if bad else "pass", f"c14n altered={bad}" if bad else f"{len(hs)}/{len(hs)} c14n identical"), hs
-
 
 def _index_svg_elements(svg_path: Path) -> dict[str, dict[str, Any]]:
     tree = ET.parse(svg_path)
@@ -949,11 +886,7 @@ def verify_svg_relations_and_legend(
         "target": "visible arrow geometry, dashedness, and legend encoding match relation meaning",
         "method": "live_disk_svg_relation_legend_audit",
         "expected": "all drawn edge styles consistent with data-op/data-basis and legend",
-        "observed": (
-            f"{len(rel_groups)} drawn edge(s) match data-op/basis & legend ({len(drawn_classes)} class(es))"
-            if not rl7_issues
-            else "; ".join(rl7_issues)
-        ),
+        "observed": "ok" if not rl7_issues else "; ".join(rl7_issues),
         "verdict": "pass" if not rl7_issues else "fail",
     })
     return checks

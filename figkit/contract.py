@@ -455,79 +455,36 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
             return trimmed
 
-    # 0.5 Offload per-mark data_mark/error_bar content_map rows to content_map.json first
-    # so schematic groups/nodes/edges, full 6-key compliance_checks, and top-level sources stay 100% intact.
-    cm_val = trimmed.get("content_map")
-    if isinstance(cm_val, list):
-        core_cm = [
-            r for r in cm_val
-            if not (isinstance(r, dict) and r.get("kind") in ("data_mark", "error_bar"))
-        ]
-        if len(core_cm) < len(cm_val):
-            trimmed["content_map"] = core_cm
-            trimmed.setdefault("_truncated", {})["content_map"] = {
-                "shown": len(core_cm),
-                "total": len(cm_val),
-                "full_file": "content_map.json",
-                "offloaded_kinds": ["data_mark", "error_bar"],
-            }
-            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
-                return trimmed
-
-    # 0.7 Slim duplicate sentence previews inside content_map (full text stays in sources/content_map.json/REPORT.md)
-    lv_cm = trimmed.get("content_map")
-    if isinstance(lv_cm, list):
-        for it in lv_cm:
-            if isinstance(it, dict):
-                tv = it.get("sentence")
-                if isinstance(tv, str) and len(tv) > 100:
-                    it["sentence"] = tv[:97] + "..."
-    if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
-        return trimmed
-
-    def _stratified_cm_slice(rows: list[Any], limit: int) -> list[Any]:
-        """Keep edges, groups, and nodes balanced when trimming content_map so edges are NEVER wiped to 0."""
-        if len(rows) <= limit:
-            return rows
-        edges = [r for r in rows if isinstance(r, dict) and r.get("kind") == "edge"]
-        others = [r for r in rows if not (isinstance(r, dict) and r.get("kind") == "edge")]
-        if not edges:
-            return rows[:limit]
-        keep_e = min(len(edges), max(4 if limit >= 8 else 2, limit // 2))
-        keep_o = max(0, limit - keep_e)
-        return others[:keep_o] + edges[:keep_e]
-
-    # 1. Trim bulky list fields FIRST while preserving 100% full-schema compliance_checks (D62) & output-dir-only pointers
+    # 1. Trim bulky list fields FIRST while preserving 100% full-schema compliance_checks (D62)
     trim_targets = (
         ("content_map", "content_map.json", 12),
-        ("sources", "REPORT.md", 12),
-        ("build_history", "REPORT.md", 6),
+        ("sources", "evidence_units.json", 12),
+        ("build_history", "build_history.json", 6),
         ("change_records", "edit_record.json", 10),
         ("human_confirmation", "REPORT.md", 10),
     )
     for key, ptr, head_n in trim_targets:
         val = trimmed.get(key)
         if isinstance(val, list) and len(val) > head_n:
-            total_prev = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
-            trimmed[key] = _stratified_cm_slice(val, head_n) if key == "content_map" else val[:head_n]
+            trimmed[key] = val[:head_n]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
-                "total": total_prev,
+                "total": len(val),
                 "full_file": ptr,
             }
             if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
                 return trimmed
 
-    # 1.5 Try compact JSON before slashing content_map/sources down to 4 entries
+    # 1.5 Try compact JSON before slashing content_map/sources down to 3 entries
     if len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= cap:
         return trimmed
 
-    # 2. Further trim non-check lists down to 4 entries before ever touching compliance_checks
+    # 2. Further trim non-check lists down to 3 entries before ever touching compliance_checks
     for key, ptr, _ in trim_targets:
         val = trimmed.get(key)
-        if isinstance(val, list) and len(val) > 4:
+        if isinstance(val, list) and len(val) > 3:
             total = trimmed.get("_truncated", {}).get(key, {}).get("total", len(val))
-            trimmed[key] = _stratified_cm_slice(val, 4) if key == "content_map" else val[:4]
+            trimmed[key] = val[:3]
             trimmed.setdefault("_truncated", {})[key] = {
                 "shown": len(trimmed[key]),
                 "total": total,

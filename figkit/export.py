@@ -24,7 +24,6 @@ from typing import Any, Optional
 
 from .layout import FigureLayout, PlacedEdge, PlacedGroup, PlacedNode, Rect
 from .measure import MM_PER_INCH, PT_PER_MM, decode_png_rgb_pure_python, measure_pdf, measure_png, measure_svg
-from .svgin import _split_css_decls
 
 # Minimal 5x7 uppercase/ASCII bitmap glyphs for pure-Python stdlib degraded PNG writer
 _FONT_5X7 = {
@@ -99,7 +98,6 @@ class ExportItem:
 class ExportBundle:
     items: dict[str, ExportItem] = field(default_factory=dict)
     run_failures: list[dict[str, Any]] = field(default_factory=list)
-    dom_raw: Optional[dict[str, Any]] = None
 
     def path_of(self, fmt: str) -> Optional[Path]:
         it = self.items.get(fmt)
@@ -251,9 +249,8 @@ def _export_chromium(
     w_mm: float,
     h_mm: float,
     dpi: int,
-    dom_eval_js: Optional[str] = None,
-) -> tuple[bool, bool, str, str, Optional[dict[str, Any]]]:
-    """Return (png_ok, pdf_ok, version_str, err_msg, dom_raw)."""
+) -> tuple[bool, bool, str, str]:
+    """Return (png_ok, pdf_ok, version_str, err_msg)."""
     try:
         import playwright  # type: ignore
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -263,9 +260,8 @@ def _export_chromium(
 
         png_ok = False
         pdf_ok = False
-        dom_raw: Optional[dict[str, Any]] = None
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=35000)
+            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=20000)
             try:
                 page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
                 page.route(
@@ -275,13 +271,6 @@ def _export_chromium(
                     else route.continue_(),
                 )
                 page.set_content(html, wait_until="load", timeout=30000)
-                if dom_eval_js:
-                    try:
-                        ev = page.evaluate(dom_eval_js)
-                        if isinstance(ev, dict) and "vb" in ev:
-                            dom_raw = ev
-                    except Exception:
-                        dom_raw = None
                 if png_path is not None:
                     png_path.parent.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(png_path), full_page=False, timeout=30000)
@@ -299,9 +288,9 @@ def _export_chromium(
                     pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
             finally:
                 browser.close()
-        return png_ok, pdf_ok, f"playwright-{ver}", "", dom_raw
+        return png_ok, pdf_ok, f"playwright-{ver}", ""
     except Exception as exc:
-        return False, False, "", f"chromium_error: {exc}", None
+        return False, False, "", f"chromium_error: {exc}"
 
 
 def _find_chromium_cli() -> Optional[str]:
@@ -393,7 +382,7 @@ def _to_mpl_mathtext(text: str) -> str:
     except Exception:
         return text
     if all(sc == "" for _, sc in runs):
-        return "".join(seg for seg, _ in runs)
+        return text
     out_parts: list[str] = []
     for seg, sc in runs:
         if sc in ("sub", "sup") and seg:
@@ -646,112 +635,15 @@ def _expand_dasharray_for_pymupdf(svg_text: str) -> str:
                 rx, ry,
             )
             drop = ("x", "y", "width", "height", "rx", "ry")
-        elif kind == "path":
-            md = re.search(r'\bd\s*=\s*["\']([^"\']+)["\']', tag)
-            if not md:
-                return tag
-            d_raw = md.group(1)
-            m_fill = re.search(r'(?<![\w-])fill\s*(?:=\s*["\']([^"\']+)["\']|:\s*([^;"\']+))', tag, flags=re.I)
-            fill_v = ((m_fill.group(1) or m_fill.group(2)).strip().lower()) if m_fill else ""
-            if fill_v and fill_v not in ("none", "transparent"):
-                return tag
-            if not fill_v and re.search(r"[Zz]", d_raw):
-                return tag
-            # Never corrupt S/s/T/t/A/a arc or smooth curve commands; leave untouched
-            if re.search(r"[SsTtAa]", d_raw):
-                return tag
-            toks = re.findall(r"[MmLlHhVvQqCcZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d_raw)
-            if not toks:
-                return tag
-            ti, cmd, cx, cy, sx, sy = 0, "", 0.0, 0.0, 0.0, 0.0
-            subpaths: list[list[tuple[float, float]]] = []
-            cur_pts: list[tuple[float, float]] = []
-            try:
-                while ti < len(toks):
-                    if toks[ti].isalpha():
-                        cmd = toks[ti]
-                        ti += 1
-                    elif not cmd:
-                        break
-                    if cmd in ("M", "m"):
-                        nx, ny = float(toks[ti]), float(toks[ti + 1]); ti += 2
-                        if cmd == "m":
-                            nx, ny = cx + nx, cy + ny
-                        if len(cur_pts) >= 2:
-                            subpaths.append(cur_pts)
-                        cx, cy, sx, sy = nx, ny, nx, ny
-                        cur_pts = [(cx, cy)]
-                        cmd = "L" if cmd == "M" else "l"
-                    elif cmd in ("L", "l"):
-                        nx, ny = float(toks[ti]), float(toks[ti + 1]); ti += 2
-                        if cmd == "l":
-                            nx, ny = cx + nx, cy + ny
-                        cx, cy = nx, ny
-                        cur_pts.append((cx, cy))
-                    elif cmd in ("H", "h"):
-                        nx = float(toks[ti]); ti += 1
-                        cx = cx + nx if cmd == "h" else nx
-                        cur_pts.append((cx, cy))
-                    elif cmd in ("V", "v"):
-                        ny = float(toks[ti]); ti += 1
-                        cy = cy + ny if cmd == "v" else ny
-                        cur_pts.append((cx, cy))
-                    elif cmd in ("Q", "q"):
-                        qx, qy, nx, ny = float(toks[ti]), float(toks[ti + 1]), float(toks[ti + 2]), float(toks[ti + 3]); ti += 4
-                        if cmd == "q":
-                            qx, qy, nx, ny = cx + qx, cy + qy, cx + nx, cy + ny
-                        for st in range(1, 13):
-                            t = st / 12.0; mt = 1.0 - t
-                            cur_pts.append((mt * mt * cx + 2 * mt * t * qx + t * t * nx, mt * mt * cy + 2 * mt * t * qy + t * t * ny))
-                        cx, cy = nx, ny
-                    elif cmd in ("C", "c"):
-                        x1, y1, x2, y2, nx, ny = (float(toks[ti + j]) for j in range(6)); ti += 6
-                        if cmd == "c":
-                            x1, y1, x2, y2, nx, ny = cx + x1, cy + y1, cx + x2, cy + y2, cx + nx, cy + ny
-                        for st in range(1, 17):
-                            t = st / 16.0; mt = 1.0 - t
-                            cur_pts.append((
-                                mt**3 * cx + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * nx,
-                                mt**3 * cy + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * ny,
-                            ))
-                        cx, cy = nx, ny
-                    elif cmd in ("Z", "z"):
-                        if cur_pts and (abs(cx - sx) > 1e-4 or abs(cy - sy) > 1e-4):
-                            cur_pts.append((sx, sy))
-                        cx, cy = sx, sy
-                        cmd = ""
-                    else:
-                        return tag
-                if len(cur_pts) >= 2:
-                    subpaths.append(cur_pts)
-            except Exception:
-                return tag
-            d_parts = [_dash_polyline_to_path_d(sp, pat) for sp in subpaths]
-            d_str = " ".join(dp for dp in d_parts if dp)
-            if not d_str:
-                return tag
-            open_body = re.sub(r"</path>\s*$", "", tag, flags=re.I).rstrip()
-            open_body = open_body[:-2] if open_body.endswith("/>") else open_body[:-1]
-            inner = _clean_dash_attrs(open_body[1 + len(kind) :], ("d",))
-            if not re.search(r'\bfill\s*=', inner, flags=re.I):
-                inner += ' fill="none"'
-            return f'<path d="{d_str}"{inner}/>'
         d_str = _dash_polyline_to_path_d(pts, pat)
         if not d_str:
             return tag
-        open_body = re.sub(rf"</{kind}>\s*$", "", tag, flags=re.I).rstrip()
-        open_body = open_body[:-2] if open_body.endswith("/>") else open_body[:-1]
-        inner = _clean_dash_attrs(open_body[1 + len(kind) :], drop)
+        inner = _clean_dash_attrs(tag[1 + len(kind) : -2], drop)
         if not re.search(r'\bfill\s*=', inner, flags=re.I):
             inner += ' fill="none"'
         return f'<path d="{d_str}"{inner}/>'
 
-    return re.sub(
-        r"<(line|polyline|rect|path)\b[^>]*stroke-dasharray[^>]*?(?:/>|>\s*</\1>)",
-        _repl_el,
-        svg_text,
-        flags=re.S | re.I,
-    )
+    return re.sub(r"<(line|polyline|rect)\b[^>]*stroke-dasharray[^>]*/>", _repl_el, svg_text, flags=re.S | re.I)
 
 
 def _path_endpoints_and_tangents(d_str: str) -> Optional[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]]:
@@ -887,7 +779,7 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
     """Expand SVG marker-start / marker-end references into explicit sibling geometry in memory for MuPDF."""
     if "marker-" not in svg_text.lower() or "<marker" not in svg_text.lower():
         return svg_text
-    marker_kinds: dict[str, tuple[str, str]] = {}
+    marker_kinds: dict[str, str] = {}
     for mm in re.finditer(r"<marker\b([^>]*)>(.*?)</marker>", svg_text, flags=re.S | re.I):
         attrs, body = mm.group(1), mm.group(2)
         m_id = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
@@ -895,9 +787,12 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
             continue
         mid = m_id.group(1).strip()
         low = (mid + " " + attrs).lower()
-        mk = "stop" if any(k in low for k in ("stop", "tbar", "bar", "inhib")) else ("dot" if any(k in low for k in ("dot", "circle", "oval")) else "arrow")
-        m_mc = re.search(r'(?<![\w-])(?:stroke|fill)\s*(?:=\s*["\']|:\s*)(#[0-9a-fA-F]{3,6}|rgb\([^)]+\))', body, flags=re.I)
-        marker_kinds[mid] = (mk, m_mc.group(1).strip() if m_mc else "")
+        if any(k in low for k in ("stop", "tbar", "bar", "inhib")):
+            marker_kinds[mid] = "stop"
+        elif any(k in low for k in ("dot", "circle", "oval")):
+            marker_kinds[mid] = "dot"
+        else:
+            marker_kinds[mid] = "arrow"
     if not marker_kinds:
         return svg_text
 
@@ -923,10 +818,9 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         t_attr = f' transform="{tfm}"' if tfm else ""
         if kind == "stop":
             hw = max(sw * 3.8, min(4.5, vb_max * 0.0028))
-            tx, ty = tip[0] - ux * sw * 0.75, tip[1] - uy * sw * 0.75
-            x1, y1 = tx + px * hw, ty + py * hw
-            x2, y2 = tx - px * hw, ty - py * hw
-            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(sw * 1.35, min(2.2, vb_max * 0.0014)):.2f}"{t_attr}/>'
+            x1, y1 = tip[0] + px * hw, tip[1] + py * hw
+            x2, y2 = tip[0] - px * hw, tip[1] - py * hw
+            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(sw, min(1.5, vb_max * 0.001)):.2f}"{t_attr}/>'
         if kind == "dot":
             dr = max(sw * 1.4, min(2.5, vb_max * 0.0015))
             return f'<circle cx="{tip[0]:.2f}" cy="{tip[1]:.2f}" r="{dr:.2f}" fill="{col}" stroke="none"{t_attr}/>'
@@ -968,35 +862,9 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
     def _repl_el(m: re.Match[str]) -> str:
         tag = m.group(0)
         kind = m.group(1).lower()
-        # CSS inline style= takes precedence over XML marker-* attributes (and respects marker-*:none)
-        m_st_attr = re.search(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", tag, flags=re.S | re.I)
-        st_body = m_st_attr.group(2) if m_st_attr else ""
-
-        def _resolve_marker_ref(prop_name: str) -> Optional[str]:
-            if st_body:
-                css_found = False
-                css_val: Optional[str] = None
-                for decl in _split_css_decls(st_body):
-                    if ":" not in decl:
-                        continue
-                    dk, dv = decl.split(":", 1)
-                    if dk.strip().lower() != prop_name:
-                        continue
-                    dv_s = re.sub(r"\s*!important\s*$", "", dv.strip(), flags=re.I)
-                    if dv_s.lower() == "none":
-                        css_found, css_val = True, None
-                    else:
-                        m_cr = re.search(_mk_ref_pat, dv_s, flags=re.I)
-                        if m_cr:
-                            css_found, css_val = True, m_cr.group(1).strip()
-                if css_found:
-                    return css_val
-            m_xml = re.search(rf"(?<![\w-]){prop_name}\s*=\s*[\"']{_mk_ref_pat}", tag, flags=re.I)
-            return m_xml.group(1).strip() if m_xml else None
-
-        end_ref = _resolve_marker_ref("marker-end")
-        start_ref = _resolve_marker_ref("marker-start")
-        if not end_ref and not start_ref:
+        m_end = re.search(rf"marker-end\s*(?:=\s*[\"']|:\s*){_mk_ref_pat}", tag, flags=re.I)
+        m_start = re.search(rf"marker-start\s*(?:=\s*[\"']|:\s*){_mk_ref_pat}", tag, flags=re.I)
+        if not m_end and not m_start:
             return tag
         parsed = _geom_endpoints(kind, tag)
         if not parsed:
@@ -1009,12 +877,10 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         m_tf = re.search(r'\btransform\s*=\s*["\']([^"\']+)["\']', tag)
         tfm = m_tf.group(1) if m_tf else ""
         extras: list[str] = []
-        if end_ref and end_ref in marker_kinds:
-            mk_k, mk_c = marker_kinds[end_ref]
-            extras.append(_make_head(mk_k, p1, t1, sw, mk_c or col, tfm))
-        if start_ref and start_ref in marker_kinds:
-            mk_k, mk_c = marker_kinds[start_ref]
-            extras.append(_make_head(mk_k, p0, (-t0[0], -t0[1]), sw, mk_c or col, tfm))
+        if m_end and m_end.group(1).strip() in marker_kinds:
+            extras.append(_make_head(marker_kinds[m_end.group(1).strip()], p1, t1, sw, col, tfm))
+        if m_start and m_start.group(1).strip() in marker_kinds:
+            extras.append(_make_head(marker_kinds[m_start.group(1).strip()], p0, (-t0[0], -t0[1]), sw, col, tfm))
         extras = [e for e in extras if e]
         if not extras:
             return tag
@@ -1112,8 +978,8 @@ def _export_pymupdf(
         raw_svg = svg_path.read_text(encoding="utf-8-sig", errors="replace")
         flat_svg = _normalize_legacy_svg_css_for_render(_flatten_svg_gradients_for_pymupdf(raw_svg))
         flat_svg = _merge_inline_tspans_for_pymupdf(flat_svg)
-        flat_svg = _expand_markers_for_pymupdf(flat_svg)
         flat_svg = _expand_dasharray_for_pymupdf(flat_svg)
+        flat_svg = _expand_markers_for_pymupdf(flat_svg)
         doc = fitz.open(stream=flat_svg.encode("utf-8"), filetype="svg")
         page = doc[0]
         target_w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
@@ -1276,13 +1142,13 @@ def _export_matplotlib(
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
-        # 0. Open-canvas Panel a region (no dashboard border box, matching SVG)
+        # 0. Panel a frame when multi-panel figure
         if layout.schematic_letter:
             sr = layout.schematic_rect
             ax.add_patch(FancyBboxPatch(
                 (sr.x, sr.y), sr.w, sr.h,
                 boxstyle="round,pad=0,rounding_size=4",
-                facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=0,
+                facecolor="#FFFFFF", edgecolor="#E2E8F0", linewidth=0.75 * fs, zorder=0,
             ))
 
         # 1. Groups
@@ -1299,11 +1165,10 @@ def _export_matplotlib(
                 boxstyle="round,pad=0,rounding_size=4",
                 facecolor=g.header_bg, edgecolor="none", zorder=2,
             ))
-            g_ls = "--" if g.spec.gtype == "compartment" else "-"
             ax.add_patch(FancyBboxPatch(
                 (r.x, r.y), r.w, r.h,
                 boxstyle="round,pad=0,rounding_size=7",
-                facecolor="none", edgecolor=g.stroke, linewidth=1.0 * fs, linestyle=g_ls, zorder=3,
+                facecolor="none", edgecolor=g.stroke, linewidth=1.0 * fs, linestyle="--", zorder=3,
             ))
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
             tx = hr.x + 8.0 if ha == "left" else (hr.x2 - 8.0 if ha == "right" else hr.cx)
@@ -1324,8 +1189,8 @@ def _export_matplotlib(
             ))
             if n.show_accent_bar:
                 ax.add_patch(FancyBboxPatch(
-                    (r.x + 1.2, r.y + 2.5), 2.8, max(4.0, r.h - 5.0),
-                    boxstyle="round,pad=0,rounding_size=1.2",
+                    (r.x, r.y), 3.2, r.h,
+                    boxstyle="round,pad=0,rounding_size=1.5",
                     facecolor=n.accent, edgecolor="none", zorder=4.5,
                 ))
             n_lines = n.lines or [n.spec.label]
@@ -1353,19 +1218,14 @@ def _export_matplotlib(
                 continue
             xs = [pt[0] for pt in e.points]
             ys = [pt[1] for pt in e.points]
+            ls = "--" if e.dash else "-"
+            ax.plot(xs, ys, color=e.stroke, linewidth=e.stroke_width * fs, linestyle=ls, zorder=6)
             x1, y1 = e.points[-2]
             x2, y2 = e.points[-1]
             dx, dy = x2 - x1, y2 - y1
             seg = math.hypot(dx, dy) or 1.0
             ux, uy = dx / seg, dy / seg
             px, py = -uy, ux
-            # Trim line before hollow ..> head so dashed shaft never shows inside hollow triangle
-            plot_xs, plot_ys = list(xs), list(ys)
-            if e.spec.op == "..>" and seg > 6.5:
-                plot_xs[-1] = x2 - ux * 6.5
-                plot_ys[-1] = y2 - uy * 6.5
-            ls = "--" if e.dash else "-"
-            ax.plot(plot_xs, plot_ys, color=e.stroke, linewidth=e.stroke_width * fs, linestyle=ls, zorder=6)
             if e.spec.op in ("->", "=>", "..>", "<->"):
                 h_len, h_w = 7.0, 3.2
                 bx, by = x2 - ux * h_len, y2 - uy * h_len
@@ -1412,7 +1272,7 @@ def _export_matplotlib(
                 ax.add_patch(FancyBboxPatch(
                     (pr.x, pr.y), pr.w, pr.h,
                     boxstyle="round,pad=0,rounding_size=4",
-                    facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=3,
+                    facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.80 * fs, zorder=3,
                 ))
                 x_col = _resolve_col_selector(pspec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
                 y_spec = pspec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
@@ -1501,6 +1361,8 @@ def _export_matplotlib(
                 max_yt_w = max((measure_text_pt(_format_num(tv), 6.2) for tv in vis_ticks), default=10.0)
                 for tv in vis_ticks:
                     ty = _ypt(tv)
+                    if abs(tv - ymin_v) > 1e-6:
+                        ax.plot([x0, x1], [ty, ty], color="#E2E8F0", linewidth=0.60 * fs, linestyle="--", zorder=4)
                     ax.plot([x0 - 3.0, x0], [ty, ty], color="#334155", linewidth=0.70 * fs, zorder=5)
                     ax.text(x0 - 5.5, ty, _format_num(tv), fontsize=max(4.8, 6.0 * fs),
                             color="#334155", ha="right", va="center", zorder=6)
@@ -1653,15 +1515,14 @@ def _export_matplotlib(
             ax.add_patch(FancyBboxPatch(
                 (lr.x, lr.y), lr.w, lr.h,
                 boxstyle="round,pad=0,rounding_size=4",
-                facecolor="#FFFFFF", edgecolor="#E2E8F0", linewidth=0.60 * fs, zorder=8,
+                facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.75 * fs, zorder=8,
             ))
             leg_fs = 6.5 if layout.width_mm <= 105.0 else 7.0
             for li in layout.legend_items:
                 ym = li.rect.cy
                 if li.kind == "edge":
                     lx1, lx2 = li.rect.x + 2.0, li.rect.x + 20.0
-                    lx_end = (lx2 - 5.2) if li.op == "..>" else (lx2 - 2.0)
-                    ax.plot([lx1, lx_end], [ym, ym], color=li.stroke, linewidth=1.30 * fs,
+                    ax.plot([lx1, lx2 - 2.0], [ym, ym], color=li.stroke, linewidth=1.30 * fs,
                             linestyle="--" if li.dash else "-", zorder=9)
                     if li.op in ("->", "=>"):
                         tri = [(lx2, ym), (lx2 - 5.2, ym + 2.5), (lx2 - 5.2, ym - 2.5)]
@@ -1914,7 +1775,6 @@ def export_figure(
     target_width_mm: Optional[float] = None,
     stem: str = "figure",
     disabled_routes: Optional[set[str]] = None,
-    dom_eval_js: Optional[str] = None,
 ) -> ExportBundle:
     """Export requested raster/vector formats through tested routes, validating each output before accepting."""
     disabled = _disabled_set(disabled_routes)
@@ -1936,44 +1796,23 @@ def export_figure(
     png_done: Optional[ExportItem] = None
     pdf_done: Optional[ExportItem] = None
 
-    _svg_has_dark_bg = False
-    if layout is None:
-        try:
-            _svg_head = svg_path.read_text(encoding="utf-8-sig", errors="replace")[:4000]
-            _dark_col = r"(?:#0{3}(?:0{3})?\b|#0[0-9a-f]{5}\b|#1[0-9a-f]{5}\b|black\b|rgb\(\s*[0-2]?\d\s*,\s*[0-2]?\d\s*,\s*[0-2]?\d\s*\))"
-            _svg_has_dark_bg = bool(
-                re.search(rf"<svg\b[^>]*background(?:-color)?\s*:\s*{_dark_col}", _svg_head, flags=re.I | re.S)
-                or re.search(rf"<rect\b[^>]*\bfill\s*(?:=\s*[\"']|:\s*){_dark_col}", _svg_head, flags=re.I | re.S)
-            )
-        except Exception:
-            _svg_has_dark_bg = False
-
-    def _validate_png(path: Path, *, check_black: bool = True) -> bool:
+    def _validate_png(path: Path) -> bool:
         m = measure_png(path, layout=layout, expected_width_mm=w_mm, expected_height_mm=h_mm, target_dpi=dpi)
-        if not (m.get("valid") and not m.get("blank")):
-            return False
-        if check_black and float(m.get("black_frac", 0.0)) > 0.55:
-            return False
-        return True
+        return bool(m.get("valid") and not m.get("blank"))
 
-    def _validate_pdf(path: Path, require_embedded: bool = True, require_no_missing: bool = False) -> bool:
+    def _validate_pdf(path: Path, require_embedded: bool = True) -> bool:
         m = measure_pdf(path)
         if not m.get("valid") or m.get("text_length", 0) <= 0:
             return False
         if require_embedded and (not m.get("fonts") or m.get("unembedded_fonts")):
             return False
-        if require_no_missing and int(m.get("missing_glyphs") or 0) > 0:
-            return False
         return True
 
-    _chr_pdf_bak: Optional[tuple[bytes, str]] = None
-    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF (+ optional single-pass DOM audit) in one launch
+    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF in one browser launch
     if "chromium" not in disabled and (png_target or pdf_target):
-        p_ok, d_ok, ver, err, dom_raw = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi, dom_eval_js=dom_eval_js)
-        if dom_raw is not None:
-            bundle.dom_raw = dom_raw
+        p_ok, d_ok, ver, err = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi)
         if png_target:
-            if p_ok and _validate_png(png_target, check_black=(layout is not None)):
+            if p_ok and _validate_png(png_target):
                 attempts_png.append(f"chromium({ver}):ok")
                 png_done = ExportItem("png", png_target, True, "chromium", ver, False, "", list(attempts_png))
             else:
@@ -1981,12 +1820,10 @@ def export_figure(
                 if png_target.is_file():
                     png_target.unlink()
         if pdf_target:
-            if d_ok and _validate_pdf(pdf_target, require_embedded=True, require_no_missing=("pymupdf" not in disabled)):
+            if d_ok and _validate_pdf(pdf_target, require_embedded=True):
                 attempts_pdf.append(f"chromium({ver}):ok")
                 pdf_done = ExportItem("pdf", pdf_target, True, "chromium", ver, False, "", list(attempts_pdf))
             else:
-                if d_ok and pdf_target.is_file() and _validate_pdf(pdf_target, require_embedded=True, require_no_missing=False):
-                    _chr_pdf_bak = (pdf_target.read_bytes(), ver)
                 attempts_pdf.append(f"chromium:{err or 'pdf_validation_failed'}")
                 if pdf_target.is_file():
                     pdf_target.unlink()
@@ -2001,7 +1838,7 @@ def export_figure(
         need_d = pdf_target if (pdf_target and not pdf_done) else None
         p_ok, d_ok, ver, err = _export_chromium_cli(svg_path, need_p, need_d, w_mm, h_mm, dpi)
         if need_p:
-            if p_ok and _validate_png(need_p, check_black=(layout is not None)):
+            if p_ok and _validate_png(need_p):
                 attempts_png.append(f"chromium_cli({ver}):ok")
                 png_done = ExportItem("png", need_p, True, "chromium_cli", ver, False, "", list(attempts_png))
             elif err != "chromium_cli_not_found":
@@ -2009,12 +1846,10 @@ def export_figure(
                 if need_p.is_file():
                     need_p.unlink()
         if need_d:
-            if d_ok and _validate_pdf(need_d, require_embedded=True, require_no_missing=("pymupdf" not in disabled)):
+            if d_ok and _validate_pdf(need_d, require_embedded=True):
                 attempts_pdf.append(f"chromium_cli({ver}):ok")
                 pdf_done = ExportItem("pdf", need_d, True, "chromium_cli", ver, False, "", list(attempts_pdf))
             elif err != "chromium_cli_not_found":
-                if _chr_pdf_bak is None and d_ok and need_d.is_file() and _validate_pdf(need_d, require_embedded=True, require_no_missing=False):
-                    _chr_pdf_bak = (need_d.read_bytes(), ver)
                 attempts_pdf.append(f"chromium_cli:{err or 'pdf_validation_failed'}")
                 if need_d.is_file():
                     need_d.unlink()
@@ -2034,7 +1869,7 @@ def export_figure(
         need_p = png_target if (png_target and not png_done) else None
         need_d = pdf_target if (pdf_target and not pdf_done) else None
         p_ok, d_ok, ver, err = _export_svg_vector_tools(svg_path, need_p, need_d, w_mm, h_mm, dpi)
-        if need_p and p_ok and _validate_png(need_p, check_black=(layout is not None or not _svg_has_dark_bg)):
+        if need_p and p_ok and _validate_png(need_p):
             attempts_png.append(f"svg_tools({ver}):ok")
             png_done = ExportItem("png", need_p, True, "svg_tools", ver, False, "", list(attempts_png))
         elif need_p and need_p.is_file():
@@ -2051,7 +1886,7 @@ def export_figure(
         need_d = pdf_target if (pdf_target and not pdf_done) else None
         p_ok, d_ok, ver, err = _export_pymupdf(svg_path, need_p, need_d, w_mm, h_mm, dpi)
         if need_p:
-            if p_ok and _validate_png(need_p, check_black=(layout is not None or not _svg_has_dark_bg)):
+            if p_ok and _validate_png(need_p):
                 attempts_png.append(f"pymupdf({ver}):ok")
                 png_done = ExportItem("png", need_p, True, "pymupdf", ver, False, "", list(attempts_png))
             else:
@@ -2064,10 +1899,6 @@ def export_figure(
             if strict_ok:
                 attempts_pdf.append(f"pymupdf({ver}):ok")
                 pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
-            elif _chr_pdf_bak is not None:
-                need_d.write_bytes(_chr_pdf_bak[0])
-                attempts_pdf.append(f"chromium({_chr_pdf_bak[1]}):restored_embedded")
-                pdf_done = ExportItem("pdf", need_d, True, "chromium", _chr_pdf_bak[1], False, "", list(attempts_pdf))
             elif d_ok and _validate_pdf(need_d, require_embedded=False) and (layout is None or "matplotlib" in disabled):
                 attempts_pdf.append(f"pymupdf({ver}):ok_no_embed_fallback")
                 pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
@@ -2222,45 +2053,7 @@ def export_figure(
 # Side-by-side Before/After comparison image for source-preserving edits
 # ---------------------------------------------------------------------------
 
-def make_difference_png(before_png: Path, after_png: Path, diff_out: Path, dpi: int = 150) -> dict[str, Any]:
-    if not before_png.is_file() or not after_png.is_file(): return {"ok": False}
-    diff_out.parent.mkdir(parents=True, exist_ok=True)
-    _ret = lambda nc, tot, b: {"ok": True, "path": str(diff_out), "changed_pixels": nc, "total_pixels": max(1, tot), "changed_frac": round(nc/max(1, tot), 5), "changed_pixel_bounds": b}
-    try:
-        from PIL import Image, ImageChops, ImageOps  # type: ignore
-        def _rgb_w(im: Any) -> Any:
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                rgba = im.convert("RGBA"); bg = Image.new("RGB", rgba.size, (255, 255, 255)); bg.paste(rgba, mask=rgba.split()[-1]); return bg
-            return im.convert("RGB")
-        with Image.open(before_png) as bi, Image.open(after_png) as ai:
-            br, ar = _rgb_w(bi), _rgb_w(ai); tw = min(1200, max(br.width, ar.width))
-            if br.width != tw and br.width > 0: br = br.resize((tw, max(1, int(round(br.height*tw/br.width)))), Image.LANCZOS)
-            th = br.height
-            if ar.size != (tw, th): ar = ar.resize((tw, th), Image.LANCZOS)
-            dr, dg, db = ImageChops.difference(br, ar).split()
-            m = ImageChops.lighter(ImageChops.lighter(dr, dg), db).point(lambda v: 255 if v > 12 else 0)
-            bb, nc = m.getbbox(), int(m.histogram()[255])
-            Image.composite(Image.new("RGB", (tw, th), (220, 38, 38)), ImageOps.grayscale(ar).point(lambda g: 175+(g*80)//255).convert("RGB"), m).save(str(diff_out), format="PNG")
-        inject_png_phys(diff_out, dpi)
-        return _ret(nc, tw*th, [bb[0], bb[1], bb[2]-1, bb[3]-1] if bb else [])
-    except Exception: pass
-    try:
-        bw, bh, bp = decode_png_rgb_pure_python(before_png); aw, ah, ap = decode_png_rgb_pure_python(after_png)
-        w, h = max(1, min(bw, aw)), max(1, min(bh, ah)); out = bytearray(w*h*3); x1, y1, x2, y2, nc = w, h, -1, -1, 0
-        for y in range(h):
-            by, ay = (y*bh)//h, (y*ah)//h
-            for x in range(w):
-                bx, ax = (x*bw)//w, (x*aw)//w
-                bi, ai, oi = (by*bw+bx)*3, (ay*aw+ax)*3, (y*w+x)*3
-                if max(abs(bp[bi]-ap[ai]), abs(bp[bi+1]-ap[ai+1]), abs(bp[bi+2]-ap[ai+2])) > 12:
-                    out[oi:oi+3] = b"\xdc\x26\x26"; nc += 1; x1, y1, x2, y2 = min(x1, x), min(y1, y), max(x2, x), max(y2, y)
-                else: out[oi:oi+3] = bytes([175 + ((ap[ai]+ap[ai+1]+ap[ai+2])//3)*80//255])*3
-        diff_out.write_bytes(encode_rgb_png(w, h, bytes(out), dpi=dpi))
-        return _ret(nc, w*h, [x1, y1, x2, y2] if nc else [])
-    except Exception: return {"ok": False}
-
-
-def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi: int = 150, diff_out: Optional[Path] = None) -> bool:
+def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi: int = 150) -> bool:
     """Create a side-by-side Before vs After comparison PNG (Pillow fast path or pure-Python fallback)."""
     if not before_png.is_file() or not after_png.is_file():
         return False
@@ -2293,8 +2086,6 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
             draw.line([(10 + b_rgb.width + gap // 2, header_h), (10 + b_rgb.width + gap // 2, ch)], fill=(148, 163, 184), width=2)
             canvas.save(str(out_png), format="PNG")
         inject_png_phys(out_png, dpi)
-        if diff_out is not None:
-            make_difference_png(before_png, after_png, diff_out, dpi=dpi)
         return True
     except Exception:
         pass
@@ -2313,8 +2104,6 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
             dst = y * cw * 3 + (bw + gap) * 3
             out[dst : dst + aw * 3] = argb[y * aw * 3 : (y + 1) * aw * 3]
         out_png.write_bytes(encode_rgb_png(cw, ch, bytes(out), dpi=dpi))
-        if diff_out is not None:
-            make_difference_png(before_png, after_png, diff_out, dpi=dpi)
         return True
     except Exception:
         return False

@@ -1,102 +1,62 @@
 # Methodology & Capabilities
 
-This document describes the five core methodological stages and three specialized technical capabilities implemented in `schematic-ledger`.
-
----
+This document summarizes the five core methodological stages and three specialized technical capabilities implemented in `schematic-ledger`.
 
 ## Entity Extraction (实体抽取)
 
-`figkit/ingest.py` converts heterogeneous `/input` sources into normalized, stable-ID **evidence units** before any scientific claim is written:
+`figkit/ingest.py` converts heterogeneous `/input` sources into normalized, stable-ID evidence units before any claim is written:
+- **PDF, DOCX, and text** (`A:p<page>.s<idx>`): extracted via runtime-probed `PyMuPDF` (2-column reading order + span-geometry subscript joining) -> `pdftotext` -> `pypdf` -> `tesseract` OCR, plus pure-Python `.docx` XML parsing. Ligatures, soft hyphens, and line-wrap hyphens are normalized while preserving Greek symbols and Chinese/English punctuation.
+- **Tables** (`B:r<row>`, `Bs3b6:r<row>`): CSV/TSV/JSON and pure-Python multi-sheet/multi-block `.xlsx` parsing (`<mergeCells>` multi-row headers, horizontal & vertical block partitioning, exact cell coordinates).
+- **Work orders & provided SVGs** (`W:/<pointer>`, `S:#<id>`): JSON Pointer leaves and live SVG `<text>`, `<g>`, shapes, connectors, and `<marker>` inventories.
 
-- **PDF, DOCX, and text sources** (`A:p<page>.s<idx>`): extracted via a runtime-probed fallback ladder (`PyMuPDF` -> `pdftotext` -> `pypdf` -> `tesseract` OCR for scanned pages; pure-Python stdlib `.docx` XML parsing for Word protocols/captions). Ligatures (`fi`, `fl`, `ff`), soft hyphens, and line-wrap hyphenations are cleaned while preserving scientific punctuation and Greek letters.
-- **Tables** (`B:r<row>`, `Bs3b6:r<row>`, ...): CSV, TSV, JSON, and multi-sheet/multi-block `.xlsx` workbooks (pure-Python stdlib XML parser partitioning horizontal side-by-side blocks by blank columns, resolving local headers, and preserving exact Excel cell coordinates such as `Figure 3!AK6:AM6` without cross-block column clobbering) are indexed row by row with verbatim numeric strings.
-- **Work orders & JSON specs** (`W:/<pointer>`): flattened to JSON Pointer leaves so edit requests, protected IDs, and required elements are directly citable.
-- **Provided SVGs** (`S:#<id>`): text elements, groups, and connectors are indexed by their original XML `id`.
-
-Every entity (`node` or `group`) authored in `ledger.txt` is audited by `figkit/evidence.py`:
-- `PR1`: every cited unit ID must exist in `evidence_units.json`.
-- `PR2`, `PR3`, `PR4`: every substantive entity name (stem-aware for morphological variants), quantitative number (or `DT6`-verified `calc` result), and measurement unit in a label or `cond=` must occur in the source materials after Unicode/Greek/hyphen normalization. Fabricated technical IDs, numbers, or units are graded `none`, marked `FAIL`, and omitted from the rendered SVG; labels with a grounded primary anchor plus a non-verbatim lowercase prose gloss are downgraded to `weak` and routed to `human_confirmation` rather than severing the causal graph.
-- `PR5` (claim-level condition-value co-occurrence): whenever a claim clause pairs multiple quantitative values/conditions (e.g., metric value + operating condition), verifies that they co-occur in the same single source sentence or single table row (never concatenating adjacent sentences), catching swapped-condition errors even when each number exists separately elsewhere in the paper.
-- Entities whose terms exist in the materials but not inside the cited sentence window are graded `weak`, drawn, and routed to `human_confirmation`.
-
----
+`figkit/evidence.py` audits every ledger entity:
+- `PR1`: cited unit IDs must exist in `evidence_units.json`.
+- `PR2`-`PR4`: substantive entity names (EN stem-aware + CN compound DP), numeric values (or `DT6`-verified `calc` results), and units must appear in source materials; fabricated IDs/numbers fail and are omitted, while grounded labels with minor prose glosses enter `human_confirmation`.
+- `PR5`: paired quantitative values and conditions must co-occur in the same source sentence or table row.
 
 ## Relation Modeling (关系建模)
 
-Scientific relations are modeled as typed, directed, condition-bearing ledger entries (`edge <src> <op> <dst> verb="..." basis=... cond="..." why="..." @<unit_id>`) governed by a strict 6-operator grammar (`->`, `-|`, `--`, `=>`, `..>`, `<->`) and a mandatory nesting rule (`in=<group_id>`).
-
-Six automated judgement checks (`JD1`-`JD6`) and two relation grammar checks (`RL1`-`RL2`) run against a bilingual English/Chinese lexicon (`presets/lexicon.json`):
-
-1. **`JD1` Trigger word**: verifies that `verb=` occurs in the cited sentence (or immediate page-adjacent neighbor) verbatim or via morphological stem family.
-2. **`JD2` Polarity & perturbation reversal**: verifies verb polarity against the drawn operator. Under `basis=perturbation`, a loss-of-function cue near the source entity (`knockout`, `knockdown`, `deletion`, `deficiency`, `loss of`, `inhibitor`, `敲除`, `敲低`, `缺失`) inverts the expected operator (loss raises target => `-|`; loss lowers target => `->`). Unknown or ambiguous verbs emit `warn` and enter `human_confirmation`. On the rendered SVG, inverted loss-of-function perturbation verbs display unambiguously (`inhibits (LOF)` / `promotes (LOF)`) while retaining the verbatim sentence verb in `data-verb` and `REPORT.md`.
-3. **`JD3` Direction & voice**: detects same-clause passive constructions (`X is inhibited by Y`, `X被Y抑制`) and hyphenated agent modifiers (`Y-induced X`) per cited sentence that contradict drawn endpoint order.
-4. **`JD4` Negation**: detects negation cues (`did not`, `no effect`, `independent of`, `未`, `不影响`) within a 60-character window around the trigger word.
-5. **`JD5` Hedging**: flags tentative language (`may`, `might`, `suggests`, `putative`, `可能`, `提示`) within a 75-character trigger-verb window when not marked `basis=hedged` / `..>`.
-6. **`JD6` Perturbation documentation**: requires `why="..."` on every `basis=perturbation` edge and flags loss-of-function cues near the source entity left as `basis=direct`.
-7. **`RL2` Containment rejection**: rejects containment verbs (`located in`, `part of`, `subunit of`, `位于`, `属于`) drawn as edges and requires nesting via `in=<group_id>`.
-
-Any conflict can be fixed in the ledger or explicitly overridden with `ok=<sign|direction|negation|hedge>` plus a recorded rationale in `why="..."`, preserving an auditable decision trail.
-
----
+Relations use a strict 6-operator grammar (`->`, `-|`, `--`, `=>`, `..>`, `<->`) hydrated from `presets/grammar.json` and `presets/palettes.json`, with mandatory containment via `in=<group_id>`:
+- `JD1` (Trigger word): `verb=` occurs in the cited sentence or immediate neighbor.
+- `JD2` (Polarity & perturbation reversal): under `basis=perturbation`, loss-of-function cues near the source (KO/KD/deletion/inhibitor/shRNA/siRNA/敲除/敲低) invert expected polarity (loss raises target => `-|`; loss lowers target => `->`). Inverted LOF edges render cleanly as `inhibits (LOF)` / `promotes (LOF)`.
+- `JD3` (Direction & voice): detects passive voice (`X is inhibited by Y`, `X被Y抑制`) and agent modifiers (`Y-induced X`) contradicting endpoint order.
+- `JD4`-`JD6`: flags nearby negation (`did not`, `independent of`, `未`), unmarked hedging (`may`, `suggests`, `可能`), and missing perturbation rationale (`why="..."`) or unmarked LOF cues.
+- `RL2`: rejects containment verbs (`located in`, `part of`, `位于`) drawn as edges.
+- Explicit overrides (`ok=sign|direction|negation|hedge|perturbation` + `why="..."`) preserve an auditable decision trail.
 
 ## Layout Constraints (布局约束)
 
-`figkit/layout.py` uses a hybrid strategy: the agent supplies coarse grid coordinates (`at=row,col`) reflecting scientific hierarchy, while deterministic geometry code enforces publication constraints (with automatic group-banded causal-rank placement whenever `at=` hints are absent):
-
-- **Box sizing & typography (`LY2`, `LY6`)**: widths respect a single-word floor (no mid-word splits) and `qty=` proportional slab scaling; fonts stay `>= 5.0 pt` (`>= 6.0 pt` for Cell/ACS presets); chemical formulas, physical symbols, and unit exponents render with true relative-`dy` `<tspan>` subscripts/superscripts (`svgout.py`).
-- **Non-overlapping containers (`LY1`)**: group bounding boxes enclose members with padded headers; outer borders render on top of header fills so rounded corners stay crisp; sibling groups never interleave in automatic mode.
-- **Obstacle-avoiding orthogonal routing (`LY3`, `LY4`)**: edges distribute ports along node sides, route outside node interiors and away from group borders (`border_overlap` penalty), use generous `>= 22 pt` standoff on same-side U-brackets, align group headers to avoid edge-over-text collisions, and place pill labels clear of nodes, arrowheads, and borders.
-- **Canvas bounds & strokes (`LY5`, `LY7`)**: canvas dimensions expand cleanly to fit bypass corridors and labels, maintaining minimum stroke `>= 0.5 pt`.
-- **Locked-layout editing (`VE1`-`VE4`)**: `edit` directives produce `versions/v2.svg` on `v1`'s exact locked node coordinates, isolating changes strictly to the target elements.
-
----
+`figkit/layout.py` combines coarse grid hints (`at=row,col`) with deterministic publication layout and causal-rank auto-placement:
+- **Typography & sizing (`LY2`, `LY6`)**: word-safe wrapping, `qty=` slab scaling, `>= 5.0 pt` printed fonts (`>= 6.0 pt` for Cell/ACS presets), and relative-`dy` chemical/unit `<tspan>` sub/superscripts protecting gene/site IDs (`svgout.py`).
+- **Containers & routing (`LY1`, `LY3`-`LY5`, `LY7`-`LY10`)**: pastel-safe group borders rendered on top of headers, obstacle-avoiding orthogonal paths with `>= 22 pt` U-bracket standoff, coordinated top-entry header avoidance (`LY9`), `>= 11.5 pt` arrowhead lead-in (`LY10`), and `>= 0.5 pt` minimum strokes (`LY7`).
+- **Source-preserving edits (`VE1`-`VE5`)**: locked-layout v1 -> v2 edits isolate changes to target elements; provided SVGs are patched byte-preservingly by XML span.
 
 ## Legend Mapping (图例映射)
 
-Legends are generated deterministically from the actual operators and data categories present in the figure — never hard-coded from templates:
-
-- **Schematic visual grammar legend**: includes only operators actively used in `ledger.edges` — distinguishing solid edges from polarity-preserving dashed hedged edges (`-| basis=hedged` -> dashed T-bar, `-> basis=hedged` -> dashed arrow) so legend swatches match rendered lines exactly — plus a perturbation provenance note when any edge uses `basis=perturbation`. In multi-panel figures, the schematic grammar legend embeds inside Panel `a` directly below the schematic and above data Panel `b`.
-- **Categorical data legend**: built strictly from the distinct categories observed in the bound table using the colorblind-safe Okabe-Ito palette (`presets/palettes.json`).
-
----
+Legends derive deterministically from active figure elements:
+- **Schematic grammar legend**: lists only operators used in `ledger.edges` (matching dashed hedged strokes and localized CN/EN labels), embedded inside Panel `a`/`A` when data panels follow.
+- **Data legend**: built strictly from plotted table categories using the colorblind-safe Okabe-Ito palette (`presets/palettes.json`).
 
 ## Export Compliance Checks (导出检查)
 
-Every exported artifact is measured objectively after writing (`figkit/measure.py`, `figkit/svgin.py`):
-
-- **SVG editability (`ED1`-`ED4`)**: live `<text>` count, zero duplicate IDs, semantic layer groups, and zero `<image>` raster wrappers.
-- **Geometric read-back (`RL3`-`RL5`)**: parses the finished SVG back from raw geometry (`<polyline>`, `<polygon>`, `<line>`, `<circle>`, `<rect>`) to confirm every edge starts on its source perimeter, ends on its target perimeter with the matching head geometry, and every `in=` node lies inside its group rectangle.
-- **PNG raster audit (`EX1`-`EX2`)**: pure-Python `IHDR` + `pHYs` DPI check and decoded RGB pixel-ink scan inside every node, group header, and edge label bounding box.
-- **PDF vector audit (`EX3`-`EX5`)**: checks MediaBox page size in mm, font embedding (`EX4` fails on unembedded Base14/system fonts), and selectable Unicode text extraction per element (`content_map[i].export_check`).
-- **Color, strict completeness & integrity (`EX6`-`EX7`, `LG1`, `RL6`, `LY1`-`LY10`, `SC1`, `CP1`-`CP6`, `CT1`-`CT3`)**: honest RGB declaration, requested format presence, zero ledger syntax errors (`LG1`), zero silently dropped elements (`RL6`), zero node/group/edge-label overlaps (`LY1`), effective printed font/stroke size after fitting to target `width_mm` (`LY6`-`LY7`), zero disconnected orphan nodes (`LY8`), zero edges crossing group header text (`LY9`), zero squished arrowheads on bent edges (`LY10`, `>= 11.5 pt` lead-in), honest structure scale ratios (`SC1`), drawn-element work order requirement coverage (`CP1`), caption & scale honesty (`CP4`), requested edit execution with live disk `edit_record.json` + `before_after.png` (`CP5`), required data-panel binding (`CP6`), and contract consistency (`CT1`-`CT3`).
-
----
+Every deliverable is measured objectively after writing (`figkit/measure.py`, `figkit/svgin.py`):
+- **SVG editability & geometric read-back (`ED1`-`ED4`, `RL3`-`RL7`)**: live `<text>`, unique IDs, semantic layers, zero raster-only wrappers, verified endpoint/head geometry, group containment, and visible arrow/legend parity.
+- **PNG & PDF audit (`EX1`-`EX7`, `FN1`)**: `IHDR`/`pHYs` DPI, RGB pixel-ink verification inside label boxes, MediaBox width vs target `width_mm`, embedded fonts (`pdffonts` CID TrueType + PDF stream check), selectable Unicode text per `content_map` element, honest RGB declaration (`EX6`), and format presence (`EX7`).
+- **Completeness & contract (`LG1`, `SC1`, `CP1`-`CP6`, `CT1`-`CT3`)**: zero ledger errors, honest structure scale claims, work-order requirement coverage, per-item edit verification with `before_after.png`, data-panel fulfillment, and contract schema compliance.
 
 ## Parsing Entity-Relation Graphs from Text (从文字描述解析实体关系)
 
-To maximize recall of target-figure relations while keeping scan output concise and complete, `figkit/ingest.py` runs stratified retrieval (`top_k=65` units):
-1. Target figure captions, direct mentions of normalized `figure_id` (matching `figure03`, `Fig. 3`, `Figure 3`, `图3` across work order, `case_id`, and `task.md`), and concise relation-bearing prose on the target figure's page.
-2. Page-1 abstract/summary sentences in reading order containing work-order entities and relation cues.
-3. Per-requirement quota (top 3 sentences per `required_elements` item).
-4. Dedicated loss-of-function perturbation quota (`knockout`, `knockdown`, `deletion`, `deficiency`, `loss of`, `aggravates`, `abolish`).
-5. Immediate adjacent-sentence neighbor expansion (`s-1`, `s+1`) for top seeds so cross-sentence subject-verb pairs stay intact.
-
-The model reads `/app/work/brief.md`, runs `fig.py find` for any missing entity, condition, or perturbation evidence, authors `ledger.txt` citing unit IDs without re-typing quotes, and lets `fig.py build` enforce `PR1`-`PR5` and `JD1`-`JD6`.
-
----
+`figkit/ingest.py` runs stratified retrieval (`top_k=65`) prioritizing: (1) target-figure captions, normalized figure references, and target-page prose; (2) page-1 abstract sentences; (3) per-requirement matches; (4) perturbation cues; and (5) adjacent neighbor sentences (`s-1`, `s+1`). `brief.md` stays `<= 7,400 B` LF-only with pinned `required_edits` SVG IDs, full task/workorder constraints, top table blocks, and 4-stratum evidence units (`brief_full.md` stores the unclipped dump, and `fig.py find` searches all units).
 
 ## Data-Table-Driven Legend and Panel Redrawing (数据表驱动图例重绘)
 
-`figkit/data.py` binds CSV, TSV, multi-sheet XLSX, or JSON tables directly to figure panels (`panel ... chart=bar|line`, positive and negative values) and schematic node fills (`data ... map=fill`):
-- Values and optional error bars are plotted strictly as recorded in the source table with zero unauthorized statistical transforms.
-- Each plotted mark carries `data-row`, `data-category`, `data-value`, and `data-color` attributes in SVG.
-- Six automated verification checks run on every build: `DT1` (legend categories equal plotted categories), `DT2` (plotted categories equal source rows), `DT3` (distinct colors per category), `DT4` (rendered bar height / point Y coordinate matches table cell within 1% tolerance, including negative values below `y=0`), `DT5` (single-cell propagation proof: mutating one cell automatically emits `versions/v2_data_update.svg` and an equal-scale `before_after.png` verifying only the target mark's geometry changes by the expected delta), and `DT6` (deterministic verification of declared non-statistical derived ratios, differences, folds, and percent changes via `calc` lines).
-
----
+`figkit/data.py` binds CSV/TSV/XLSX/JSON tables to bar/line panels (positive/negative values, multi-series, auto log10 X, error bars) and `map=fill` node colors without unauthorized statistical transforms:
+- Plotted marks record `data-row`, `data-source`, `data-key`, `data-col`, `data-value`, and `data-err`.
+- `DT1`-`DT6` verify legend/category/color parity, rendered mark & error-bar geometry against table cells, multi-panel single/multi-cell + paired-SD propagation (`versions/v2_data_update.svg` + `before_after.png`, `redrawn=false`), and `calc` arithmetic (`diff`, `ratio`, `fold`, `pct_change`, `pct_decrease`, `pp`).
 
 ## Pre-Export Compliance Verification (导出前合规检查)
 
-Before finalizing `result.json`, `fig.py build` / `patch` / `check` compile a unified compliance profile (`compliance_report.json` and `result.json["compliance_checks"]`) where every check records `{id, target, target_source, method, expected, observed, verdict}` using the strict four-state verdict set `pass | warn | fail | not_run`:
-- Target parameters follow priority: `workorder` -> named journal `preset` (`presets/journals.json`) -> stated `default`.
-- Export routes (Chromium -> PyMuPDF -> matplotlib -> stdlib fallback) are accepted only after passing measurement; missing exports mark dependent checks `not_run` rather than `pass`.
-- `fig.py check` performs live file-truth verification directly against the deliverables on disk (`figure.svg`, `figure.png`, `figure.pdf`): hashes invalidate stale cached measurements, missing/0-byte exports fail `EX3`-`EX7`, missing error bars or 0-mark data panels fail `DT1`-`DT4`, physical PDF page width is verified strictly against workorder/preset `width_mm` (`EX3`), structure scale claims are checked against rendered height distortion (`SC1`), and the `< 10 s` 12-defect self-check (`figkit/selfcheck.py`) runs in the live sandbox before syncing `REPORT.md` and `result.json`.
+`fig.py build` / `patch` / `check` emit a unified compliance profile (`compliance_report.json` and `result.json`) using strict `pass | warn | fail | not_run` verdicts:
+- Export targets follow `workorder` -> live `presets/journals.json` (`panel_label_style`, width, min font) -> `default`.
+- Export ladder: Playwright Chromium (`--no-sandbox`, offline route guard) -> Chromium CLI -> PyMuPDF (inline tspan/dash/marker preprocessors) -> matplotlib (Linux CJK + full parity) -> stdlib degraded fallback, plus same-source TIFF (Pillow from PNG) and EPS (`pdftops`/`gs` from PDF).
+- `fig.py check` runs live SHA-256 disk re-verification, contract checks (`CT1`-`CT3`), and the `< 10 s` 20-defect in-run self-check (`selfcheck_record.json`) before syncing `REPORT.md` and `result.json`.

@@ -275,17 +275,24 @@ def measure_png(
         }
 
     w, h, rgb, decoder = _decode_png_rgb(png_path, pure_python=pure_python)
-    # Whole-canvas ink check (sample stride 4)
+    # Whole-canvas ink & over-black check (sample stride 4)
     total_ink = 0
+    black_px = 0
+    sample_n = 0
     row_stride = w * 3
     for y in range(0, h, 4):
         row_off = y * row_stride
         for x in range(0, w, 4):
             idx = row_off + x * 3
-            luma = (rgb[idx] * 299 + rgb[idx + 1] * 587 + rgb[idx + 2] * 114) // 1000
+            r_c, g_c, b_c = rgb[idx], rgb[idx + 1], rgb[idx + 2]
+            sample_n += 1
+            if r_c < 25 and g_c < 25 and b_c < 25:
+                black_px += 1
+            luma = (r_c * 299 + g_c * 587 + b_c * 114) // 1000
             if luma < 175:
                 total_ink += 1
     is_blank = total_ink < 8
+    black_frac = round(black_px / max(1, sample_n), 4)
 
     label_ink: dict[str, bool] = {}
     missing_ink_ids: list[str] = []
@@ -334,6 +341,7 @@ def measure_png(
         "expected_width_mm": w_mm,
         "expected_height_mm": h_mm,
         "blank": is_blank,
+        "black_frac": black_frac,
         "total_ink_samples": total_ink,
         "label_ink": label_ink,
         "missing_ink_ids": missing_ink_ids,
@@ -345,8 +353,13 @@ def measure_png(
 # PDF measurement (EX3 page size, EX4 embedded fonts, EX5 selectable text)
 # ---------------------------------------------------------------------------
 
+_PDF_NORM_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₓ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ−", "0123456789+-=()x0123456789+--=()n-")
+
+
 def _normalize_search(s: str) -> str:
     s = re.sub(r"[_^]\{([^}]+)\}", r"\1", s)
+    s = s.translate(_PDF_NORM_TRANS)
+    s = s.replace("\u21d2", "->").replace("\u2192", "->").replace("\u2194", "<->").replace("=>", "->")
     s = re.sub(r"\s+", " ", s).strip().lower()
     return s
 
@@ -378,19 +391,27 @@ def _measure_pdf_raw_bytes(pdf_path: Path) -> dict[str, Any]:
         for fn in font_names
     ]
 
-    # Collect literal strings inside uncompressed/Flate streams
+    # Collect literal strings inside uncompressed/Flate streams (both Tj and [...] TJ arrays)
+    def _scan_pdf_text(blob_s: str) -> None:
+        for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", blob_s):
+            s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+            extracted_chunks.append(s)
+        for m_arr in re.finditer(r"\[(.*?)\]\s*TJ", blob_s, flags=re.S):
+            parts_tj = [
+                p.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+                for p in re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", m_arr.group(1))
+            ]
+            if parts_tj:
+                extracted_chunks.append("".join(parts_tj))
+
     extracted_chunks: list[str] = []
-    for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", text_latin):
-        s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-        extracted_chunks.append(s)
-    # Also scan decompressed streams for Tj
+    _scan_pdf_text(text_latin)
+    # Also scan decompressed streams for Tj / TJ
     for m_st in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.S):
         blob = m_st.group(1)
         try:
             dec = zlib.decompress(blob).decode("latin-1", errors="ignore")
-            for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", dec):
-                s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-                extracted_chunks.append(s)
+            _scan_pdf_text(dec)
         except Exception:
             pass
 
@@ -428,7 +449,10 @@ def measure_pdf(
 
     # 1. PyMuPDF (most accurate font embedding + MediaBox + Unicode text extraction)
     try:
-        import fitz  # type: ignore
+        try:
+            import pymupdf as fitz  # type: ignore
+        except ImportError:
+            import fitz  # type: ignore
 
         doc = fitz.open(str(pdf_path))
         if doc.page_count > 0:
@@ -467,12 +491,21 @@ def measure_pdf(
                         pass
                 fonts.append({"name": name, "type": ftype, "embedded": embedded})
             text = page.get_text("text") or ""
+            missing_glyphs = 0
+            try:
+                for tr in page.get_texttrace():
+                    for ch_code, gid, _orig, _bbox in tr.get("chars") or ():
+                        if ch_code in (0, 0xFFFD) or (gid == 0 and ch_code > 32 and ch_code not in (0x00A0, 0x200B, 0xFEFF, 0x00AD)):
+                            missing_glyphs += 1
+            except Exception:
+                missing_glyphs = text.count("\ufffd") + text.count("\x00")
             info = {
                 "valid": True,
                 "page_width_mm": w_mm,
                 "page_height_mm": h_mm,
                 "fonts": fonts,
                 "text": text,
+                "missing_glyphs": missing_glyphs,
                 "inspector": "pymupdf",
             }
         doc.close()
@@ -499,7 +532,9 @@ def measure_pdf(
                 for ln in pr.stdout.splitlines()[2:]:
                     parts = ln.split()
                     if len(parts) >= 5:
-                        fonts.append({"name": parts[0], "embedded": parts[3].lower() == "yes"})
+                        m_yn = re.search(r"\b(yes|no)\s+(yes|no)\s+(yes|no)\b", ln, flags=re.I)
+                        emb = (m_yn.group(1).lower() == "yes") if m_yn else (parts[3].lower() == "yes")
+                        fonts.append({"name": parts[0], "embedded": emb})
             if not fonts:
                 raw_info = _measure_pdf_raw_bytes(pdf_path)
                 fonts = raw_info.get("fonts", [])
@@ -535,7 +570,7 @@ def measure_pdf(
     fonts_list = info.get("fonts", [])
     unembedded = [f["name"] for f in fonts_list if not f.get("embedded")]
 
-    return {
+    out_pdf: dict[str, Any] = {
         "exists": True,
         "valid": bool(info.get("valid")),
         "page_width_mm": info.get("page_width_mm", 0.0),
@@ -546,6 +581,9 @@ def measure_pdf(
         "label_hits": label_hits,
         "inspector": info.get("inspector", "unknown"),
     }
+    if "missing_glyphs" in info:
+        out_pdf["missing_glyphs"] = int(info.get("missing_glyphs") or 0)
+    return out_pdf
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +613,12 @@ def _parse_svg_len_mm(val: str) -> Optional[float]:
     return num * MM_PER_INCH / 96.0
 
 
-def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict[str, Any]:
+def measure_svg(
+    svg_path: Path,
+    *,
+    require_standard_layers: bool = True,
+    baseline_svg: Optional[Path] = None,
+) -> dict[str, Any]:
     """Inspect SVG for live text (ED1), unique IDs (ED2), layers (ED3), and raster <image> (ED4)."""
     if not svg_path.is_file() or svg_path.stat().st_size == 0:
         return {
@@ -609,8 +652,7 @@ def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict
             "height_mm": None,
         }
 
-    ids_seen: set[str] = set()
-    dup_ids: list[str] = []
+    id_counts: dict[str, int] = {}
     live_text = 0
     raster_images = 0
     top_layers: list[str] = []
@@ -620,9 +662,7 @@ def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict
         tag = _local_tag(elem.tag)
         eid = elem.attrib.get("id")
         if eid:
-            if eid in ids_seen:
-                dup_ids.append(eid)
-            ids_seen.add(eid)
+            id_counts[eid] = id_counts.get(eid, 0) + 1
         if tag == "text":
             txt = "".join(elem.itertext()).strip()
             if txt:
@@ -631,6 +671,26 @@ def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict
             raster_images += 1
         elif tag == "g":
             group_count += 1
+
+    # Differential duplicate-ID audit for external provided-SVG edits: fail ONLY newly introduced dup IDs
+    base_counts: dict[str, int] = {}
+    if not require_standard_layers and baseline_svg is not None and baseline_svg.is_file():
+        try:
+            b_root = ET.parse(baseline_svg).getroot()
+            for bel in b_root.iter():
+                bid = bel.attrib.get("id")
+                if bid:
+                    base_counts[bid] = base_counts.get(bid, 0) + 1
+        except Exception:
+            base_counts = {}
+
+    dup_ids: list[str] = []
+    for eid, cnt in id_counts.items():
+        if cnt > 1:
+            if base_counts and base_counts.get(eid, 0) >= cnt:
+                continue
+            dup_ids.append(eid)
+    ids_seen = set(id_counts.keys())
 
     for child in list(root):
         if _local_tag(child.tag) == "g" and child.attrib.get("id"):
@@ -657,7 +717,7 @@ def measure_svg(svg_path: Path, *, require_standard_layers: bool = True) -> dict
         "valid": True,
         "live_text_count": live_text,
         "total_ids": len(ids_seen),
-        "unique_ids": len(dup_ids) == 0 and len(ids_seen) > 0,
+        "unique_ids": len(dup_ids) == 0 and (len(ids_seen) > 0 or not require_standard_layers),
         "duplicate_ids": dup_ids,
         "layers": top_layers,
         "group_count": group_count,
@@ -868,8 +928,11 @@ def build_compliance_checks(
         checks.append({
             "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
             "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
-            "observed": "ok" if ex2_ok else (
-                "blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}"
+            "observed": (
+                f"non-blank ({png_info.get('total_ink_samples', 0)} ink samples), "
+                f"{len(png_info.get('label_ink') or {})} label box(es) inked"
+                if ex2_ok
+                else ("blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}")
             ),
             "verdict": "pass" if ex2_ok else "fail",
         })
@@ -917,6 +980,14 @@ def build_compliance_checks(
             ),
             "verdict": "pass" if ex4_ok else "fail",
         })
+        if "missing_glyphs" in pdf_info:
+            mg = int(pdf_info.get("missing_glyphs") or 0)
+            checks.append({
+                "id": "EX4b", "target": "PDF glyph integrity (0 missing/tofu glyphs)", "target_source": target_source,
+                "method": "pdf_texttrace_gid", "expected": "0 missing glyphs (gid!=0)",
+                "observed": f"missing_glyphs={mg}",
+                "verdict": "pass" if mg == 0 else "warn",
+            })
         ex5_ok = pdf_info.get("text_length", 0) > 0
         checks.append({
             "id": "EX5", "target": "PDF has selectable text layer", "target_source": target_source,

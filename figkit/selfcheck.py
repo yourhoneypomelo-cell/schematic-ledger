@@ -1,6 +1,6 @@
-"""Fast in-run 12-defect self-check (`fig.py check`) and package self-test (`fig.py selftest`) (W8 / T19, AC6, DF7, D13).
+"""Fast in-run 20-defect self-check (`fig.py check`) and package self-test (`fig.py selftest`).
 
-Runs strictly without emitting self-scores: injects all 12 defects named in design.md into a tiny
+Runs strictly without emitting self-scores: injects all 20 defects into a tiny
 synthetic figure in a temporary directory and records the exact check IDs and verdicts observed
 in the live sandbox environment (< 10 s).
 """
@@ -13,31 +13,36 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .data import build_data_panels, verify_data_svg
+from .data import build_data_panels, run_propagation_proof, verify_data_svg, verify_derived_values
 from .evidence import audit_ledger_evidence
 from .export import encode_rgb_png, export_figure
 from .ingest import EvidenceUnit
 from .layout import Rect, _compute_metrics, layout_figure
 from .ledger import parse_ledger_text
 from .measure import build_compliance_checks, measure_pdf, measure_png, measure_svg
+from .patch import apply_svg_patch, parse_patch_text
 from .svgin import readback_generated_svg
 from .svgout import write_svg
 
 
 def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
-    """Inject all 12 defects into a tiny synthetic figure and verify every check fires `fail` (< 10 s)."""
+    """Inject all 20 defects into a tiny synthetic figure and verify every check fires `fail` (< 10 s)."""
     t0 = time.time()
     ctx = tempfile.TemporaryDirectory(dir=str(tmp_root) if tmp_root else None)
     try:
         td = Path(ctx.name)
         units = [
-            EvidenceUnit(id="A:p1.s1", source_file="syn.pdf", kind="pdf", locator="p1.s1", text="Alpha inhibits Beta in cells.", page=1),
-            EvidenceUnit(id="A:p1.s2", source_file="syn.pdf", kind="pdf", locator="p1.s2", text="Gamma is activated by Beta in the nucleus.", page=1),
+            EvidenceUnit(id="A:p1.s1", source_file="syn.pdf", kind="pdf", locator="p1.s1", text="Alpha inhibits Beta in cells at 10 mA.", page=1),
+            EvidenceUnit(id="A:p1.s2", source_file="syn.pdf", kind="pdf", locator="p1.s2", text="Gamma is activated by Beta in the nucleus with 20% yield.", page=1),
             EvidenceUnit(id="A:p1.s3", source_file="syn.pdf", kind="pdf", locator="p1.s3", text="Alpha is located in the nucleus.", page=1),
+            EvidenceUnit(id="A:p1.s4", source_file="syn.pdf", kind="pdf", locator="p1.s4", text="Alpha does not activate Beta under control conditions.", page=1),
+            EvidenceUnit(id="A:p1.s5", source_file="syn.pdf", kind="pdf", locator="p1.s5", text="Knockout of Alpha raised Beta expression in vitro.", page=1),
+            EvidenceUnit(id="A:p1.s6", source_file="syn.pdf", kind="pdf", locator="p1.s6", text="Alpha may activate Gamma under stress.", page=1),
             EvidenceUnit(id="B:r1", source_file="syn.csv", kind="table", locator="r1", text="cat=A val=10", page=0),
             EvidenceUnit(id="B:r2", source_file="syn.csv", kind="table", locator="r2", text="cat=B val=20", page=0),
         ]
         (td / "syn.csv").write_text("cat,val\nA,10\nB,20\n", encoding="utf-8")
+        (td / "syn_pair.csv").write_text("cat,Alpha_val,err_Alpha,Beta_val,err_Beta\nA,10,1.0,5,0.5\nB,20,2.0,8,0.8\n", encoding="utf-8")
 
         ledger = parse_ledger_text(
             "\n".join([
@@ -163,8 +168,11 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
         c_d9, _ = build_compliance_checks(svg_info=measure_svg(svg_d9), png_info=None, pdf_info=None, requested_formats=["svg"], format_paths={"svg": svg_d9})
         rec("raster_only_output", ["ED4"], {c["id"]: c["verdict"] for c in c_d9})
 
-        # 10. Font not embedded -> EX4
-        fb_pdf = export_figure(clean_svg, td / "d10", layout=layout, formats=["pdf"], disabled_routes={"chromium", "pymupdf", "matplotlib"})
+        # 10. Font not embedded -> EX4 (disable all external renderers incl. chromium_cli & svg_tools so stdlib fallback runs on Linux)
+        fb_pdf = export_figure(
+            clean_svg, td / "d10", layout=layout, formats=["pdf"],
+            disabled_routes={"chromium", "chromium_cli", "svg_tools", "pymupdf", "matplotlib"},
+        )
         c_d10, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=None, pdf_info=measure_pdf(fb_pdf.items["pdf"].path), layout=layout, requested_formats=["svg", "pdf"], format_paths={"svg": clean_svg, "pdf": fb_pdf.items["pdf"].path})
         rec("font_not_embedded", ["EX4"], {c["id"]: c["verdict"] for c in c_d10})
 
@@ -181,6 +189,50 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
         c_d12, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=measure_png(blank_png, layout=layout, target_dpi=300, pure_python=True), pdf_info=None, layout=layout, requested_formats=["svg", "png"], target_dpi=300, format_paths={"svg": clean_svg, "png": blank_png})
         rec("blank_png", ["EX2"], {c["id"]: c["verdict"] for c in c_d12})
 
+        # 13. Swapped condition-value pairing across separate sentences -> PR5
+        l_d13 = parse_ledger_text('figure kind=mechanism title="D13"\nnode a "Alpha (10 mA, 20%)" @A:p1.s1,A:p1.s2')
+        rec("swapped_condition_pr5", ["PR5"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d13, units).compliance_checks})
+
+        # 14. Negated verb drawn on positive arrow -> JD4
+        l_d14 = parse_ledger_text('figure kind=mechanism title="D14"\nnode a "Alpha" @A:p1.s4\nnode b "Beta" @A:p1.s4\nedge a -> b verb="does not activate" @A:p1.s4')
+        rec("negated_verb_positive_arrow", ["JD4"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d14, units).compliance_checks})
+
+        # 15. Loss-of-function perturbation marked as direct -> JD6
+        l_d15 = parse_ledger_text('figure kind=mechanism title="D15"\nnode a "Alpha" @A:p1.s5\nnode b "Beta" @A:p1.s5\nedge a -| b verb="raised" basis=direct @A:p1.s5')
+        rec("unmarked_perturbation_loss", ["JD6"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d15, units).compliance_checks})
+
+        # 16. Hedged claim drawn as solid direct arrow -> JD5
+        l_d16 = parse_ledger_text('figure kind=mechanism title="D16"\nnode a "Alpha" @A:p1.s6\nnode g "Gamma" @A:p1.s6\nedge a -> g verb="may activate" basis=direct @A:p1.s6')
+        rec("hedged_solid_arrow", ["JD5"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d16, units).compliance_checks})
+
+        # 17. Swapped paired error column across series -> DT4
+        l_d17 = parse_ledger_text(
+            'figure kind=mechanism title="D17"\n'
+            'data P file="syn_pair.csv" key=cat value=Alpha_val err=err_Beta unit="a.u."\n'
+            'panel b chart=bar data=P x=cat y=Alpha_val err=err_Beta unit="a.u." @B:r1,B:r2'
+        )
+        lay_d17 = layout_figure(l_d17)
+        ext_d17, bnd_d17, _ = build_data_panels(lay_d17, input_dir=td, work_dir=td)
+        svg_d17 = td / "d17.svg"
+        write_svg(lay_d17, svg_d17, extra_panel_svgs=ext_d17)
+        rec("paired_error_column_swap", ["DT4"], {c["id"]: c["verdict"] for c in verify_data_svg(svg_d17.read_text(encoding="utf-8"), bnd_d17)})
+
+        # 18. Single-cell data propagation targeting non-existent row key -> DT5
+        dt5_d18 = run_propagation_proof(ledger, input_dir=td, work_dir=td, row_key="NONEXISTENT_ROW")
+        rec("single_cell_propagation_row_miss", ["DT5"], {dt5_d18["id"]: dt5_d18["verdict"]})
+
+        # 19. Derived arithmetic mismatch -> DT6
+        l_d19 = parse_ledger_text('figure kind=mechanism title="D19"\ncalc c1 op=ratio a=20 b=10 value=5.0 @B:r1,B:r2')
+        dt6_d19, _ = verify_derived_values(l_d19, {u.id: u for u in units}, {})
+        rec("derived_calc_mismatch", ["DT6"], {dt6_d19["id"]: dt6_d19["verdict"]})
+
+        # 20. Protected SVG element mutation attempt -> VE1
+        orig_d20 = td / "d20_orig.svg"
+        orig_d20.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><text id="p1" x="5" y="20">Keep</text></svg>\n', encoding="utf-8")
+        ops_d20, _ = parse_patch_text('protect p1\nset p1 old="Keep" new="Tampered" @W:/required_edits\n')
+        pres_d20 = apply_svg_patch(orig_d20, ops_d20)
+        rec("protected_svg_id_refusal", ["VE1"], {c["id"]: c["verdict"] for c in pres_d20.compliance_checks})
+
         detected = sum(1 for r in results if r["matched"])
         return {
             "executed": True,
@@ -196,7 +248,7 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
 
 
 def run_package_selftest(package_root: Path) -> dict[str, Any]:
-    """Run bundled self-tests: 12-defect check + minimal example deterministic rebuild in temp dir."""
+    """Run bundled self-tests: 20-defect check + minimal example deterministic rebuild in temp dir."""
     sc = run_inrun_selfcheck()
     ex_min = package_root / "examples" / "minimal"
     minimal_ok = False

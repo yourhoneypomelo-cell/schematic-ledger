@@ -8,12 +8,12 @@ All figures rebuild **byte-identically** from their gold ledgers/patches using `
 
 | File | Case ID | Kind | Mode | Expected SVG Bytes | Expected SVG SHA-256 |
 | --- | --- | --- | --- | ---: | --- |
-| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 11766 | `dd69c52abbd4c2fea4b4e84fe0f7d51c924a7f36a085c997bfddbc06f6727f9d` |
-| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 11967 | `521add40ac3a35d21447a6d0af6954ec52128e4b0d77ea9bdd089a8db5e1a9a5` |
-| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 15100 | `650e1cdb7e5bf3aedd58960ce42c8c1241a6a2eccbee800af7716284db6928d3` |
-| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 18362 | `5396141485cdd60450991e99c1e3da62093a97d38e7c34462f31fdf4b607afae` |
-| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 20152 | `4b56e2d4fcd96f1a3fcded80d41a427c93ca5f5d40800fbf69bb0ac819beec16` |
-| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1205 | `d4753dc1f68e70f9ab4a95027537b7e4fab0259320a3f3aa8f6cfa24066cfca0` |
+| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 13126 | `c40473ee11c2a095b637084454019c866f1b00fafbf77fc294f2dffe9ce99963` |
+| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 13056 | `e89736cdef1fd0e89cdb5575d5d6be0257a82d98e15757c38355b0080b1f19f1` |
+| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 16693 | `2f0caa47a2b8639a3bfee756ec060d06b0888d7838ffc5508690bdb60df381cd` |
+| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 20347 | `b941789d561667228da1e47121fb9ee9c626cbaefe6d9eade39dbc1b9e1ef067` |
+| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 22551 | `8d05cc797f6e70c91382b9d4093298d8569fbd57756c176b8514ff3c6c92ac1c` |
+| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1191 | `8590140e0a00d99c7b4d0caad5ab6ed4f9baf01423493e2915e205d73e39b9e4` |
 
 ## How to Rebuild Any Case
 

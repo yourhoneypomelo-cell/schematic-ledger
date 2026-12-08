@@ -262,8 +262,8 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
             closed = False
             while i < n:
                 ch = line[i]
-                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "n"):
-                    buf.append("\n" if line[i + 1] == "n" else line[i + 1])
+                if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
+                    buf.append(line[i + 1])
                     i += 2
                     continue
                 if ch == '"':
@@ -287,8 +287,8 @@ def tokenize_ledger_line(line: str) -> tuple[list[tuple[str, bool]], Optional[st
                 closed = False
                 while i < n:
                     qch = line[i]
-                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "n"):
-                        buf.append("\n" if line[i + 1] == "n" else line[i + 1])
+                    if qch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
+                        buf.append(line[i + 1])
                         i += 2
                         continue
                     if qch == '"':
@@ -732,12 +732,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
             pos, kv, sources = _extract_sources_and_kv(rest)
             cid = pos[0][0] if pos else f"calc-L{line_no}"
             op = kv.get("op", "ratio").lower()
-            if op not in ("diff", "ratio", "fold", "pct_change", "pct_decrease", "pp"):
+            if op not in ("diff", "ratio", "fold", "pct_change"):
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
                         code="INVALID_CALC_OP",
-                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change|pct_decrease|pp",
+                        message=f"calc {cid!r} invalid op {op!r}; expected diff|ratio|fold|pct_change",
                         source_file=source_name,
                         raw_line=raw,
                     )
@@ -810,25 +810,13 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            chart_t = kv.get("chart", "bar").lower()
-            if chart_t not in ("bar", "line"):
-                ledger.errors.append(
-                    LedgerError(
-                        line_no=line_no,
-                        code="INVALID_CHART",
-                        message=f"panel {pid!r} unsupported chart {chart_t!r}; expected bar|line",
-                        source_file=source_name,
-                        raw_line=raw,
-                    )
-                )
-                continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
             seen_panels.add(pid)
             known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
             ledger.panels.append(
                 PanelSpec(
                     id=pid,
-                    chart=chart_t,
+                    chart=kv.get("chart", "bar").lower(),
                     data_id=kv.get("data", ""),
                     x=kv.get("x", ""),
                     y=kv.get("y", ""),

@@ -378,27 +378,19 @@ def _measure_pdf_raw_bytes(pdf_path: Path) -> dict[str, Any]:
         for fn in font_names
     ]
 
-    # Collect literal strings inside uncompressed/Flate streams (both Tj and [...] TJ arrays)
-    def _scan_pdf_text(blob_s: str) -> None:
-        for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", blob_s):
-            s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-            extracted_chunks.append(s)
-        for m_arr in re.finditer(r"\[(.*?)\]\s*TJ", blob_s, flags=re.S):
-            parts_tj = [
-                p.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
-                for p in re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", m_arr.group(1))
-            ]
-            if parts_tj:
-                extracted_chunks.append("".join(parts_tj))
-
+    # Collect literal strings inside uncompressed/Flate streams
     extracted_chunks: list[str] = []
-    _scan_pdf_text(text_latin)
-    # Also scan decompressed streams for Tj / TJ
+    for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", text_latin):
+        s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+        extracted_chunks.append(s)
+    # Also scan decompressed streams for Tj
     for m_st in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.S):
         blob = m_st.group(1)
         try:
             dec = zlib.decompress(blob).decode("latin-1", errors="ignore")
-            _scan_pdf_text(dec)
+            for m_str in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", dec):
+                s = m_str.group(1).replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+                extracted_chunks.append(s)
         except Exception:
             pass
 
@@ -436,10 +428,7 @@ def measure_pdf(
 
     # 1. PyMuPDF (most accurate font embedding + MediaBox + Unicode text extraction)
     try:
-        try:
-            import pymupdf as fitz  # type: ignore
-        except ImportError:
-            import fitz  # type: ignore
+        import fitz  # type: ignore
 
         doc = fitz.open(str(pdf_path))
         if doc.page_count > 0:
@@ -510,9 +499,7 @@ def measure_pdf(
                 for ln in pr.stdout.splitlines()[2:]:
                     parts = ln.split()
                     if len(parts) >= 5:
-                        m_yn = re.search(r"\b(yes|no)\s+(yes|no)\s+(yes|no)\b", ln, flags=re.I)
-                        emb = (m_yn.group(1).lower() == "yes") if m_yn else (parts[3].lower() == "yes")
-                        fonts.append({"name": parts[0], "embedded": emb})
+                        fonts.append({"name": parts[0], "embedded": parts[3].lower() == "yes"})
             if not fonts:
                 raw_info = _measure_pdf_raw_bytes(pdf_path)
                 fonts = raw_info.get("fonts", [])

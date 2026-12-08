@@ -12,14 +12,14 @@ Core capabilities:
 3. **Deterministic publication layout & SVG writer (`DF3`)**: grid hints with causal-rank fallback, typographic subscripts/superscripts, orthogonal obstacle-avoiding routing, explicit arrowhead geometry (zero `<marker>`), and byte-identical SVG reproducibility.
 4. **Data-table-driven panels, node fills & derived arithmetic (`DF4`)**: binds CSV/TSV/XLSX/JSON tables directly to bar/line panels (positive & negative values) and schematic node fills with colorblind-safe Okabe-Ito palettes without computing unauthorized statistics, verifying rendered SVG coordinates against raw cells (`DT1`-`DT5`, including single-cell propagation) and checking declared derived ratios/differences (`DT6`).
 5. **Source-preserving edits (`DF5`)**: byte-preserving span-level patching of provided SVGs by element ID with `old=` checks, protected IDs, dangling-connector detection, and `before_after.png` comparisons; locked-layout v1 -> v2 edits for generated figures; honest `rebuilt_from_raster` declarations for raster-only originals.
-6. **Multi-route export & pure-Python compliance measurement (`DF6`, `DF7`, `DF8`)**: validated Playwright Chromium (`--no-sandbox`) -> Chromium CLI -> PyMuPDF -> matplotlib -> stdlib degraded fallback ladder plus same-source TIFF/EPS; custom `output_contract` filename mirroring; pure-Python PNG pixel-box ink & DPI checks (`EX1`-`EX2`), PDF page/font-embedding/selectable-text audits (`EX3`-`EX5`), geometric SVG read-back (`RL3`-`RL7`), build history, rework record, and a `< 10 s` 20-defect in-run self-check.
+6. **Multi-route export & pure-Python compliance measurement (`DF6`, `DF7`, `DF8`)**: validated Playwright Chromium (`--no-sandbox`) -> Chromium CLI -> PyMuPDF -> matplotlib -> stdlib degraded fallback ladder; custom `output_contract` filename mirroring; pure-Python PNG pixel-box ink & DPI checks (`EX1`-`EX2`), PDF page/font-embedding/selectable-text audits (`EX3`-`EX5`), geometric SVG read-back (`RL3`-`RL5`), build history, rework record, and a `< 10 s` 12-defect in-run self-check.
 
 ## Installation & Quick Start
 
 Requires Python 3.8+ (standard library core). Optional runtime-probed accelerators: Playwright/Chromium (or system `chromium`/`google-chrome` CLI), PyMuPDF (`fitz`), `matplotlib`, `pypdf`, `Pillow`, `pdftotext`/`pdffonts`, `tesseract`.
 
 ```bash
-# Run the bundled self-test (20 injected defects + minimal example determinism)
+# Run the bundled self-test (12 injected defects + minimal example determinism)
 python3 fig.py selftest
 
 # Run the bundled minimal example end-to-end
@@ -34,12 +34,12 @@ FIG_INPUT=examples/minimal FIG_WORK=/tmp/min_work FIG_OUT=/tmp/min_out python3 f
 | Criterion | Run Output Evidence | Package Files |
 | --- | --- | --- |
 | Task completion | Editable SVG, PNG, PDF, `edit_record.json`, `result.json` | `SKILL.md`, `fig.py`, `figkit/contract.py` |
-| Scientific correctness | `PR1`-`PR5`, `JD1`-`JD6`, `RL1`-`RL7`, `content_map.json` | `figkit/evidence.py`, `presets/lexicon.json`, `docs/GRAMMAR.md` |
-| Completeness | `CP1`-`CP6` completeness table in `REPORT.md` & `result.json` | `figkit/report.py`, `docs/METHOD.md` |
+| Scientific correctness | `PR1`-`PR4`, `JD1`-`JD6`, `RL1`-`RL5`, `content_map.json` | `figkit/evidence.py`, `presets/lexicon.json`, `docs/GRAMMAR.md` |
+| Completeness | `CP1`-`CP4` completeness table in `REPORT.md` & `result.json` | `figkit/report.py`, `docs/METHOD.md` |
 | Verifiability | Per-element `source_id`, `locator`, `sentence`, `version`, `export_check` | `figkit/report.py`, `docs/USAGE.md` |
 | Quality & stability gain | Byte-identical SVG, locked-layout edits, 200-ledger read-back | `figkit/layout.py`, `figkit/svgout.py`, `figkit/svgin.py` |
 | Efficiency gain | `rework_record` (human items, edit scope, 1-command rebuild) | `figkit/report.py`, `templates/` |
-| Verifiable gain & innovation | `build_history` (found -> fixed), `selfcheck` (20 injected defects) | `figkit/selfcheck.py`, `docs/EVIDENCE.md` |
+| Verifiable gain & innovation | `build_history` (found -> fixed), `selfcheck` (12 injected defects) | `figkit/selfcheck.py`, `docs/EVIDENCE.md` |
 | New capabilities | Text-to-graph (`DF1`-`DF2`), table-to-panel (`DF4`), pre-export audit (`DF6`) | `docs/METHOD.md`, `figkit/data.py`, `figkit/measure.py` |
 | Method improvement | Five structured methodology stages in `docs/METHOD.md` | `docs/METHOD.md`, `presets/` |
 | Invocation & usability | `< 90`-line `SKILL.md`, 5-command recipe, minimal example | `SKILL.md`, `docs/USAGE.md`, `examples/minimal/` |

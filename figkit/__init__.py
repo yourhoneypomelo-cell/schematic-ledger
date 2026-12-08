@@ -1,14 +1,7 @@
 """figkit: deterministic scientific schematic generation, verification and editing toolkit."""
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Optional
-
-__version__ = "0.4.4"
-
-_PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
-_JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
+__version__ = "0.1.0"
 
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
@@ -82,12 +75,12 @@ GROUP_PALETTE = (
 )
 
 EDGE_STYLES = {
-    "->":  {"stroke": "#0F766E", "width": 1.35, "dash": "",    "legend": "Activation / promotion", "legend_cn": "激活 / 促进"},
-    "-|":  {"stroke": "#B91C1C", "width": 1.40, "dash": "",    "legend": "Inhibition / repression", "legend_cn": "抑制 / 阻遏"},
-    "--":  {"stroke": "#475569", "width": 1.30, "dash": "",    "legend": "Binding / association", "legend_cn": "结合 / 相互作用"},
-    "=>":  {"stroke": "#1D4ED8", "width": 1.45, "dash": "",    "legend": "Conversion / next step", "legend_cn": "转化 / 下一步"},
-    "..>": {"stroke": "#64748B", "width": 1.25, "dash": "4,3", "legend": "Proposed / hedged", "legend_cn": "推测 / 待验证"},
-    "<->": {"stroke": "#6D28D9", "width": 1.35, "dash": "",    "legend": "Mutual interaction", "legend_cn": "双向作用"},
+    "->":  {"stroke": "#0F766E", "width": 1.35, "dash": "",    "legend": "Activation / promotion"},
+    "-|":  {"stroke": "#C0392B", "width": 1.40, "dash": "",    "legend": "Inhibition / repression"},
+    "--":  {"stroke": "#475569", "width": 1.30, "dash": "",    "legend": "Binding / association"},
+    "=>":  {"stroke": "#1D4ED8", "width": 1.45, "dash": "",    "legend": "Conversion / next step"},
+    "..>": {"stroke": "#6B7280", "width": 1.25, "dash": "4,3", "legend": "Proposed / hedged"},
+    "<->": {"stroke": "#0369A1", "width": 1.35, "dash": "",    "legend": "Mutual interaction"},
 }
 
 DATA_PALETTE = (
@@ -100,90 +93,3 @@ DATA_PALETTE = (
     "#332288",  # indigo
     "#882255",  # wine
 )
-
-
-def _hydrate_presets() -> None:
-    """Hydrate runtime palettes and grammar constants directly from presets/*.json."""
-    global GROUP_PALETTE, DATA_PALETTE
-    pal_p = _PRESETS_DIR / "palettes.json"
-    if pal_p.is_file():
-        try:
-            pal_obj = json.loads(pal_p.read_text(encoding="utf-8"))
-            if isinstance(pal_obj.get("data_okabe_ito"), list) and len(pal_obj["data_okabe_ito"]) >= 4:
-                DATA_PALETTE = tuple(str(c) for c in pal_obj["data_okabe_ito"] if c)
-            if isinstance(pal_obj.get("groups"), list) and len(pal_obj["groups"]) >= 4:
-                grps = [
-                    g for g in pal_obj["groups"]
-                    if isinstance(g, dict) and {"fill", "stroke", "header_bg", "header_text"} <= set(g.keys())
-                ]
-                if grps:
-                    GROUP_PALETTE = tuple(grps)
-            if isinstance(pal_obj.get("edges"), dict):
-                for _nm, cfg in pal_obj["edges"].items():
-                    if isinstance(cfg, dict) and cfg.get("op") in EDGE_STYLES:
-                        op = str(cfg["op"])
-                        if cfg.get("stroke"):
-                            EDGE_STYLES[op]["stroke"] = str(cfg["stroke"])
-                        if "dash" in cfg:
-                            EDGE_STYLES[op]["dash"] = str(cfg["dash"])
-        except Exception:
-            pass
-    gram_p = _PRESETS_DIR / "grammar.json"
-    if gram_p.is_file():
-        try:
-            gram_obj = json.loads(gram_p.read_text(encoding="utf-8"))
-            rel_ops = gram_obj.get("relation_operators")
-            if isinstance(rel_ops, dict):
-                for op, cfg in rel_ops.items():
-                    if op in EDGE_STYLES and isinstance(cfg, dict):
-                        if cfg.get("stroke"):
-                            EDGE_STYLES[op]["stroke"] = str(cfg["stroke"])
-        except Exception:
-            pass
-
-
-def load_journal_presets() -> dict[str, dict[str, Any]]:
-    """Load publisher presets from presets/journals.json (cached)."""
-    global _JOURNAL_CACHE
-    if _JOURNAL_CACHE is not None:
-        return _JOURNAL_CACHE
-    out: dict[str, dict[str, Any]] = {}
-    jp = _PRESETS_DIR / "journals.json"
-    if jp.is_file():
-        try:
-            obj = json.loads(jp.read_text(encoding="utf-8"))
-            raw_p = obj.get("presets") if isinstance(obj, dict) else None
-            if isinstance(raw_p, dict):
-                for k, v in raw_p.items():
-                    if isinstance(v, dict):
-                        out[str(k).lower()] = dict(v)
-        except Exception:
-            pass
-    _JOURNAL_CACHE = out
-    return out
-
-
-def resolve_journal_preset(name: Optional[str], size: str = "double") -> Optional[dict[str, Any]]:
-    """Resolve a journal preset by exact or short name (e.g. 'cell_double', 'cell', 'nature')."""
-    raw = str(name or "").strip().lower().replace("-", "_").replace(" ", "_")
-    if not raw or raw == "default":
-        return None
-    presets = load_journal_presets()
-    if raw in presets:
-        return dict(presets[raw])
-    sz = str(size or "double").strip().lower()
-    if sz in ("full", "wide"):
-        for suf in ("full", "double", "single"):
-            if f"{raw}_{suf}" in presets:
-                return dict(presets[f"{raw}_{suf}"])
-    suffix = "single" if sz in ("single", "1col") else ("1_5" if sz in ("medium", "1.5col") else "double")
-    cand = f"{raw}_{suffix}"
-    if cand in presets:
-        return dict(presets[cand])
-    for suf in ("double", "full", "single"):
-        if f"{raw}_{suf}" in presets:
-            return dict(presets[f"{raw}_{suf}"])
-    return None
-
-
-_hydrate_presets()

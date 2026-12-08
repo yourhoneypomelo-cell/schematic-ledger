@@ -21,7 +21,6 @@ from . import (
     NODE_STYLES,
     SIZE_WIDTH_MM,
     STRUCTURE_LAYER_CYCLE,
-    resolve_journal_preset,
 )
 from .ledger import EdgeSpec, GroupSpec, Ledger, NodeSpec, PanelSpec
 
@@ -290,16 +289,7 @@ def wrap_node_label(
     detail_font: float,
     max_w: float,
 ) -> list[str]:
-    """Wrap a node label cleanly, honoring explicit line breaks and preferring a split before parenthetical details."""
-    if "\n" in label:
-        raw_parts = [" ".join(seg.split()) for seg in label.splitlines()]
-        raw_parts = [p for p in raw_parts if p]
-        if raw_parts:
-            out_lns: list[str] = []
-            for idx_p, seg in enumerate(raw_parts):
-                f_use = title_font if idx_p == 0 else detail_font
-                out_lns.extend(_wrap_segment(seg, f_use, max_w, bold=(idx_p == 0)))
-            return out_lns or raw_parts
+    """Wrap a node label cleanly, preferring a split before parenthetical details."""
     clean = " ".join(label.split())
     if not clean:
         return [""]
@@ -689,60 +679,6 @@ def _polyline_length(pts: list[tuple[float, float]]) -> float:
 # Style resolution
 # ---------------------------------------------------------------------------
 
-_NAMED_GROUP_PASTELS: dict[str, dict[str, str]] = {
-    "blue":    {"fill": "#EFF6FF", "stroke": "#2563EB", "header_bg": "#DBEAFE", "header_text": "#1E3A8A"},
-    "cyan":    {"fill": "#ECFEFF", "stroke": "#0891B2", "header_bg": "#CFFAFE", "header_text": "#155E75"},
-    "teal":    {"fill": "#F0FDFA", "stroke": "#0D9488", "header_bg": "#CCFBF1", "header_text": "#115E59"},
-    "green":   {"fill": "#F0FDF4", "stroke": "#059669", "header_bg": "#DCFCE7", "header_text": "#065F46"},
-    "purple":  {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
-    "violet":  {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
-    "red":     {"fill": "#FEF2F2", "stroke": "#DC2626", "header_bg": "#FEE2E2", "header_text": "#7F1D1D"},
-    "pink":    {"fill": "#FDF2F8", "stroke": "#DB2777", "header_bg": "#FCE7F3", "header_text": "#831843"},
-    "orange":  {"fill": "#FFF7ED", "stroke": "#EA580C", "header_bg": "#FFEDD5", "header_text": "#7C2D12"},
-    "amber":   {"fill": "#FFFBEB", "stroke": "#D97706", "header_bg": "#FEF3C7", "header_text": "#78350F"},
-    "yellow":  {"fill": "#FEFCE8", "stroke": "#CA8A04", "header_bg": "#FEF9C3", "header_text": "#713F12"},
-    "gray":    {"fill": "#F8FAFC", "stroke": "#64748B", "header_bg": "#E2E8F0", "header_text": "#1E293B"},
-    "grey":    {"fill": "#F8FAFC", "stroke": "#64748B", "header_bg": "#E2E8F0", "header_text": "#1E293B"},
-    "slate":   {"fill": "#F8FAFC", "stroke": "#475569", "header_bg": "#E2E8F0", "header_text": "#0F172A"},
-}
-
-
-def _soften_group_color(color: Optional[str], default_pal: dict[str, str]) -> dict[str, str]:
-    """Resolve group color= into a high-contrast pastel compartment palette (fixes V15-2 raw blue fill)."""
-    if not color or not str(color).strip():
-        return dict(default_pal)
-    c = str(color).strip()
-    cl = c.lower()
-    if cl in _NAMED_GROUP_PASTELS:
-        return dict(_NAMED_GROUP_PASTELS[cl])
-    m = re.match(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", c)
-    if m:
-        hx = m.group(1)
-        if len(hx) == 3:
-            hx = "".join(ch * 2 for ch in hx)
-        r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
-        lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-        chroma = max(r, g, b) - min(r, g, b)
-        if lum >= 0.84 and chroma <= 45:
-            return {
-                "fill": f"#{hx.upper()}",
-                "stroke": default_pal["stroke"],
-                "header_bg": default_pal["header_bg"],
-                "header_text": default_pal["header_text"],
-            }
-        # Blend saturated/dark hex softly toward white so edges inside group remain readable
-        fr, fg, fb = int(r * 0.12 + 255 * 0.88), int(g * 0.12 + 255 * 0.88), int(b * 0.12 + 255 * 0.88)
-        hr, hg, hb = int(r * 0.22 + 255 * 0.78), int(g * 0.22 + 255 * 0.78), int(b * 0.22 + 255 * 0.78)
-        tr, tg, tb = int(r * 0.55), int(g * 0.55), int(b * 0.55)
-        return {
-            "fill": f"#{fr:02X}{fg:02X}{fb:02X}",
-            "stroke": f"#{hx.upper()}",
-            "header_bg": f"#{hr:02X}{hg:02X}{hb:02X}",
-            "header_text": f"#{tr:02X}{tg:02X}{tb:02X}",
-        }
-    return dict(default_pal)
-
-
 def _resolve_node_style(
     node: NodeSpec,
     kind: str,
@@ -839,7 +775,6 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     })
                     break
         elif act in ("relabel", "verb"):
-            found_rl = False
             for e in v2.edges:
                 if e.id == tgt:
                     before = e.label or e.verb
@@ -849,31 +784,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
                     })
-                    found_rl = True
                     break
-            if not found_rl:
-                for n in v2.nodes:
-                    if n.id == tgt:
-                        before = n.label
-                        n.label = val
-                        allowed_ids.update({f"node-{tgt}", f"text-node-{tgt}", f"label-node-{tgt}"})
-                        edit_log.append({
-                            "line_no": ed.line_no, "action": act, "target": tgt,
-                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
-                        })
-                        found_rl = True
-                        break
-            if not found_rl:
-                for g in v2.groups:
-                    if g.id == tgt:
-                        before = g.label
-                        g.label = val
-                        allowed_ids.update({f"group-{tgt}", f"text-group-{tgt}"})
-                        edit_log.append({
-                            "line_no": ed.line_no, "action": act, "target": tgt,
-                            "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
-                        })
-                        break
         elif act == "remove":
             v2.nodes = [n for n in v2.nodes if n.id != tgt]
             v2.edges = [e for e in v2.edges if e.id != tgt and e.src != tgt and e.dst != tgt]
@@ -905,16 +816,8 @@ def layout_figure(
     fig = ledger.figure
     kind = fig.kind
     font_family = fig.font or "Arial"
-    j_preset = resolve_journal_preset(fig.journal, fig.size)
-    if fig.width_mm:
-        base_width_mm = fig.width_mm
-    elif j_preset and j_preset.get("width_mm"):
-        base_width_mm = float(j_preset["width_mm"])
-    else:
-        base_width_mm = SIZE_WIDTH_MM.get(fig.size, 180.0)
+    base_width_mm = fig.width_mm if fig.width_mm else SIZE_WIDTH_MM.get(fig.size, 180.0)
     is_narrow = base_width_mm <= 105.0
-    p_style = str((j_preset or {}).get("panel_label_style") or "")
-    panel_upper = ("uppercase" in p_style.lower()) or ("(A, B, C)" in p_style)
 
     # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
     # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
@@ -957,7 +860,7 @@ def layout_figure(
 
     # Panel letter for schematic if data panels also exist
     has_panels = len(ledger.panels) > 0
-    schematic_letter = ("A" if panel_upper else "a") if has_panels else ""
+    schematic_letter = "a" if has_panels else ""
     schematic_top_y = cursor_y
     if schematic_letter:
         cursor_y += 14.0
@@ -1338,10 +1241,7 @@ def layout_figure(
         cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
 
         for idx, pspec in enumerate(ledger.panels):
-            if len(pspec.id) == 1:
-                letter = pspec.id.upper() if panel_upper else pspec.id.lower()
-            else:
-                letter = chr(ord("B") + idx) if panel_upper else chr(ord("b") + idx)
+            letter = pspec.id.lower() if len(pspec.id) == 1 else chr(ord("b") + idx)
             panel_h = 155.0 if not is_narrow else 130.0
             prect = Rect(margin_x, cursor_y, usable_w, panel_h)
             ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
@@ -1382,25 +1282,19 @@ def layout_figure(
 
     scale_note = ""
     raw_caption = ledger.caption_text()
-    _is_cn_fig = _is_chinese_dominant(ledger)
-    _has_scale_note = ("not to scale" in raw_caption.lower()) or any(
-        k in raw_caption for k in ("非按比例", "不按比例", "未按比例")
-    )
-    if fig.scale == "none" and not _has_scale_note:
-        scale_note = "示意图，非按比例绘制。" if _is_cn_fig else "Schematic, not to scale."
+    if fig.scale == "none" and "not to scale" not in raw_caption.lower():
+        scale_note = "Schematic, not to scale."
         raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
     elif fig.scale == "proportional":
         if scale_distortion > 1.5:
             scale_note = (
-                f"示意图，非按比例绘制（真实比例 {scale_true_ratio:.1f}:1，图示 {scale_drawn_ratio:.1f}:1；已标注标称数值）。"
-                if _is_cn_fig
-                else f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
+                f"Schematic, not to scale (true ratio {scale_true_ratio:.1f}:1 vs drawn "
                 f"{scale_drawn_ratio:.1f}:1; nominal values labeled)."
             )
-            if not _has_scale_note:
+            if "not to scale" not in raw_caption.lower():
                 raw_caption = f"{raw_caption} {scale_note}".strip() if raw_caption else scale_note
         else:
-            scale_note = "层厚按标称数值比例绘制。" if _is_cn_fig else "Layer heights drawn proportional to nominal values."
+            scale_note = "Layer heights drawn proportional to nominal values."
 
     caption_lines: list[str] = []
     caption_rect: Optional[Rect] = None
@@ -1518,8 +1412,7 @@ def _place_groups(
         if real_header_h > header_h:
             y1 -= real_header_h - header_h
 
-        base_pal = GROUP_PALETTE[ledger.groups.index(g) % len(GROUP_PALETTE)]
-        pal = _soften_group_color(g.color, base_pal)
+        pal = GROUP_PALETTE[ledger.groups.index(g) % len(GROUP_PALETTE)]
         rect = Rect(x1, y1, x2 - x1, y2 - y1)
         hrect = Rect(x1, y1, x2 - x1, real_header_h)
         placed_map[g.id] = PlacedGroup(
@@ -1528,7 +1421,7 @@ def _place_groups(
             header_rect=hrect,
             label_lines=lbl_lines,
             font_size=group_font,
-            fill=pal["fill"],
+            fill=g.color or pal["fill"],
             stroke=pal["stroke"],
             header_bg=pal["header_bg"],
             header_text=pal["header_text"],
@@ -1656,56 +1549,15 @@ def _route_edges(
         if scol == dcol and abs(drow - srow) > 1 and kind != "structure":
             side = "right" if scol >= max((n.col for n in placed_nodes), default=0) else "left"
             ss, ds = side, side
-        edge_sides.append((ss, ds))
-
-    # Coordinate external top-entry edges per target group (P5 / LY9):
-    # keep ds="top" ONLY for edges that leave at least one group header alignment (start/end/middle)
-    # completely unobstructed across ALL retained top-entry edges into that group.
-    grp_top_candidates: dict[str, list[tuple[int, float, float]]] = {}
-    for idx, e in enumerate(ledger.edges):
-        ss, ds = edge_sides[idx]
+        # Avoid crossing a target group's top header text (P5): whenever an edge enters a grouped node
+        # from OUTSIDE its group (cross-column OR same-column), enter cleanly from its horizontal side below the header bar!
         if ds == "top" and e.dst in node_by_id:
             dst_grp = node_by_id[e.dst].spec.group
             src_grp = node_by_id[e.src].spec.group if e.src in node_by_id else None
             if dst_grp and dst_grp != src_grp:
-                sr = node_by_id[e.src].rect if e.src in node_by_id else None
-                dr = node_by_id[e.dst].rect
-                if sr is not None:
-                    grp_top_candidates.setdefault(dst_grp, []).append((idx, sr.cx, dr.cx))
-    for gid, entries in grp_top_candidates.items():
-        pg_obj = next((g for g in placed_groups if g.spec.id == gid), None)
-        if pg_obj is None:
-            for eidx, scx, dcx in entries:
-                ss, _ = edge_sides[eidx]
-                edge_sides[eidx] = (ss, "left" if scx <= dcx else "right")
-            continue
-        hr = pg_obj.header_rect
-        tw = max((measure_text_pt(ln, pg_obj.font_size, bold=True) for ln in pg_obj.label_lines), default=40.0)
-        # Candidate header horizontal spans matching _align_group_headers with 8 pt safety clearance
-        align_spans = [
-            (hr.x + 6.0 - 8.0, min(hr.x2 - 6.0, hr.x + 6.0 + tw + 4.0) + 8.0),
-            (max(hr.x + 6.0, hr.x2 - tw - 10.0) - 8.0, hr.x2 - 6.0 + 8.0),
-            (max(hr.x + 6.0, hr.cx - tw * 0.5 - 2.0) - 8.0, min(hr.x2 - 6.0, hr.cx + tw * 0.5 + 2.0) + 8.0),
-        ]
-        # Pick the header alignment that clears the maximum number of top-entry edges (preferring start, then end, then middle)
-        best_clear: set[int] = set()
-        for span_l, span_r in align_spans:
-            cleared = {eidx for eidx, _, dcx in entries if (dcx < span_l) or (dcx > span_r)}
-            if len(cleared) > len(best_clear):
-                best_clear = cleared
-            if len(best_clear) == len(entries):
-                break
-        for eidx, scx, dcx in entries:
-            if eidx not in best_clear:
-                ss, _ = edge_sides[eidx]
-                edge_sides[eidx] = (ss, "left" if scx <= dcx else "right")
+                ds = "left" if sr.cx <= dr.cx else "right"
+        edge_sides.append((ss, ds))
 
-    for idx, e in enumerate(ledger.edges):
-        sr, srow, scol = get_rect_and_rc(e.src)
-        dr, drow, dcol = get_rect_and_rc(e.dst)
-        if sr is None or dr is None:
-            continue
-        ss, ds = edge_sides[idx]
         # Sort key along the face axis so ports don't twist/cross
         s_sort = dr.cx if ss in ("top", "bottom") else dr.cy
         d_sort = sr.cx if ds in ("top", "bottom") else sr.cy
@@ -2173,7 +2025,7 @@ def _place_edge_labels(
                             and any(_seg_intersects_rect(oa, ob, cand) for oa, ob in osegs)
                         )
                         hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
-                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand.inflated(2.5)))
+                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand))
                         score = (
                             hits_raw_node * 8000.0
                             + hits_lbl * 5000.0
@@ -2226,26 +2078,6 @@ _HEDGED_LEGEND_LABELS = {
     "..>": "Proposed / hedged",
 }
 
-_HEDGED_LEGEND_LABELS_CN = {
-    "->": "推测激活 / 待验证",
-    "-|": "推测抑制 / 待验证",
-    "--": "推测结合 / 待验证",
-    "=>": "推测转化 / 待验证",
-    "<->": "推测双向作用",
-    "..>": "推测 / 待验证",
-}
-
-
-def _is_chinese_dominant(ledger: Ledger) -> bool:
-    sample = " ".join(
-        [ledger.figure.title]
-        + [n.label for n in ledger.nodes]
-        + [g.label for g in ledger.groups]
-        + [e.verb for e in ledger.edges]
-    )
-    cjk_n = len(re.findall(r"[\u4e00-\u9fff]", sample))
-    return cjk_n >= 4
-
 
 def _layout_legend(
     ledger: Ledger,
@@ -2265,24 +2097,16 @@ def _layout_legend(
     if not used_keys and not has_pert:
         return None, []
 
-    is_cn = _is_chinese_dominant(ledger)
     entries: list[tuple[str, str, str, str, str]] = []
     for op, is_hedged_dashed in used_keys:
         st = EDGE_STYLES.get(op, EDGE_STYLES["->"])
-        base_lbl = str(st.get("legend_cn", st["legend"]) if is_cn else st["legend"])
         if is_hedged_dashed:
-            hmap = _HEDGED_LEGEND_LABELS_CN if is_cn else _HEDGED_LEGEND_LABELS
-            lbl = hmap.get(op, f"推测（{base_lbl}）" if is_cn else f"Proposed / hedged ({base_lbl})")
+            lbl = _HEDGED_LEGEND_LABELS.get(op, f"Proposed / hedged ({st['legend']})")
             entries.append(("edge", op, lbl, str(st["stroke"]), "4,3"))
         else:
-            entries.append(("edge", op, base_lbl, str(st["stroke"]), str(st["dash"])))
+            entries.append(("edge", op, str(st["legend"]), str(st["stroke"]), str(st["dash"])))
     if has_pert:
-        pert_lbl = (
-            "扰动推断关系（详见 content_map）"
-            if is_cn
-            else "Perturbation-inferred relation (recorded in content_map)"
-        )
-        entries.append(("note", "pert", pert_lbl, "#64748B", ""))
+        entries.append(("note", "pert", "Perturbation-inferred relation (recorded in content_map)", "#64748B", ""))
 
     pad_x = 8.0
     pad_y = 6.0

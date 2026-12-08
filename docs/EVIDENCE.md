@@ -5,47 +5,40 @@ All measurements documented here were collected locally on synthetic and open-ac
 ## In-Run Evidence Produced Automatically
 
 1. **`build_history`**: appends every `build` / `patch` invocation within a run, recording `pass_count`, `warn_count`, `fail_count`, `failed_checks`, and `fixed_since_prev` so iterative error resolution is directly verifiable without self-reported scores.
-2. **`rework_record`**: records the human-confirmation item count, the ratio of edited elements to total elements (`redrawn: false` for locked-layout edits, data propagation updates, and byte-preserving patches), and the single-command rebuild path (`DT5` data propagation when a table is bound).
-3. **`selfcheck` (`fig.py check`)**: runs inside a temporary directory in the live sandbox (`< 10 s`), verifies a clean synthetic baseline passes all checks, then injects all 20 defects below and records exact observed verdicts into `selfcheck_record.json`.
+2. **`rework_record`**: records the human-confirmation item count, the ratio of edited elements to total elements (`redrawn: false` for locked-layout edits and byte-preserving patches), and the single-command rebuild path (`DT5` data propagation when a table is bound).
+3. **`selfcheck` (`fig.py check`)**: runs inside a temporary directory in the live sandbox (`< 10 s`), verifies a clean synthetic baseline passes all checks, then injects all 12 defects below and records exact observed verdicts.
 
-## 20-Defect Injection Matrix (Local & In-Run Self-Check)
+## 12-Defect Injection Matrix (Local & In-Run Self-Check)
 
-| # | Injected Defect | Injection Point | Check ID(s) | Expected | Local Result |
+| # | Injected Defect | Injection Point | Check ID(s) | Expected Verdict | Local Result |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Inverted sign | Ledger `->` vs `"inhibits"`; drawn head vs `-|` | `JD2`, `RL4` | `fail` | Detected |
-| 2 | Reversed direction | Passive `"is activated by"`; reversed `<polyline>` | `JD3`, `RL3` | `fail` | Detected |
-| 3 | Containment as edge | Edge with verb `"located in"` | `RL2` | `fail` | Detected |
-| 4 | Arrow off target | `<polyline>` endpoints shifted off node perimeter | `RL3` | `fail` | Detected |
-| 5 | Node overlap | Two node boxes shifted to intersect | `LY1` | `fail` | Detected |
-| 6 | Text overflow | Unwrapped label wider than its containing box | `LY2` | `fail` | Detected |
-| 7 | Legend/data mismatch | SVG legend category mutated relative to table | `DT1` | `fail` | Detected |
-| 8 | Color count mismatch | Two distinct categories assigned same fill color | `DT3` | `fail` | Detected |
-| 9 | Raster-only output | SVG containing only `<image>` and 0 live `<text>` | `ED4` | `fail` | Detected |
-| 10 | Font not embedded | PDF using unembedded Base14 Helvetica | `EX4` | `fail` | Detected |
-| 11 | Low DPI | PNG rasterized at 72 DPI for 300 DPI target | `EX1` | `fail` | Detected |
-| 12 | Blank PNG | All-white 300 DPI PNG with zero label ink | `EX2` | `fail` | Detected |
-| 13 | Condition-value swap | Paired condition & metric from different sentences | `PR5` | `fail` | Detected |
-| 14 | Negated positive edge | `"does not activate"` drawn as solid `->` | `JD4` | `fail` | Detected |
-| 15 | Perturbation mismatch | LOF perturbation cue left unmarked as `direct` | `JD6` | `fail` | Detected |
-| 16 | Unmarked hedged claim | `"may activate"` drawn as solid `->` | `JD5` | `fail` | Detected |
-| 17 | Mismatched error col | Value column paired with another series' error col | `DT4` | `fail` | Detected |
-| 18 | Unresolved row key | Data edit request targeting nonexistent row key | `DT5` | `fail` | Detected |
-| 19 | Wrong derived calc | `calc` value contradicting source arithmetic | `DT6` | `fail` | Detected |
-| 20 | Protected SVG edit | Patch targeting an ID listed in `protect` | `VE1` | `fail` | Detected |
+| 1 | Inverted sign | Ledger operator vs. sentence (`->` for `"inhibits"`); drawn head `<polygon>` vs. `-|` | `JD2`, `RL4` | `fail`, `fail` | Detected (`fail`, `fail`) |
+| 2 | Reversed direction | Ledger order vs. passive voice (`"is activated by"`); reversed `<polyline>` points | `JD3`, `RL3` | `fail`, `fail` | Detected (`fail`, `fail`) |
+| 3 | Containment drawn as edge | Ledger edge with verb `"located in"` | `RL2` | `fail` | Detected (`fail`, dropped) |
+| 4 | Arrow ending off target | `<polyline>` endpoints shifted off target node perimeter | `RL3` | `fail` | Detected (`fail`) |
+| 5 | Node overlap | Two node boxes shifted to intersect | `LY1` | `fail` | Detected (`fail`) |
+| 6 | Text overflow | Unwrapped label wider than its containing box | `LY2` | `fail` | Detected (`fail`) |
+| 7 | Legend/data mismatch | SVG legend category mutated relative to plotted table | `DT1` | `fail` | Detected (`fail`) |
+| 8 | Color count mismatch | Two distinct categories assigned the same fill color | `DT3` | `fail` | Detected (`fail`) |
+| 9 | Raster-only output | SVG containing only `<image>` and 0 live `<text>` | `ED4` | `fail` | Detected (`fail`) |
+| 10 | Font not embedded | PDF using unembedded Base14 Helvetica | `EX4` | `fail` | Detected (`fail`) |
+| 11 | Low DPI | PNG rasterized at 72 DPI for a 300 DPI target | `EX1` | `fail` | Detected (`fail`) |
+| 12 | Blank PNG | All-white 300 DPI PNG with zero ink in label boxes | `EX2` | `fail` | Detected (`fail`) |
 
-## Local Verification Gates Summary
+## Local Verification Gates Summary (Measured Locally, Synthetic & Open-Access)
 
 | Gate | Scope | Local Observed Result |
 | --- | --- | --- |
-| **Read-back stress** | 200 seeded ledgers (4 figure kinds, 6 operators, 25% auto causal-rank) | 200/200 passed `LY1=0`, `LY2=0`, `LY5=0`, `RL3`-`RL5=pass` |
-| **40-node stress** | Dense 40-node graph | 0 node/group overlaps, 0 text overflows, 0 bounds errors |
-| **Defect injection** | All 20 defects above + clean baseline | 20/20 detected in `< 2 s` locally |
-| **Data propagation** | CSV/XLSX bar & line panels; multi-cell & paired-SD mutation | Geometry & error bars match cells; only target marks move |
-| **SVG patch** | Real Inkscape SVG (`Signal_transduction_pathways.svg`) | 100% untouched bytes preserved; wrong `old=` & protected IDs refused |
-| **Route degradation** | Disable Chromium -> PyMuPDF -> matplotlib -> stdlib -> none | Valid `result.json` at every step; absent exports marked `not_run` |
+| **Read-back stress (Gate B)** | 200 seeded random ledgers (all 4 figure kinds, 6 operators, 25% automatic causal-rank layout) | 200/200 passed `LY1=0`, `LY2=0`, `LY5=0`, `RL3=pass`, `RL4=pass`, `RL5=pass` |
+| **40-node layout stress** | Dense 40-node graph | 0 node overlaps, 0 group overlaps, 0 text overflows, 0 bounds violations |
+| **Defect injection (Gate C)** | 12 defects above + clean baseline | 12/12 detected in `< 2 s` locally |
+| **Data propagation (`DT1`-`DT5`)** | CSV-bound bar & line panels; single-cell value change | Geometry matches cells within `< 1%`; single-cell change updates only target mark |
+| **Byte-preserving SVG patch** | Real Inkscape SVG (`Signal_transduction_pathways.svg`, 5 edits, 6 protected IDs) | 100% of bytes outside edited spans identical; wrong `old=` & protected ID edits refused |
+| **Route degradation (Gate F)** | Progressive disable: Chromium -> PyMuPDF -> matplotlib -> stdlib fallback -> none | Valid `result.json` at every stage; `not_run` reported honestly when export absent |
 
 ## Comparison Protocol (With vs. Without Skill)
 
-1. Run each benchmark case multiple times under identical model and prompt budgets.
-2. Score relation precision/recall (exact sign and direction), cross-run agreement, evidence recall, out-of-material labels, request count, and elapsed seconds against spot-checked gold ledgers.
+When evaluating agent runs with and without `schematic-ledger` on the same benchmark cases:
+1. Run each case multiple times under identical model and prompt budgets.
+2. Score relation precision, relation recall (requiring exact sign and direction), cross-run relation-set agreement, evidence recall, out-of-material label count, request count, and wall-clock seconds against independently spot-checked gold ledgers.
 3. Compare error counts per named failure mode (inverted sign, reversed direction, containment-as-edge, ungrounded labels, missing exports, layout overlaps, non-source-preserving redraws).

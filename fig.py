@@ -40,13 +40,19 @@ from figkit.data import (  # noqa: E402
     verify_data_svg,
     verify_derived_values,
 )
+from figkit.dom_audit import (  # noqa: E402
+    DOM_AUDIT_JS,
+    audit_svg_dom,
+    build_ve6_dom_check,
+    format_dom_audit_line,
+)
 from figkit.evidence import (  # noqa: E402
     audit_ledger_evidence,
     filter_drawable_ledger,
     find_units,
     load_evidence_units,
 )
-from figkit.export import export_figure, make_before_after_png  # noqa: E402
+from figkit.export import export_figure, make_before_after_png, make_difference_png  # noqa: E402
 from figkit.ingest import format_scan_stdout, run_scan  # noqa: E402
 from figkit.layout import FigureLayout, apply_ledger_edits, layout_figure, render_text_map  # noqa: E402
 from figkit.ledger import Ledger, parse_ledger_files  # noqa: E402
@@ -69,6 +75,7 @@ from figkit.report import (  # noqa: E402
 )
 from figkit.selfcheck import run_inrun_selfcheck, run_package_selftest  # noqa: E402
 from figkit.svgin import (  # noqa: E402
+    audit_protected_c14n,
     diff_svgs,
     format_svg_inventory,
     inspect_svg,
@@ -660,12 +667,16 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     png_degraded = False
     pdf_degraded = False
     before_after_path = out_dir / "before_after.png"
+    diff_path = out_dir / "difference.png"
+    pixel_diff_b: Optional[dict[str, Any]] = None
+    ba_written = False
     if not args.no_export:
         export_bundle = export_figure(
             svg_path, out_dir,
             layout=layout, bound_panels=bound_panels,
             formats=req_formats, dpi=target_dpi,
             target_width_mm=target_width_mm,
+            dom_eval_js=DOM_AUDIT_JS,
         )
         run_failures.extend(export_bundle.run_failures)
         for fmt, it in export_bundle.items.items():
@@ -675,25 +686,16 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
         pdf_item = export_bundle.items.get("pdf")
         png_degraded = bool(png_item and png_item.degraded)
         pdf_degraded = bool(pdf_item and pdf_item.degraded)
-        # Generate before_after.png when v1 -> v2 edit OR data-cell update ran
+        # Generate before_after.png + difference.png when v1 -> v2 edit OR data-cell update ran
         if edit_record is not None and "png" in format_paths:
             if edit_record.get("mode") == "data_cell_propagation_proof" and (versions_dir / "v2_data_update.svg").is_file():
-                v2_bundle = export_figure(
-                    versions_dir / "v2_data_update.svg", versions_dir,
-                    layout=dt5_layout_after, bound_panels=dt5_bound_after,
-                    formats=["png"], dpi=min(150, target_dpi), stem="v2_data_preview",
-                )
-                v2_png = v2_bundle.path_of("png")
-                if v2_png is not None:
-                    make_before_after_png(format_paths["png"], v2_png, before_after_path)
+                v2_b = export_figure(versions_dir / "v2_data_update.svg", versions_dir, layout=dt5_layout_after, bound_panels=dt5_bound_after, formats=["png"], dpi=target_dpi, target_width_mm=target_width_mm, stem="v2_data_preview")
+                ba_written, pixel_diff_b = _emit_ba_diff(format_paths["png"], v2_b.path_of("png"), before_after_path, diff_path) if v2_b.path_of("png") else (False, None)
             else:
-                v1_bundle = export_figure(
-                    v1_svg, versions_dir, layout=layout_v1, bound_panels=bound_panels, formats=["png"],
-                    dpi=min(150, target_dpi), stem="v1_preview",
-                )
-                v1_png = v1_bundle.path_of("png")
-                if v1_png is not None:
-                    make_before_after_png(v1_png, format_paths["png"], before_after_path)
+                v1_b = export_figure(v1_svg, versions_dir, layout=layout_v1, bound_panels=bound_panels, formats=["png"], dpi=target_dpi, target_width_mm=target_width_mm, stem="v1_preview")
+                ba_written, pixel_diff_b = _emit_ba_diff(v1_b.path_of("png"), format_paths["png"], before_after_path, diff_path)
+            if isinstance(pixel_diff_b, dict) and pixel_diff_b.get("ok"):
+                edit_record["pixel_diff"] = pixel_diff_b; _write_json(out_dir / "edit_record.json", edit_record)
 
     # Measure SVG, PNG, PDF and build full compliance profile
     svg_info = measure_svg(svg_path, require_standard_layers=True)
@@ -742,6 +744,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             prev_exc = prev_res.get("exceptions")
             if isinstance(prev_exc, dict) and isinstance(prev_exc.get("missing_material"), list):
                 scan_missing = [m for m in prev_exc["missing_material"] if isinstance(m, dict) and m.get("source")]
+            elif isinstance(prev_exc, list):
+                scan_missing = [m for m in prev_exc if isinstance(m, dict) and str(m.get("class", "")).strip().lower() == "missing_material" and m.get("source")]
             prev_rr = prev_res.get("run_record")
             if isinstance(prev_rr, dict) and isinstance(prev_rr.get("case_mode"), str):
                 prev_case_mode = prev_rr["case_mode"]
@@ -765,47 +769,30 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     )
 
     # Declare honest raster_rebuild edit_record (merging cleanly with v2/data edits & generating before_after when absent)
-    prov_dir = data_in_dir / "provided"
-    raster_exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
-    provided_svgs_b = sorted(p for p in prov_dir.rglob("*.svg") if p.is_file()) if prov_dir.is_dir() else []
-    provided_rasters_b = sorted(p for p in prov_dir.rglob("*") if p.is_file() and p.suffix.lower() in raster_exts) if prov_dir.is_dir() else []
-    top_rasters_b = sorted(p for p in data_in_dir.iterdir() if p.is_file() and p.suffix.lower() in raster_exts) if data_in_dir.is_dir() else []
-    cand_rasters = provided_rasters_b or top_rasters_b
-    has_edit_intent = bool(contract.workorder.get("required_edits") or contract.workorder.get("edit_request"))
-    is_raster_rebuild = (prev_case_mode == "raster_rebuild") or (bool(provided_rasters_b) and not provided_svgs_b and has_edit_intent)
-    if is_raster_rebuild:
-        orig_raster_ref = str(cand_rasters[0]) if cand_rasters else "provided_raster"
-        if (not before_after_path.is_file()) and cand_rasters and ("png" in format_paths) and (not args.no_export):
-            try:
-                make_before_after_png(cand_rasters[0], format_paths["png"], before_after_path)
-            except Exception:
-                pass
-        rr_notice = "Original figure was raster-only; rebuilt as layered editable vector SVG grounded in primary sources."
+    prov_dir, rxts = data_in_dir / "provided", {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+    psvgs = sorted(p for p in prov_dir.rglob("*.svg") if p.is_file()) if prov_dir.is_dir() else []
+    pras = sorted(p for p in prov_dir.rglob("*") if p.is_file() and p.suffix.lower() in rxts) if prov_dir.is_dir() else []
+    tras = sorted(p for p in data_in_dir.iterdir() if p.is_file() and p.suffix.lower() in rxts) if data_in_dir.is_dir() else []
+    wsr = str(contract.workorder.get("source_raster") or "").strip()
+    wrp = (data_in_dir / wsr) if wsr else None
+    cras = ([wrp] if (wrp is not None and wrp.is_file()) else []) + [p for p in (pras or tras) if wrp is None or p != wrp]
+    delivs_b = contract.raw_case.get("deliverables") if isinstance(contract.raw_case.get("deliverables"), dict) else {}
+    has_rr = (str(contract.workorder.get("mode") or "").strip().lower() == "raster_rebuild") or bool(wsr) or ("before_after" in delivs_b)
+    if (prev_case_mode == "raster_rebuild") or (bool(cras) and not psvgs and (bool(contract.workorder.get("required_edits") or contract.workorder.get("edit_request")) or has_rr)):
+        oref = str(cras[0]) if cras else "provided_raster"
+        if (not ba_written) and cras and ("png" in format_paths) and (not args.no_export):
+            try: ba_written, pixel_diff_b = _emit_ba_diff(cras[0], format_paths["png"], before_after_path, diff_path)
+            except Exception: pass
+        rrn = "Original figure was raster-only; rebuilt as layered editable vector SVG grounded in primary sources."
         if edit_record is None:
-            req_edits_b = contract.workorder.get("required_edits")
-            req_n_b = len(req_edits_b) if isinstance(req_edits_b, list) and req_edits_b else (1 if contract.workorder.get("edit_request") else 0)
-            applied_n_b = req_n_b if (req_n_b > 0 and bool(svg_edit_audit.get("ok"))) else 0
-            edit_record = {
-                "mode": "raster_rebuild",
-                "rebuilt_from_raster": True,
-                "original_preserved": False,
-                "original_raster": orig_raster_ref,
-                "redrawn": True,
-                "applied": [
-                    {"action": "raster_rebuild", "target": "figure", "verified_on_svg": True}
-                    for _ in range(applied_n_b)
-                ],
-                "refused": [],
-                "notice": rr_notice,
-            }
+            re_b = contract.workorder.get("required_edits")
+            rn_b = len(re_b) if isinstance(re_b, list) and re_b else (1 if contract.workorder.get("edit_request") else 0)
+            edit_record = {"mode": "raster_rebuild", "rebuilt_from_raster": True, "original_preserved": False, "original_raster": oref, "redrawn": True, "applied": [{"action": "raster_rebuild", "target": "figure", "verified_on_svg": True} for _ in range(rn_b if (rn_b > 0 and svg_edit_audit.get("ok")) else 0)], "refused": [], "notice": rrn}
         else:
-            edit_record["rebuilt_from_raster"] = True
-            edit_record["original_preserved"] = False
-            edit_record["original_raster"] = orig_raster_ref
-            edit_record["redrawn"] = True
-            edit_record.setdefault("notice", rr_notice)
-        _write_json(out_dir / "edit_record.json", edit_record)
-        prev_case_mode = "raster_rebuild"
+            edit_record.update({"rebuilt_from_raster": True, "original_preserved": False, "original_raster": oref, "redrawn": True})
+            edit_record.setdefault("notice", rrn)
+        if isinstance(pixel_diff_b, dict) and pixel_diff_b.get("ok"): edit_record["pixel_diff"] = pixel_diff_b
+        _write_json(out_dir / "edit_record.json", edit_record); prev_case_mode = "raster_rebuild"
 
     cp_checks = evaluate_completeness_checks(
         contract=contract,
@@ -827,9 +814,17 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     if req_color.upper() == "CMYK":
         human_conf.append({"element_id": "export-color", "reason": "color_mode: CMYK requested; RGB delivered (out of scope)"})
 
+    dom_b = audit_svg_dom(
+        svg_path,
+        ledger=active_ledger,
+        target_width_mm=target_width_mm or layout.width_mm,
+        dom_raw=(export_bundle.dom_raw if export_bundle else None),
+        use_chromium=False,
+    )
+    ve6_b = build_ve6_dom_check(dom_b)
     wo_audit_b = _record_workorder_audit(work_dir, "build", contract)
     wo1_check_b = _make_wo1_check(wo_audit_b)
-    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + cp_checks + [fn_check, wo1_check_b] + meas_checks
+    all_checks = structural_checks + evidence_checks + rb_checks + dt_checks + ve_checks + [ve6_b] + cp_checks + [fn_check, wo1_check_b] + meas_checks
 
     exceptions = build_exceptions(
         ledger=active_ledger,
@@ -844,7 +839,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     _write_json(cmap_path, cmap)
 
     comp_path = out_dir / "compliance_report.json"
-    _write_json(comp_path, {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info})
+    dom_sum_b = {k: v for k, v in dom_b.items() if k not in ("connectors", "shapes")}
+    _write_json(comp_path, {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info, "dom_audit": dom_sum_b})
 
     fails_n = sum(1 for c in all_checks if c.get("verdict") == "fail")
     warns_n = sum(1 for c in all_checks if c.get("verdict") == "warn")
@@ -891,15 +887,12 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     exp_art: dict[str, Any] = {
         "path": str(format_paths.get("png") or format_paths.get("pdf") or svg_path),
         "before_after": str(before_after_path) if before_after_path.is_file() else "",
+        "difference": str(diff_path) if diff_path.is_file() else "",
         "artifacts": {k: v.to_dict() for k, v in (export_bundle.items.items() if export_bundle else [])},
         "color_mode": "RGB",
     }
     cited_sources = sorted({e["source_id"] for e in cmap if e.get("source_id")})
-    art_hashes: dict[str, dict[str, Any]] = {}
-    for fmt_k, fp in format_paths.items():
-        if fp.is_file():
-            raw_b = fp.read_bytes()
-            art_hashes[fp.name] = {"format": fmt_k, "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
+    art_hashes = _hash_formats(format_paths)
     payload = {
         "case_id": contract.case_id,
         "status": status,
@@ -961,6 +954,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     budget_map = 4 if (failed_items or ledger.errors) else max(4, 34 - len(out_lines) - len(fail_lines))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
+    out_lines.append(format_dom_audit_line(dom_b))
     out_lines.extend(fail_lines)
     nxt = "fix FAIL lines and re-run `fig.py build`" if (ledger.errors or fails_n > 0) else "run `fig.py check`"
     footer = f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}"
@@ -1075,24 +1069,22 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     export_bundle = None
     run_failures: list[dict[str, Any]] = []
     before_after_path = out_dir / "before_after.png"
+    diff_path_p = out_dir / "difference.png"
+    pixel_diff_p: Optional[dict[str, Any]] = None
+    b_bundle = None
     if not args.no_export:
         export_bundle = export_figure(
             patched_svg, out_dir, layout=None, formats=req_formats, dpi=target_dpi,
-            target_width_mm=target_width_mm,
+            target_width_mm=target_width_mm, dom_eval_js=DOM_AUDIT_JS,
         )
         run_failures.extend(export_bundle.run_failures)
         for fmt, it in export_bundle.items.items():
             if it.ok and it.path:
                 format_paths[fmt] = it.path
-        # Generate before_after.png comparing untouched original vs patched
+        # Generate before_after.png + difference.png comparing untouched original vs patched
         if "png" in format_paths:
-            b_bundle = export_figure(
-                orig_copy, versions_dir, layout=None, formats=["png"],
-                dpi=min(150, target_dpi), target_width_mm=target_width_mm, stem="original_preview",
-            )
-            b_png = b_bundle.path_of("png")
-            if b_png is not None:
-                make_before_after_png(b_png, format_paths["png"], before_after_path)
+            b_bundle = export_figure(orig_copy, versions_dir, layout=None, formats=["png"], dpi=target_dpi, target_width_mm=target_width_mm, stem="original_preview", dom_eval_js=DOM_AUDIT_JS)
+            _, pixel_diff_p = _emit_ba_diff(b_bundle.path_of("png"), format_paths["png"], before_after_path, diff_path_p)
 
     svg_info = measure_svg(patched_svg, require_standard_layers=False, baseline_svg=orig_copy)
     inv_after = inspect_svg(patched_svg)
@@ -1131,14 +1123,24 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         svg_path=patched_svg,
         claim_audit_out=work_dir / "claim_audit.json",
     )
+    dom_p = audit_svg_dom(
+        patched_svg, target_width_mm=target_width_mm,
+        dom_raw=(export_bundle.dom_raw if export_bundle else None), use_chromium=False,
+    )
+    dom_base_p = audit_svg_dom(
+        orig_copy, target_width_mm=target_width_mm,
+        dom_raw=(b_bundle.dom_raw if b_bundle else None), use_chromium=False,
+    )
+    ve6_p = build_ve6_dom_check(dom_p, baseline_dom=dom_base_p, touched_ids={str(a.get("id") or "") for a in pres.applied if a.get("id")})
     wo_audit_p = _record_workorder_audit(work_dir, "patch", contract)
-    all_checks = list(pres.compliance_checks) + cp_checks + [_make_wo1_check(wo_audit_p)] + meas_checks
+    all_checks = list(pres.compliance_checks) + [ve6_p] + cp_checks + [_make_wo1_check(wo_audit_p)] + meas_checks
 
     units_path = work_dir / "evidence_units.json"
     unit_map = {u.id: u for u in load_evidence_units(units_path)} if units_path.is_file() else {}
     cmap = build_patched_content_map(patched_svg, pres, unit_map, export_checks)
     _write_json(out_dir / "content_map.json", cmap)
-    _write_json(out_dir / "compliance_report.json", {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info})
+    dom_sum_p = {k: v for k, v in dom_p.items() if k not in ("connectors", "shapes")}
+    _write_json(out_dir / "compliance_report.json", {"checks": all_checks, "svg": svg_info, "png": png_info, "pdf": pdf_info, "dom_audit": dom_sum_p})
 
     fails_n = sum(1 for c in all_checks if c.get("verdict") == "fail") + len(parse_errs)
     warns_n = sum(1 for c in all_checks if c.get("verdict") == "warn")
@@ -1152,6 +1154,9 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
 
     elapsed = _elapsed_seconds(work_dir, t0)
     edit_rec = pres.to_edit_record(orig_svg, patched_svg)
+    if isinstance(pixel_diff_p, dict) and pixel_diff_p.get("ok"):
+        edit_rec["pixel_diff"] = pixel_diff_p
+        _write_json(out_dir / "edit_record.json", edit_rec)
     build_hist = update_build_history(work_dir, stage="patch", status=status, checks=all_checks, elapsed_s=elapsed)
     human_conf_p = [
         {"element_id": d["connector_id"], "reason": f"dangling_connector after moving {d['moved_id']}"}
@@ -1185,11 +1190,11 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             "before_after": before_after_path if before_after_path.is_file() else None,
         },
     )
-    art_hashes_p: dict[str, dict[str, Any]] = {}
-    for fmt_k, fp in format_paths.items():
-        if fp.is_file():
-            raw_b = fp.read_bytes()
-            art_hashes_p[fp.name] = {"format": fmt_k, "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
+    art_hashes_p = _hash_formats(format_paths)
+    change_rec_pay = dict(edit_rec)
+    if isinstance(change_rec_pay.get("protected_c14n_hashes"), dict) and len(change_rec_pay["protected_c14n_hashes"]) > 24:
+        pch_p = change_rec_pay["protected_c14n_hashes"]
+        change_rec_pay["protected_c14n_hashes"] = {"total": len(pch_p), "unchanged": sum(1 for v in pch_p.values() if isinstance(v, dict) and v.get("unchanged"))}
     payload = {
         "case_id": contract.case_id,
         "status": status,
@@ -1209,6 +1214,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         "export_artifact": {
             "path": str(format_paths.get("png") or format_paths.get("pdf") or patched_svg),
             "before_after": str(before_after_path) if before_after_path.is_file() else "",
+            "difference": str(diff_path_p) if diff_path_p.is_file() else "",
             "artifacts": {k: v.to_dict() for k, v in (export_bundle.items.items() if export_bundle else [])},
             "color_mode": "RGB",
         },
@@ -1216,7 +1222,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
         "compliance_checks": all_checks,
         "exceptions": exceptions,
         "human_confirmation": human_conf_p,
-        "change_records": edit_rec,
+        "change_records": change_rec_pay,
         "build_history": build_hist,
         "rework_record": rework_rec,
         "run_record": {
@@ -1242,6 +1248,7 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     out_lines = [
         f"PATCH: orig={orig_svg.name} applied={len(pres.applied)} refused={len(pres.refused)} byte_preserved={pres.untouched_bytes_identical}",
         f"Status: {status} | pass={passes_n} warn={warns_n} fail={fails_n} | before_after={before_after_path.is_file()}",
+        format_dom_audit_line(dom_p),
     ]
     if parse_errs:
         out_lines.append(f"PARSE_ERRORS ({len(parse_errs)}):")
@@ -1258,6 +1265,21 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
     footer_p = f"Elapsed: {elapsed:.1f}s | {_time_guidance(elapsed)} | Next: {nxt}"
     print("\n".join(out_lines[:39] + [footer_p]))
     return 0 if (pres.ok and not pres.refused and not parse_errs) else 2
+
+
+def _hash_formats(format_paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for k, fp in format_paths.items():
+        if fp.is_file():
+            rb = fp.read_bytes()
+            out[fp.name] = {"format": k, "bytes": len(rb), "sha256": hashlib.sha256(rb).hexdigest()}
+    return out
+
+
+def _emit_ba_diff(b_png: Optional[Path], a_png: Path, ba_p: Path, diff_p: Path) -> tuple[bool, Optional[dict[str, Any]]]:
+    if b_png is None:
+        return False, None
+    return make_before_after_png(b_png, a_png, ba_p), make_difference_png(b_png, a_png, diff_p)
 
 
 def _file_sha256(path: Path) -> str:
@@ -1386,22 +1408,23 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     # Live disk evidence/judgement & visible-SVG DT6 re-audit when saved ledger exists on disk
     units_path_chk = work_dir / "evidence_units.json"
     chk_unit_map: dict[str, Any] = {}
+    chk_tables: dict[str, Any] = {}
+    if saved_ledger is not None and saved_ledger.data:
+        for dspec in saved_ledger.data:
+            tp = resolve_data_path(dspec.file, input_dir=in_dir, work_dir=work_dir)
+            if tp is not None:
+                try:
+                    sn = dspec.sheet or (dspec.file.split("#", 1)[1].strip() if "#" in dspec.file else "")
+                    chk_tables[dspec.id] = load_table(
+                        tp, data_id=dspec.id, sheet=sn, cols=dspec.cols,
+                        block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
+                    )
+                except Exception:
+                    pass
     if saved_ledger is not None and units_path_chk.is_file():
         try:
             chk_units = load_evidence_units(units_path_chk)
             chk_unit_map = {u.id: u for u in chk_units}
-            chk_tables: dict[str, Any] = {}
-            for dspec in saved_ledger.data:
-                tp = resolve_data_path(dspec.file, input_dir=in_dir, work_dir=work_dir)
-                if tp is not None:
-                    try:
-                        sn = dspec.sheet or (dspec.file.split("#", 1)[1].strip() if "#" in dspec.file else "")
-                        chk_tables[dspec.id] = load_table(
-                            tp, data_id=dspec.id, sheet=sn, cols=dspec.cols,
-                            block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
-                        )
-                    except Exception:
-                        pass
             chk_calc_nums: set[str] = set()
             if saved_ledger.calcs:
                 dt6_live, chk_calc_nums = verify_derived_values(
@@ -1416,20 +1439,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             pass
     elif saved_ledger is not None and saved_ledger.calcs:
         try:
-            chk_tables2: dict[str, Any] = {}
-            for dspec in saved_ledger.data:
-                tp = resolve_data_path(dspec.file, input_dir=in_dir, work_dir=work_dir)
-                if tp is not None:
-                    try:
-                        sn = dspec.sheet or (dspec.file.split("#", 1)[1].strip() if "#" in dspec.file else "")
-                        chk_tables2[dspec.id] = load_table(
-                            tp, data_id=dspec.id, sheet=sn, cols=dspec.cols,
-                            block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
-                        )
-                    except Exception:
-                        pass
             dt6_live2, _ = verify_derived_values(
-                saved_ledger, {}, chk_tables2, svg_text=svg_p.read_text(encoding="utf-8")
+                saved_ledger, {}, chk_tables, svg_text=svg_p.read_text(encoding="utf-8")
             )
             live_overrides["DT6"] = dt6_live2
         except Exception:
@@ -1509,19 +1520,51 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             cp5_live["unmet_requirements"] = list(unmet_requirements)
         live_overrides["CP5"] = cp5_live
 
+    # Live disk VE6 DOM audit + VE2b protected c14n audit directly on saved figure.svg
+    dom_chk: Optional[dict[str, Any]] = None
+    if svg_p.is_file():
+        try:
+            comp_p_chk = out_dir / "compliance_report.json"
+            if not _changed_or_uncached(svg_p) and comp_p_chk.is_file():
+                cda = json.loads(comp_p_chk.read_text(encoding="utf-8")).get("dom_audit")
+                if isinstance(cda, dict) and "backend" in cda: dom_chk = cda
+            if dom_chk is None:
+                dom_chk = audit_svg_dom(svg_p, ledger=saved_ledger, target_width_mm=target_width_mm, use_chromium=False)
+                bdom = audit_svg_dom(orig_base_p, target_width_mm=target_width_mm, use_chromium=False) if (not req_std_layers and orig_base_p.is_file()) else None
+                t_ids_c: set[str] = set()
+                if (out_dir / "edit_record.json").is_file():
+                    er_d = json.loads((out_dir / "edit_record.json").read_text(encoding="utf-8"))
+                    t_ids_c = {str(a.get("id") or a.get("target") or "") for a in (er_d.get("applied") or er_d.get("edits") or []) if isinstance(a, dict)} - {""}
+                live_overrides["VE6"] = build_ve6_dom_check(dom_chk, baseline_dom=bdom, touched_ids=t_ids_c or None)
+            if not req_std_layers and orig_base_p.is_file():
+                pc = {str(p).strip() for p in (contract.workorder.get("protected_ids") or []) if str(p).strip()}
+                if (out_dir / "edit_record.json").is_file():
+                    pc.update(str(p).strip() for p in (json.loads((out_dir / "edit_record.json").read_text(encoding="utf-8")).get("protected_ids") or []) if str(p).strip())
+                if pc: live_overrides["VE2b"], _ = audit_protected_c14n(orig_base_p, svg_p, sorted(pc))
+        except Exception:
+            pass
+
     # Live disk CP1 structured claim read-back directly on saved figure.svg
     if svg_p.is_file() and contract.workorder.get("required_elements"):
         try:
             import re as _re_cp
+            from types import SimpleNamespace as _SN
             er_cp = None
             erp_c = out_dir / "edit_record.json"
             if erp_c.is_file() and erp_c.stat().st_size > 2:
                 er_cp = json.loads(erp_c.read_text(encoding="utf-8"))
             rm_n = len(_re_cp.findall(r'id="mark-[^"]+"', svg_p.read_text(encoding="utf-8", errors="replace")))
+            dmap_cp = saved_ledger.data_map() if saved_ledger is not None else {}
+            pmap_cp = {p.data_id: _SN(spec=p) for p in (saved_ledger.panels if saved_ledger is not None else [])}
+            bp_cp = [
+                _SN(table=tbl, data_spec=dmap_cp.get(did), panel=pmap_cp.get(did), color_map=None)
+                for did, tbl in chk_tables.items()
+            ] if chk_tables else None
             cp_live = evaluate_completeness_checks(
                 contract=contract,
                 ledger=saved_ledger,
                 layout=None,
+                bound_panels=bp_cp,
                 edit_record=er_cp,
                 exports_ran=False,
                 rendered_mark_count=rm_n,
@@ -1534,8 +1577,13 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         except Exception:
             pass
 
-    exc_pre = res_obj.get("exceptions") if isinstance(res_obj.get("exceptions"), dict) else {}
-    mm_items = [m for m in (exc_pre.get("missing_material") or []) if isinstance(m, dict)]
+    exc_raw = res_obj.get("exceptions")
+    if isinstance(exc_raw, dict):
+        mm_items = [m for m in (exc_raw.get("missing_material") or []) if isinstance(m, dict)]
+    elif isinstance(exc_raw, list):
+        mm_items = [m for m in exc_raw if isinstance(m, dict) and str(m.get("class", "")).strip().lower() == "missing_material"]
+    else:
+        mm_items = []
     if mm_items and str(res_obj.get("status", "")).strip().lower() == "complete":
         res_obj["status"] = "partial"
 
@@ -1586,10 +1634,7 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         res_obj["status"] = "complete"
 
     # Update refreshed artifact hashes for files that were re-measured cleanly
-    new_hashes = dict(cached_hashes)
-    for fmt_k, fp in live_paths.items():
-        raw_b = fp.read_bytes()
-        new_hashes[fp.name] = {"format": fmt_k, "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
+    new_hashes = dict(cached_hashes); new_hashes.update(_hash_formats(live_paths))
     run_rec["artifact_hashes"] = new_hashes
     run_rec["live_disk_reverified"] = True
     res_obj["run_record"] = run_rec
@@ -1648,6 +1693,8 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
         f"SelfCheck: detected={sc['defects_detected']}/{sc['defects_tested']} clean_ok={sc['clean_baseline_ok']} ({sc['elapsed_s']}s)",
         f"Totals: pass={passes_n} warn={warns_n} fail={fails_n}" + (f" failed={failed_live_ids}" if failed_live_ids else ""),
     ]
+    if dom_chk is not None:
+        lines.append(format_dom_audit_line(dom_chk))
     if ready_complete:
         lines.append("READY_TO_FINISH: status=complete; live disk audit, contract checks & selfcheck passed; REPORT.md and result.json are synced.")
         nxt_msg = "visually inspect figure.png (and before_after.png if present) when image tools are available, confirm workorder fidelity, then deliver final summary"
@@ -1662,6 +1709,15 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
                 lines.append(_fmt_fail_line(fc, prefix="", max_obs=170))
         for ur in unmet_requirements[:8]:
             lines.append(f"UNMET: {ur[:180]}")
+        if fails_n == 0 and not unmet_requirements:
+            reasons_b: list[str] = []
+            if missing_req_fmts:
+                reasons_b.append(f"missing_formats={missing_req_fmts}")
+            if not sc["all_detected"]:
+                reasons_b.append(f"selfcheck={sc['defects_detected']}/{sc['defects_tested']}")
+            if final_st != "complete" and not mm_items:
+                reasons_b.append(f"status={final_st} without declared missing_material")
+            lines.append("BLOCKED: " + ("; ".join(reasons_b) if reasons_b else f"status={final_st}"))
         nxt_msg = "fix FAIL/UNMET items on disk (missing relations/values in work/ledger.txt + build) and re-run check"
     footer_c = f"Elapsed: {elapsed:.1f}s | Next: {nxt_msg}"
     print("\n".join(lines[:39] + [footer_c]))

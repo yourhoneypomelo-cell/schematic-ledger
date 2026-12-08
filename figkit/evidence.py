@@ -293,8 +293,8 @@ def _is_technical_id_token(raw_tok: str) -> bool:
     t = raw_tok.strip("-/+*.,;:()")
     if not t:
         return False
-    # Contains digits alongside letters (gene/chemical/site codes)
-    if any(ch.isdigit() for ch in t) and any(ch.isalpha() for ch in t):
+    # Contains digits alongside ASCII letters (gene/chemical/site codes; never CJK prose like 过滤1/阶段2)
+    if any(ch.isdigit() for ch in t) and any(ch.isascii() and ch.isalpha() for ch in t):
         return True
     # Uppercase acronym or mixed internal caps (e.g. AMPK, CDH1, pHLA, UbFast, Ti3C2, FAKEGENE)
     ups = sum(1 for ch in t if "A" <= ch <= "Z")
@@ -386,7 +386,18 @@ def _extract_numbers(text: str) -> list[str]:
     return nums
 
 
+def has_exact_numeric_token(num_str: str, hay_raw: str) -> bool:
+    s = (num_str or "").strip().replace(",", "").replace("−", "-").replace("–", "-")
+    if not s or not hay_raw: return False
+    h = _strip_num_commas(hay_raw).replace("−", "-").replace("–", "-")
+    p = rf"(?<![A-Za-z0-9.])-{re.escape(s[1:])}" if s.startswith("-") else rf"(?<![A-Za-z0-9.\-]){re.escape(s)}"
+    u_sfx = r"(?:x|pp|nm|um|μm|mm|cm|mA|uA|μA|mV|kV|eV|meV|ms|min|hrs?|kg|mg|ug|μg|ng|mol|wt|at|[sVKgLMh])(?![A-Za-z0-9])"
+    return bool(re.search(p + rf"(?![0-9]|\.\d|[eE][+-]?\d|(?!{u_sfx})[A-Za-z])", h, flags=re.I))
+
+
 def _number_in_text(num_str: str, hay_raw: str) -> bool:
+    if has_exact_numeric_token(num_str, hay_raw):
+        return True
     hay_nc = _strip_num_commas(hay_raw)
     if re.search(rf"(?<!\d){re.escape(num_str)}(?!\d)", hay_nc):
         return True
@@ -395,7 +406,7 @@ def _number_in_text(num_str: str, hay_raw: str) -> bool:
         fv = float(num_str)
         if abs(fv - round(fv)) < 1e-6:
             iv = str(int(round(fv)))
-            if re.search(rf"(?<!\d){re.escape(iv)}(?!\d)", hay_nc):
+            if has_exact_numeric_token(iv, hay_nc):
                 return True
         # Match truncated integer when prose rounds a table value
         if "." in num_str and num_str in hay_nc:
@@ -1319,23 +1330,22 @@ def audit_ledger_evidence(
                 "sources": found_ids,
             })
 
-        # JD1: Trigger word present in cited sentence (verbatim or stem/lemma family)
+        # JD1: Trigger word present in cited sentence (verbatim, stem/lemma family, or same-polarity synonym / workflow verb)
         verb_ok, _ = verb_matches_sentence(e.verb, cited_raw, lex)
         if not verb_ok and e.basis not in ("figure", "workorder"):
             # Try expanded neighbor window before failing
-            verb_nb_ok, _ = verb_matches_sentence(e.verb, " ".join(u.text for u in expanded_units), lex)
+            exp_text = " ".join(u.text for u in expanded_units)
+            verb_nb_ok, _ = verb_matches_sentence(e.verb, exp_text, lex)
             if not verb_nb_ok:
-                msg = (
-                    f"Edge {e.src} {e.op} {e.dst}: missing verb="
-                    if not e.verb.strip()
-                    else f"Edge {e.src} {e.op} {e.dst}: trigger verb {e.verb!r} not found in cited sentence(s)"
-                )
-                audit.attention.append(AttentionItem(
-                    "JD1", e.line_no, e.id, "fail", msg, sentence=cited_raw,
-                    resolution="Set verb=\"<word>\" copied from cited sentence",
-                ))
-                jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
-                audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
+                _wf = {"builds", "selects", "ranks", "predicts", "sorts", "trains", "evaluates", "filters", "initializes", "feeds", "maps", "outputs", "generates", "produces", "screens", "validates", "synthesizes", "pretrains", "finetunes", "fine-tunes"}
+                if ((pols & classify_verb_polarity(exp_text, lex)) & {"positive", "negative", "conversion", "binding"}) or (ledger.figure.kind == "workflow" and e.op == "=>" and (any(w in _wf for w in normalize_text(e.verb).split()) or "conversion" in pols)):
+                    audit.attention.append(AttentionItem("JD1", e.line_no, e.id, "warn", f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} matched by polarity/workflow synonym", sentence=cited_raw, resolution="Optionally copy exact verb from cited sentence"))
+                    jd_warns["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
+                else:
+                    msg = f"Edge {e.src} {e.op} {e.dst}: " + ("missing verb=" if not e.verb.strip() else f"trigger verb {e.verb!r} not found in cited sentence(s)")
+                    audit.attention.append(AttentionItem("JD1", e.line_no, e.id, "fail", msg, sentence=cited_raw, resolution='Set verb="<word>" copied from cited sentence'))
+                    jd_fails["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
+                    audit.human_confirmation.append({"element_id": e.id, "line_no": e.line_no, "reason": f"JD1: {msg}"})
 
         # JD2: Sign / polarity vs operator across ->, -|, =>, -- (with LOF double-negation & neutral modification guards!)
         src_node_obj = nmap.get(e.src)
@@ -1764,6 +1774,14 @@ def load_evidence_units(path: Path) -> list[EvidenceUnit]:
     return out
 
 
+def _find_term_match(t: str, un: str) -> bool:
+    if not t: return False
+    if t.isascii() and re.search(r"[a-z0-9]", t):
+        if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", un): return True
+        return bool(len(t) >= 6 and t.isalpha() and len(rt := _stem_root(t)) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(rt)}[a-z]{{0,6}}(?![a-z0-9])", un))
+    return _term_in_text(t, un)
+
+
 def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> list[tuple[float, EvidenceUnit]]:
     norm_terms = [normalize_text(t) for t in terms if t.strip()]
     if not norm_terms:
@@ -1771,7 +1789,7 @@ def find_units(units: list[EvidenceUnit], terms: list[str], limit: int = 15) -> 
     scored: list[tuple[float, int, str, EvidenceUnit]] = []
     for u in units:
         un = normalize_text(u.text)
-        hits = sum(1 for t in norm_terms if _term_in_text(t, un))
+        hits = sum(1 for t in norm_terms if _find_term_match(t, un))
         if hits == 0:
             continue
         sc = hits * 10.0 + (3.0 if u.is_caption else 0.0) + (2.0 if u.page and u.page <= 5 else 0.0)

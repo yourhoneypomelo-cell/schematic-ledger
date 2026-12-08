@@ -99,6 +99,7 @@ class ExportItem:
 class ExportBundle:
     items: dict[str, ExportItem] = field(default_factory=dict)
     run_failures: list[dict[str, Any]] = field(default_factory=list)
+    dom_raw: Optional[dict[str, Any]] = None
 
     def path_of(self, fmt: str) -> Optional[Path]:
         it = self.items.get(fmt)
@@ -250,8 +251,9 @@ def _export_chromium(
     w_mm: float,
     h_mm: float,
     dpi: int,
-) -> tuple[bool, bool, str, str]:
-    """Return (png_ok, pdf_ok, version_str, err_msg)."""
+    dom_eval_js: Optional[str] = None,
+) -> tuple[bool, bool, str, str, Optional[dict[str, Any]]]:
+    """Return (png_ok, pdf_ok, version_str, err_msg, dom_raw)."""
     try:
         import playwright  # type: ignore
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -261,6 +263,7 @@ def _export_chromium(
 
         png_ok = False
         pdf_ok = False
+        dom_raw: Optional[dict[str, Any]] = None
         with sync_playwright() as p:
             browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=35000)
             try:
@@ -272,6 +275,13 @@ def _export_chromium(
                     else route.continue_(),
                 )
                 page.set_content(html, wait_until="load", timeout=30000)
+                if dom_eval_js:
+                    try:
+                        ev = page.evaluate(dom_eval_js)
+                        if isinstance(ev, dict) and "vb" in ev:
+                            dom_raw = ev
+                    except Exception:
+                        dom_raw = None
                 if png_path is not None:
                     png_path.parent.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(png_path), full_page=False, timeout=30000)
@@ -289,9 +299,9 @@ def _export_chromium(
                     pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
             finally:
                 browser.close()
-        return png_ok, pdf_ok, f"playwright-{ver}", ""
+        return png_ok, pdf_ok, f"playwright-{ver}", "", dom_raw
     except Exception as exc:
-        return False, False, "", f"chromium_error: {exc}"
+        return False, False, "", f"chromium_error: {exc}", None
 
 
 def _find_chromium_cli() -> Optional[str]:
@@ -877,7 +887,7 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
     """Expand SVG marker-start / marker-end references into explicit sibling geometry in memory for MuPDF."""
     if "marker-" not in svg_text.lower() or "<marker" not in svg_text.lower():
         return svg_text
-    marker_kinds: dict[str, str] = {}
+    marker_kinds: dict[str, tuple[str, str]] = {}
     for mm in re.finditer(r"<marker\b([^>]*)>(.*?)</marker>", svg_text, flags=re.S | re.I):
         attrs, body = mm.group(1), mm.group(2)
         m_id = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs)
@@ -885,12 +895,9 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
             continue
         mid = m_id.group(1).strip()
         low = (mid + " " + attrs).lower()
-        if any(k in low for k in ("stop", "tbar", "bar", "inhib")):
-            marker_kinds[mid] = "stop"
-        elif any(k in low for k in ("dot", "circle", "oval")):
-            marker_kinds[mid] = "dot"
-        else:
-            marker_kinds[mid] = "arrow"
+        mk = "stop" if any(k in low for k in ("stop", "tbar", "bar", "inhib")) else ("dot" if any(k in low for k in ("dot", "circle", "oval")) else "arrow")
+        m_mc = re.search(r'(?<![\w-])(?:stroke|fill)\s*(?:=\s*["\']|:\s*)(#[0-9a-fA-F]{3,6}|rgb\([^)]+\))', body, flags=re.I)
+        marker_kinds[mid] = (mk, m_mc.group(1).strip() if m_mc else "")
     if not marker_kinds:
         return svg_text
 
@@ -916,9 +923,10 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         t_attr = f' transform="{tfm}"' if tfm else ""
         if kind == "stop":
             hw = max(sw * 3.8, min(4.5, vb_max * 0.0028))
-            x1, y1 = tip[0] + px * hw, tip[1] + py * hw
-            x2, y2 = tip[0] - px * hw, tip[1] - py * hw
-            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(sw, min(1.5, vb_max * 0.001)):.2f}"{t_attr}/>'
+            tx, ty = tip[0] - ux * sw * 0.75, tip[1] - uy * sw * 0.75
+            x1, y1 = tx + px * hw, ty + py * hw
+            x2, y2 = tx - px * hw, ty - py * hw
+            return f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col}" stroke-width="{max(sw * 1.35, min(2.2, vb_max * 0.0014)):.2f}"{t_attr}/>'
         if kind == "dot":
             dr = max(sw * 1.4, min(2.5, vb_max * 0.0015))
             return f'<circle cx="{tip[0]:.2f}" cy="{tip[1]:.2f}" r="{dr:.2f}" fill="{col}" stroke="none"{t_attr}/>'
@@ -1002,9 +1010,11 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         tfm = m_tf.group(1) if m_tf else ""
         extras: list[str] = []
         if end_ref and end_ref in marker_kinds:
-            extras.append(_make_head(marker_kinds[end_ref], p1, t1, sw, col, tfm))
+            mk_k, mk_c = marker_kinds[end_ref]
+            extras.append(_make_head(mk_k, p1, t1, sw, mk_c or col, tfm))
         if start_ref and start_ref in marker_kinds:
-            extras.append(_make_head(marker_kinds[start_ref], p0, (-t0[0], -t0[1]), sw, col, tfm))
+            mk_k, mk_c = marker_kinds[start_ref]
+            extras.append(_make_head(mk_k, p0, (-t0[0], -t0[1]), sw, mk_c or col, tfm))
         extras = [e for e in extras if e]
         if not extras:
             return tag
@@ -1904,6 +1914,7 @@ def export_figure(
     target_width_mm: Optional[float] = None,
     stem: str = "figure",
     disabled_routes: Optional[set[str]] = None,
+    dom_eval_js: Optional[str] = None,
 ) -> ExportBundle:
     """Export requested raster/vector formats through tested routes, validating each output before accepting."""
     disabled = _disabled_set(disabled_routes)
@@ -1956,9 +1967,11 @@ def export_figure(
         return True
 
     _chr_pdf_bak: Optional[tuple[bytes, str]] = None
-    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF in one browser launch
+    # Route 1: Chromium (Playwright) - handles both PNG and vector PDF (+ optional single-pass DOM audit) in one launch
     if "chromium" not in disabled and (png_target or pdf_target):
-        p_ok, d_ok, ver, err = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi)
+        p_ok, d_ok, ver, err, dom_raw = _export_chromium(svg_path, png_target, pdf_target, w_mm, h_mm, dpi, dom_eval_js=dom_eval_js)
+        if dom_raw is not None:
+            bundle.dom_raw = dom_raw
         if png_target:
             if p_ok and _validate_png(png_target, check_black=(layout is not None)):
                 attempts_png.append(f"chromium({ver}):ok")
@@ -2209,7 +2222,45 @@ def export_figure(
 # Side-by-side Before/After comparison image for source-preserving edits
 # ---------------------------------------------------------------------------
 
-def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi: int = 150) -> bool:
+def make_difference_png(before_png: Path, after_png: Path, diff_out: Path, dpi: int = 150) -> dict[str, Any]:
+    if not before_png.is_file() or not after_png.is_file(): return {"ok": False}
+    diff_out.parent.mkdir(parents=True, exist_ok=True)
+    _ret = lambda nc, tot, b: {"ok": True, "path": str(diff_out), "changed_pixels": nc, "total_pixels": max(1, tot), "changed_frac": round(nc/max(1, tot), 5), "changed_pixel_bounds": b}
+    try:
+        from PIL import Image, ImageChops, ImageOps  # type: ignore
+        def _rgb_w(im: Any) -> Any:
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA"); bg = Image.new("RGB", rgba.size, (255, 255, 255)); bg.paste(rgba, mask=rgba.split()[-1]); return bg
+            return im.convert("RGB")
+        with Image.open(before_png) as bi, Image.open(after_png) as ai:
+            br, ar = _rgb_w(bi), _rgb_w(ai); tw = min(1200, max(br.width, ar.width))
+            if br.width != tw and br.width > 0: br = br.resize((tw, max(1, int(round(br.height*tw/br.width)))), Image.LANCZOS)
+            th = br.height
+            if ar.size != (tw, th): ar = ar.resize((tw, th), Image.LANCZOS)
+            dr, dg, db = ImageChops.difference(br, ar).split()
+            m = ImageChops.lighter(ImageChops.lighter(dr, dg), db).point(lambda v: 255 if v > 12 else 0)
+            bb, nc = m.getbbox(), int(m.histogram()[255])
+            Image.composite(Image.new("RGB", (tw, th), (220, 38, 38)), ImageOps.grayscale(ar).point(lambda g: 175+(g*80)//255).convert("RGB"), m).save(str(diff_out), format="PNG")
+        inject_png_phys(diff_out, dpi)
+        return _ret(nc, tw*th, [bb[0], bb[1], bb[2]-1, bb[3]-1] if bb else [])
+    except Exception: pass
+    try:
+        bw, bh, bp = decode_png_rgb_pure_python(before_png); aw, ah, ap = decode_png_rgb_pure_python(after_png)
+        w, h = max(1, min(bw, aw)), max(1, min(bh, ah)); out = bytearray(w*h*3); x1, y1, x2, y2, nc = w, h, -1, -1, 0
+        for y in range(h):
+            by, ay = (y*bh)//h, (y*ah)//h
+            for x in range(w):
+                bx, ax = (x*bw)//w, (x*aw)//w
+                bi, ai, oi = (by*bw+bx)*3, (ay*aw+ax)*3, (y*w+x)*3
+                if max(abs(bp[bi]-ap[ai]), abs(bp[bi+1]-ap[ai+1]), abs(bp[bi+2]-ap[ai+2])) > 12:
+                    out[oi:oi+3] = b"\xdc\x26\x26"; nc += 1; x1, y1, x2, y2 = min(x1, x), min(y1, y), max(x2, x), max(y2, y)
+                else: out[oi:oi+3] = bytes([175 + ((ap[ai]+ap[ai+1]+ap[ai+2])//3)*80//255])*3
+        diff_out.write_bytes(encode_rgb_png(w, h, bytes(out), dpi=dpi))
+        return _ret(nc, w*h, [x1, y1, x2, y2] if nc else [])
+    except Exception: return {"ok": False}
+
+
+def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi: int = 150, diff_out: Optional[Path] = None) -> bool:
     """Create a side-by-side Before vs After comparison PNG (Pillow fast path or pure-Python fallback)."""
     if not before_png.is_file() or not after_png.is_file():
         return False
@@ -2242,6 +2293,8 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
             draw.line([(10 + b_rgb.width + gap // 2, header_h), (10 + b_rgb.width + gap // 2, ch)], fill=(148, 163, 184), width=2)
             canvas.save(str(out_png), format="PNG")
         inject_png_phys(out_png, dpi)
+        if diff_out is not None:
+            make_difference_png(before_png, after_png, diff_out, dpi=dpi)
         return True
     except Exception:
         pass
@@ -2260,6 +2313,8 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
             dst = y * cw * 3 + (bw + gap) * 3
             out[dst : dst + aw * 3] = argb[y * aw * 3 : (y + 1) * aw * 3]
         out_png.write_bytes(encode_rgb_png(cw, ch, bytes(out), dpi=dpi))
+        if diff_out is not None:
+            make_difference_png(before_png, after_png, diff_out, dpi=dpi)
         return True
     except Exception:
         return False

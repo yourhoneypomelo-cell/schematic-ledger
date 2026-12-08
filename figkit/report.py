@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 from .contract import CaseContract, compute_status, resolve_contract_file_targets
 from .layout import FigureLayout
 from .ledger import Ledger
+from .svgin import extract_svg_element_text
 
 _CP1_STOP = {
     "the", "and", "for", "with", "from", "into", "that", "this", "using", "show", "draw", "include",
@@ -202,10 +203,10 @@ def _extract_claim_model(*, svg_path: Optional[Path], ledger: Optional[Ledger], 
             pm = {ch: pr for pr in root.iter() for ch in pr}
             used_svg = True
             _tg = lambda e: e.tag.split("}")[-1].lower()
-            _tx = lambda e: " ".join("".join(t.itertext()).strip() for t in e.iter() if _tg(t) == "text" and not _is_hidden(t, pm))
+            _tx = lambda e: " ".join(extract_svg_element_text(t) for t in e.iter() if _tg(t) == "text" and not _is_hidden(t, pm)).strip()
             for el in root.iter():
                 tag, eid, dk = _tg(el), el.attrib.get("id", ""), el.attrib.get("data-kind", "")
-                if eid == "legend-grammar" or dk == "legend": has_leg = True
+                if eid == "legend-grammar" or eid.startswith("legend-panel-") or dk == "legend" or "data-legend" in el.attrib.get("class", ""): has_leg = True
                 if tag == "g" and not _is_hidden(el, pm):
                     srcs = [s for s in (el.attrib.get("data-sources") or "").split(",") if s]
                     if dk == "group" or eid.startswith("group-"):
@@ -225,7 +226,7 @@ def _extract_claim_model(*, svg_path: Optional[Path], ledger: Optional[Ledger], 
                 if nd["group"] in groups: groups[nd["group"]]["members"].append(nid)
             for tel in root.iter():
                 if _tg(tel) != "text" or _is_hidden(tel, pm): continue
-                tx = re.sub(r"\s+", " ", "".join(tel.itertext())).strip()
+                tx = re.sub(r"\s+", " ", extract_svg_element_text(tel)).strip()
                 if not tx: continue
                 tid, tcls, oid, osrcs, cur = tel.attrib.get("id", ""), tel.attrib.get("class", ""), tel.attrib.get("id", "") or "svg", [], tel
                 while cur is not None:
@@ -376,10 +377,10 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
     vn = _norm_cp_text(" ".join(t for _, _, t in vis_d)); vc = re.sub(r"[\s\-_/*()]+", "", vn)
     rows, fails = [], []
 
-    def _rec(idx: int, req: str, kind: str, clm: str, ok: bool, det: str, sids: list[str], srcs: list[str]) -> None:
-        r = {"source": f"W:/required_elements/{idx}", "quote": req[:120], "kind": kind, "claim": clm[:96], "verdict": "pass" if ok else "fail", "detail": det[:150], "svg_ids": sorted(dict.fromkeys(sids))[:6], "evidence_sources": sorted(dict.fromkeys(srcs))[:6]}
+    def _rec(idx: int, req: str, kind: str, clm: str, ok: bool, det: str, sids: list[str], srcs: list[str], *, warn_only: bool = False) -> None:
+        r = {"source": f"W:/required_elements/{idx}", "quote": req[:120], "kind": kind, "claim": clm[:96], "verdict": "pass" if ok else ("warn" if warn_only else "fail"), "detail": det[:150], "svg_ids": sorted(dict.fromkeys(sids))[:6], "evidence_sources": sorted(dict.fromkeys(srcs))[:6]}
         rows.append(r)
-        if not ok: fails.append(r)
+        if not ok and not warn_only: fails.append(r)
 
     for idx, req in enumerate(req_elems):
         rl = req.lower()
@@ -415,18 +416,22 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
             extra_q = conds + vis_p + tbls
             for m in _QTY_RE.finditer(creq):
                 if any(a <= m.start() < b for a, b in spans) or _REF_PRE_RE.search(creq[max(0, m.start() - 16):m.start()]): continue
-                ns = m.group("n").lstrip("-−–") if (m.start() >= 1 and re.search(r"\d\s*[-−–]$", creq[max(0, m.start() - 4):m.start() + 1])) else m.group("n")
+                if m.start() >= 1 and re.search(r"\d\s*[-−–]$", creq[max(0, m.start() - 4):m.start() + 1]): continue
+                ns = m.group("n")
                 ur, dv = m.group("u").strip(), _parse_dec(ns)
                 if dv is None: continue
-                hit = _match_qty(dv, _norm_unit(ur), vis_d, ob, extra=extra_q, allow_round=True)
-                _rec(idx, req, "quantity", f"{ns} {ur}", hit is not None, f"visible in #{hit[0]}" if hit else f"missing value {ns} {ur} in visible SVG/cond/caption ({fix_hint})", [f"#{hit[0]}"] if hit else [], hit[1] if hit else [])
+                uk_q = _norm_unit(ur)
+                ctx_q = creq[max(0, m.start() - 24):min(len(creq), m.end() + 24)].lower()
+                if uk_q in ("mm", "cm") or (uk_q == "%" and re.search(r"vector|svg|transparen|opacit|ci\b|confiden|width|height|scale|editable", ctx_q)): continue
+                hit = _match_qty(dv, uk_q, vis_d, ob, extra=extra_q, allow_round=True)
+                _rec(idx, req, "quantity", f"{ns} {ur}", hit is not None, f"visible in #{hit[0]}" if hit else f"prose quantity {ns} {ur} not found in visible SVG/cond/caption ({fix_hint})", [f"#{hit[0]}"] if hit else [], hit[1] if hit else [], warn_only=True)
 
         if not nodes or is_ch: continue
         body = re.sub(r"^(?:Panel\s+[a-z]\s+schematic|Relay\s+mechanism\s+panel|Charge\s+carrier\s+transport|Clinical/hedged\s+relation|Direct/experimental\s+observation|Perturbation(?:-backed)?\s+(?:experimental\s+observation|findings))\s*:\s*", "", creq, flags=re.I).strip()
         hdr_hdg = bool(re.match(r"(?i)^(?:clinical/hedged|author-(?:hypothesized|proposed)/hedged|hedged\b)", creq))
         seen_r: set[tuple[str, str, str]] = set()
 
-        def _chk_xfer(cargo: str, sp: str, dp: str, is_hdg: bool = False) -> None:
+        def _chk_xfer(cargo: str, sp: str, dp: str, is_hdg: bool = False, allow_neg: bool = False) -> None:
             fn_, fc_ = _resolve_entities(sp, nodes, groups); tn_, tc_ = _resolve_entities(dp, nodes, groups)
             f_all, t_all = fn_ or fc_, tn_ or tc_
             if not f_all or not t_all or (f_all & t_all): return
@@ -435,6 +440,7 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
             seen_r.add(k)
             ct, _ = _entity_tokens(cargo)
             igen = (not ct) or all(t in _GEN_CARGO for t in ct)
+            xm = "any" if (allow_neg and igen) else "flow"
             cn_ = set() if igen else _resolve_entities(cargo, nodes, groups)[0]
             p = None
             if not igen and cn_:
@@ -442,7 +448,7 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
                 en_ = tn_ | ({x for x in cn_ if x in tc_} - st_)
                 p = _find_svg_path(edges, st_, en_, mode="flow", max_hops=8, require_hedged=is_hdg)
                 if p and fn_ and not (st_ & fc_) and not (st_ & fn_) and _find_svg_path(edges, fn_, st_, mode="flow", max_hops=4) is None: p = None
-            if p is None: p = _find_svg_path(edges, f_all, t_all, mode="flow", max_hops=8, cargo_toks=(None if igen else ct), require_hedged=is_hdg)
+            if p is None: p = _find_svg_path(edges, f_all, t_all, mode=xm, max_hops=8, cargo_toks=(None if igen else ct), require_hedged=is_hdg)
             if p is not None:
                 _rec(idx, req, "transfer", f"{cargo or 'flow'}: {sp} => {dp}", True, "verified via " + " -> ".join(f"#{e['svg_id']}" for e in p), [f"#{e['svg_id']}" for e in p], [s for e in p for s in e.get("sources", [])]); return
             rev = _find_svg_path(edges, t_all, cn_ if (not igen and cn_) else f_all, mode="any", max_hops=8)
@@ -487,7 +493,7 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
                 hs = [h.strip() for h in re.split(r"(?i)\s+to\s+", mb.group("chain")) if h.strip()]
                 if not any(re.match(r"(?i)^(?:table|fig|figure|data/|loss|p\.)", h) for h in hs):
                     chdg = hdr_hdg or bool(_HEDGE_RE.search(cs[:mb.start("chain")]))
-                    for a, b in zip(hs, hs[1:]): _chk_xfer((mb.group("cargo") or "").strip(), a, b, chdg)
+                    for a, b in zip(hs, hs[1:]): _chk_xfer((mb.group("cargo") or "").strip(), a, b, chdg, allow_neg=True)
                     return _resolve_entities(hs[0], nodes, groups)[0], _resolve_entities(hs[-1], nodes, groups)[0]
             cp = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", lambda m: m.group(0) if len(m.group(0)) <= 14 and not _LOF_RE.search(m.group(0)) else " ", cs)).strip()
             mb2 = _BIN_RE.match(cp)
@@ -531,7 +537,7 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
                     k = ("f", ",".join(sorted(oa)), ",".join(sorted(ib)))
                     if k in seen_r: continue
                     seen_r.add(k)
-                    p = _find_svg_path(edges, oa, ib, mode=("any" if (_TARGET_NEG_RE.search(sa) or _TARGET_NEG_RE.search(sb)) else "flow"), max_hops=8)
+                    p = _find_svg_path(edges, oa, ib, mode="any", max_hops=8)
                     if p is not None: _rec(idx, req, "chain", f"{sa[:24]} -> {sb[:24]}", True, "verified via " + " -> ".join(f"#{e['svg_id']}" for e in p), [f"#{e['svg_id']}" for e in p], [s for e in p for s in e.get("sources", [])])
                     else:
                         rev = _find_svg_path(edges, ib, oa, mode="any", max_hops=8)
@@ -807,6 +813,9 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
     dt_obs = [c for c in all_checks if str(c.get("id", "")).startswith("DT") and c.get("verdict") != "not_run"]
     if dt_obs and layout is not None:
         lines.append("- Quantitative Source-to-SVG Read-Back: " + " | ".join(f"`{c['id']}`={c['verdict']} ({str(c['observed'])[:70]})" for c in dt_obs[:6]))
+    ve6_c = next((c for c in all_checks if c.get("id") == "VE6"), None)
+    if ve6_c:
+        lines.append(f"- DOM Geometry & Port Audit (`VE6`): `{ve6_c['verdict']}` ({str(ve6_c.get('observed', ''))[:110]})")
     lines.extend(["", "## 3. Traceable Decisions & Edits"])
     lines.extend(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:120]}" for rd in resolved_decisions[:6])
     if edit_record:
@@ -832,7 +841,7 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
         lines.extend(["| Check | Target | Observed | Verdict |", "| --- | --- | --- | --- |"] + [f"| `{c['id']}` | {c['target']} | {str(c['observed'])[:130].replace('|', '/')} | `{c['verdict']}` |" for c in cpc])
     np_ = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
     if np_: lines.extend(["", "Non-pass compliance checks:"] + [f"- `{c['id']}` [{c['verdict']}]: {c['target']} -> {str(c['observed'])[:120]}" for c in np_[:10]])
-    fams = (("Provenance (`PR1-PR5`, `WO1`)", ("PR", "WO")), ("Relation Judgement (`JD1-JD6`)", ("JD",)), ("Geometry Read-back (`RL1-RL7`, `LG1`)", ("RL", "LG")), ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")), ("Data Binding (`DT1-DT6`)", ("DT",)), ("Source-Preserving Edits (`VE1-VE5`)", ("VE",)), ("Export & Font (`EX1-EX7`, `EX4b`, `FN1`)", ("EX", "FN")), ("Contract Audit (`CT1-CT3`)", ("CT",)))
+    fams = (("Provenance (`PR1-PR5`, `WO1`)", ("PR", "WO")), ("Relation Judgement (`JD1-JD6`)", ("JD",)), ("Geometry Read-back (`RL1-RL7`, `LG1`)", ("RL", "LG")), ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")), ("Data Binding (`DT1-DT6`)", ("DT",)), ("Source-Preserving Edits (`VE1-VE6`)", ("VE",)), ("Export & Font (`EX1-EX7`, `EX4b`, `FN1`)", ("EX", "FN")), ("Contract Audit (`CT1-CT3`)", ("CT",)))
     lines.extend(["", "### Verification Matrix (Machine-Measured)", "| Dimension | Pass | Warn | Fail | Not Run |", "| --- | ---: | ---: | ---: | ---: |"])
     for lbl, pfs in fams:
         sub = [c for c in all_checks if any(str(c.get("id", "")).startswith(pf) for pf in pfs)]

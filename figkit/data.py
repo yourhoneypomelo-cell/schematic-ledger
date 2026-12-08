@@ -1012,6 +1012,13 @@ def _format_sci_label(raw: str) -> str:
     if not raw:
         return ""
     s = raw.strip().replace("_to_", " / ")
+    s = re.sub(r"([a-z]{3,})\(", r"\1 (", s)
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    # Split glued scientific unit exponents (e.g. cm-2v-1s-1 -> cm-2 V-1 s-1) without splitting chemical formulas (H2O, Ag2Se, H3K9me2)
+    s = re.sub(r"(?<![A-Za-z])(cm|mm|nm|μm|um|mol|min|mA|mW|eV)([-−]\d|[23])(?=[A-Za-z])", r"\1\2 ", s)
+    s = re.sub(r"(?<![A-Za-z])(m|s|v|V|k|K|g|h)([-−]\d)(?=[A-Za-z])", r"\1\2 ", s)
+    s = re.sub(r"\bv([-−]\d)\b", r"V\1", s)
     # Preserve already-braced _{...} / ^{...} notation AND convert FE_Oxygenates -> FE_{Oxygenates}
     s = re.sub(r"_\{([^}]+)\}", r"<SUB>{\1}", s)
     s = re.sub(r"\^\{([^}]+)\}", r"<SUP>{\1}", s)
@@ -1118,7 +1125,10 @@ def render_data_panel_svg(
         if leg_title:
             cur_x0 += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
         for cat in categories:
-            disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
+                disp_cat0 = _format_sci_label(explicit_ylabel)
+            else:
+                disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
             item_w0 = 10.0 + measure_text_pt(disp_cat0, leg_font) + 11.0
             if cur_x0 > plot_x1 + 1.0 and cur_x0 + item_w0 > max_leg_x:
                 cur_x0 = plot_x1
@@ -1135,7 +1145,10 @@ def render_data_panel_svg(
             cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
         for c_idx, cat in enumerate(categories):
             col_hex = cmap[cat]
-            disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
+            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
+                disp_cat = _format_sci_label(explicit_ylabel)
+            else:
+                disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
             item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
             if cur_x > plot_x1 + 1.0 and cur_x + item_w > max_leg_x:
                 cur_x = plot_x1
@@ -1793,43 +1806,6 @@ def build_data_content_map_entries(
 # Derived-number arithmetic verification DT6 (non-statistical: diff/ratio/fold/pct_change)
 # ---------------------------------------------------------------------------
 
-def _resolve_calc_operand(
-    ref: str,
-    tables: dict[str, TableData],
-    cited_text: str,
-) -> tuple[Optional[float], str]:
-    """Resolve `B:r2.Col`, `B:r2.c3`, or a numeric literal verified in cited_text."""
-    s = ref.strip()
-    m_cell = re.match(r"^([A-Za-z0-9]+):r(\d+)\.(.+)$", s)
-    if m_cell:
-        did, r_no_s, col_ref = m_cell.group(1), m_cell.group(2), m_cell.group(3)
-        tbl = tables.get(did)
-        if tbl is None:
-            return None, f"table {did!r} not loaded"
-        row = next((r for r in tbl.rows if r.get("_row_idx") == r_no_s), None)
-        if row is None:
-            return None, f"row r{r_no_s} missing in {did}"
-        col_name = col_ref
-        m_cidx = re.match(r"^c(\d+)$", col_ref)
-        if col_ref not in row and m_cidx:
-            idx = int(m_cidx.group(1)) - 1
-            if 0 <= idx < len(tbl.columns):
-                col_name = tbl.columns[idx]
-        fv = _parse_float(row.get(col_name, ""))
-        if fv is None:
-            return None, f"non-numeric cell {s}"
-        return fv, ""
-    fv = _parse_float(s.rstrip("%"))
-    if fv is not None:
-        # Ensure literal operand appears in cited source material
-        norm_s = s.replace(",", "").rstrip("%")
-        hay = re.sub(r"(\d),(\d{3})\b", r"\1\2", cited_text)
-        if re.search(rf"(?<!\d){re.escape(norm_s)}(?!\d)", hay):
-            return fv, ""
-        return None, f"operand literal {s!r} not found in cited source text"
-    return None, f"cannot parse operand {s!r}"
-
-
 def _extract_visible_svg_text_corpus(svg_text: str) -> str:
     """Extract concatenated visible text from all SVG <text> elements (skipping <defs>/<title>/<desc>)."""
     try:
@@ -1864,145 +1840,84 @@ def _strip_thousands_commas(text: str) -> str:
         prev = nxt
 
 
-def _calc_visible_in_corpus(val: float, corpus: str, corpus_nums: list[float]) -> bool:
-    if not corpus:
-        return False
-    norm_corpus = _strip_thousands_commas(corpus)
-    cands = {f"{val:g}"}
-    fmt_v = _format_num(val)
-    if val == 0.0 or (_parse_float(fmt_v) or 0.0) != 0.0:
-        cands.add(fmt_v)
-    if val == 0.0 or abs(val) >= 0.005:
-        cands.add(f"{val:.2f}")
-    if val == 0.0 or abs(val) >= 0.05:
-        cands.add(f"{val:.1f}")
-    if abs(val - round(val)) <= (1e-9 if abs(val) < 1.0 else 0.02):
-        cands.add(str(int(round(val))))
-    for s in cands:
-        if not s:
-            continue
-        if val != 0.0 and (_parse_float(s) or 0.0) == 0.0:
-            continue
-        if s.startswith("-"):
-            pat = rf"(?<![A-Za-z0-9.])[-−]{re.escape(s[1:])}(?![A-Za-z0-9.])"
-        else:
-            pat = rf"(?<![A-Za-z0-9.\-−]){re.escape(s)}(?![A-Za-z0-9.])"
-        if re.search(pat, norm_corpus):
-            return True
-    if abs(val) == 0.0:
-        tol = 1e-9
-    elif abs(val) < 1.0:
-        tol = max(1e-9, 0.015 * abs(val))
-    else:
-        tol = max(0.02, 0.015 * abs(val))
-    for nv in corpus_nums:
-        if abs(nv - val) <= tol:
-            return True
-    return False
+def _resolve_calc_operand_dec(ref: str, tables: dict[str, TableData], cited_text: str) -> tuple[Optional[Any], str]:
+    from decimal import Decimal, InvalidOperation
+    from .evidence import has_exact_numeric_token
+    s = ref.strip(); mc = re.match(r"^([A-Za-z0-9]+):r(\d+)\.(.+)$", s)
+    if mc:
+        did, rno, cr = mc.group(1), mc.group(2), mc.group(3); tbl = tables.get(did)
+        if tbl is None: return None, f"table {did!r} not loaded"
+        row = next((r for r in tbl.rows if r.get("_row_idx") == rno), None)
+        if row is None: return None, f"row r{rno} missing in {did}"
+        cn, mci = cr, re.match(r"^c(\d+)$", cr)
+        if cr not in row and mci and 0 <= int(mci.group(1)) - 1 < len(tbl.columns): cn = tbl.columns[int(mci.group(1)) - 1]
+        rc = str(row.get(cn, "")).strip().replace(",", "").replace("−", "-").rstrip("%")
+        try: return Decimal(rc), ""
+        except (InvalidOperation, ValueError):
+            fv = _parse_float(rc)
+            return (Decimal(str(fv)), "") if fv is not None else (None, f"non-numeric cell {s}")
+    ns = s.replace(",", "").replace("−", "-").rstrip("%")
+    try: dv = Decimal(ns)
+    except (InvalidOperation, ValueError): return None, f"cannot parse operand {s!r}"
+    if has_exact_numeric_token(ns, cited_text) or (ns in ("0", "1", "100") and bool(re.search(rf"(?<!\d){re.escape(ns)}(?!\d)", _strip_thousands_commas(cited_text)))):
+        return dv, ""
+    return None, f"operand literal {s!r} not found in cited source text"
 
 
-def verify_derived_values(
-    ledger: Ledger,
-    unit_map: dict[str, Any],
-    tables: dict[str, TableData],
-    *,
-    svg_text: Optional[str] = None,
-) -> tuple[dict[str, Any], set[str]]:
-    """Verify `calc` lines via exact 2-operand arithmetic and optional visible-SVG presence (DT6)."""
-    verified_nums: set[str] = set()
+def _extract_svg_target_text(svg_text: str, target_id: str) -> Optional[str]:
+    try: root = ET.fromstring(svg_text)
+    except Exception: return None
+    from .svgin import extract_svg_element_text
+    cands = {target_id, f"node-{target_id}", f"rel-{target_id}", f"group-{target_id}"}
+    return next((extract_svg_element_text(el) for el in root.iter() if el.attrib.get("id") in cands), None)
+
+
+def verify_derived_values(ledger: Ledger, unit_map: dict[str, Any], tables: dict[str, TableData], *, svg_text: Optional[str] = None) -> tuple[dict[str, Any], set[str]]:
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    from .evidence import has_exact_numeric_token
+    vnums: set[str] = set()
     if not ledger.calcs:
-        return (
-            {
-                "id": "DT6",
-                "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change/pct_decrease/pp)",
-                "method": "deterministic_arithmetic_audit",
-                "expected": "n/a",
-                "observed": "no derived calc entries",
-                "verdict": "not_run",
-                "reason": "no derived values declared",
-            },
-            verified_nums,
-        )
-
-    issues: list[str] = []
-    missing_vis: list[str] = []
-    ok_count = 0
-    vis_corpus = ""
-    vis_nums: list[float] = []
-    if svg_text is not None:
-        vis_corpus = _strip_thousands_commas(_extract_visible_svg_text_corpus(svg_text))
-        for m in re.finditer(r"(?<![A-Za-z0-9.])[-−+]?\d+(?:\.\d+)?(?:[eE][-−+]?\d+)?", vis_corpus):
-            fv = _parse_float(m.group(0).replace("−", "-"))
-            if fv is not None:
-                vis_nums.append(fv)
-
+        return ({"id": "DT6", "target": "derived numbers match source arithmetic", "method": "decimal_round_half_up_audit", "expected": "n/a", "observed": "no derived calc entries", "verdict": "not_run", "reason": "no derived values declared"}, vnums)
+    iss, mvis, okc = [], [], 0
+    vis = _strip_thousands_commas(_extract_visible_svg_text_corpus(svg_text)) if svg_text is not None else ""
     for c in ledger.calcs:
-        cited_chunks = []
-        for sid in c.sources:
-            u = unit_map.get(sid)
-            if u is not None:
-                cited_chunks.append(getattr(u, "text", ""))
-        cited_text = " ".join(cited_chunks)
-        a_val, a_err = _resolve_calc_operand(c.a, tables, cited_text)
-        b_val, b_err = _resolve_calc_operand(c.b, tables, cited_text)
-        if a_val is None or b_val is None:
-            issues.append(f"{c.id}: {a_err or b_err}")
-            continue
-        if c.op == "diff":
-            comp = a_val - b_val
-        elif c.op in ("ratio", "fold"):
-            if abs(b_val) < 1e-12:
-                issues.append(f"{c.id}: division by zero ({c.a}/{c.b})")
-                continue
-            comp = a_val / b_val
-        elif c.op == "pct_change":
-            if abs(b_val) < 1e-12:
-                issues.append(f"{c.id}: division by zero in pct_change")
-                continue
-            comp = ((a_val - b_val) / b_val) * 100.0
-        elif c.op == "pct_decrease":
-            if abs(b_val) < 1e-12:
-                issues.append(f"{c.id}: division by zero in pct_decrease")
-                continue
-            comp = ((b_val - a_val) / b_val) * 100.0
-        elif c.op == "pp":
-            comp = a_val - b_val
-        else:
-            issues.append(f"{c.id}: unsupported op {c.op}")
-            continue
-        tol = max(0.02, 0.015 * abs(comp))
-        if abs(comp - c.value) > tol:
-            issues.append(f"{c.id}: claimed={c.value} != computed={comp:.3f} ({c.op} {a_val}, {b_val})")
-        else:
-            ok_count += 1
-            verified_nums.add(_format_num(c.value))
-            verified_nums.add(f"{c.value:g}")
-            verified_nums.add(f"{c.value:.2f}")
-            verified_nums.add(f"{c.value:.1f}")
-            if svg_text is not None and not _calc_visible_in_corpus(c.value, vis_corpus, vis_nums):
-                missing_vis.append(f"{c.id}={_format_num(c.value)}")
-
-    if issues:
-        verdict = "fail"
-        observed = "; ".join(issues[:4])
-    elif missing_vis:
-        verdict = "warn"
-        observed = f"{ok_count}/{len(ledger.calcs)} arithmetic verified; not visible in SVG <text>: {', '.join(missing_vis[:4])}"
-    else:
-        verdict = "pass"
-        observed = f"{ok_count}/{len(ledger.calcs)} verified & visible in SVG" if svg_text is not None else f"{ok_count}/{len(ledger.calcs)} verified"
-
-    return (
-        {
-            "id": "DT6",
-            "target": "derived numbers match source arithmetic (diff/ratio/fold/pct_change/pct_decrease/pp)",
-            "method": "deterministic_arithmetic_and_svg_text_audit" if svg_text is not None else "deterministic_arithmetic_audit",
-            "expected": f"{len(ledger.calcs)}/{len(ledger.calcs)} verified" + (" & visible in SVG" if svg_text is not None else ""),
-            "observed": observed,
-            "verdict": verdict,
-        },
-        verified_nums,
-    )
+        ct = " ".join(getattr(unit_map[sid], "text", "") for sid in c.sources if sid in unit_map)
+        ad, ae = _resolve_calc_operand_dec(c.a, tables, ct); bd, be = _resolve_calc_operand_dec(c.b, tables, ct)
+        if ad is None or bd is None or not (ad.is_finite() and bd.is_finite()): iss.append(f"{c.id}: {ae or be or 'non-finite operand'}"); continue
+        if c.op == "diff" and (c.unit.strip() in ("%", "pct") or (c.a.strip().endswith("%") and c.b.strip().endswith("%"))):
+            iss.append(f"{c.id}: diff on '%' is ambiguous; use op=pp or op=pct_change"); continue
+        if c.op in ("diff", "pp"): comp = ad - bd
+        elif c.op in ("ratio", "fold", "pct_change", "pct_decrease"):
+            if abs(bd) < Decimal("1e-12"): iss.append(f"{c.id}: division by zero ({c.op})"); continue
+            comp = (ad / bd) if c.op in ("ratio", "fold") else ((((ad - bd) if c.op == "pct_change" else (bd - ad)) / bd) * Decimal("100"))
+        else: iss.append(f"{c.id}: unsupported op {c.op}"); continue
+        rvs = (getattr(c, "raw_value", "") or str(c.value)).strip().replace(",", "").replace("−", "-")
+        try: cd = Decimal(rvs)
+        except (InvalidOperation, ValueError): cd = Decimal(str(c.value))
+        if not cd.is_finite(): iss.append(f"{c.id}: non-finite claimed value"); continue
+        pl = getattr(c, "places", None)
+        if pl is None: pl = max(0, -cd.as_tuple().exponent) if isinstance(cd.as_tuple().exponent, int) else 0
+        qu = Decimal("1") if pl <= 0 else Decimal("10") ** (-pl)
+        try: qc = comp.quantize(qu, rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError):
+            iss.append(f"{c.id}: quantize overflow for {comp} at places={pl}"); continue
+        dd = abs(qc - cd)
+        if not ((dd == 0) or (pl >= 2 and dd <= qu)):
+            iss.append(f"{c.id}: claimed={cd} != computed={qc} ({c.op} {ad}, {bd})"); continue
+        okc += 1
+        cands = {rvs, str(cd), str(qc), _format_num(float(cd)), f"{float(cd):g}"}
+        cands.update(re.sub(r"([eE][+-])0+(\d)", r"\1\2", cv) for cv in list(cands))
+        if pl == 0 and cd == int(cd): cands.add(str(int(cd)))
+        vnums.update(s for s in cands if s)
+        if svg_text is not None:
+            tid = (getattr(c, "target", "") or "").strip()
+            if tid:
+                tt = _extract_svg_target_text(svg_text, tid)
+                if tt is None or not any(has_exact_numeric_token(sv, tt) for sv in cands): iss.append(f"{c.id}: target #{tid} missing exact value {cd}")
+            elif not any(has_exact_numeric_token(sv, vis) for sv in cands): mvis.append(f"{c.id}={cd}")
+    vd = "fail" if iss else ("warn" if mvis else "pass")
+    ob = "; ".join(iss[:4]) if iss else (f"{okc}/{len(ledger.calcs)} Decimal verified; not visible in SVG <text>: {', '.join(mvis[:4])}" if mvis else f"{okc}/{len(ledger.calcs)} Decimal ROUND_HALF_UP verified" + (" & visible in SVG" if svg_text is not None else ""))
+    return ({"id": "DT6", "target": "derived numbers match exact Decimal arithmetic & visible SVG tokens", "method": "decimal_round_half_up_svg_audit" if svg_text is not None else "decimal_round_half_up_audit", "expected": f"{len(ledger.calcs)}/{len(ledger.calcs)} verified" + (" & visible in SVG" if svg_text is not None else ""), "observed": ob, "verdict": vd}, vnums)
 
 
 # ---------------------------------------------------------------------------
@@ -2324,6 +2239,8 @@ def _parse_data_edit_clauses(er_str: str) -> tuple[list[tuple[int, int]], list[d
             hit = None
             for cm in re.finditer(r"[,，]\s*", cur):
                 lhs, rhs = cur[: cm.start()], cur[cm.end() :]
+                if (lhs.count("(") - lhs.count(")") > 0) or (lhs.count("（") - lhs.count("）") > 0) or (lhs.count("[") - lhs.count("]") > 0):
+                    continue
                 if re.search(r"\d", lhs) and change_cue_re.search(rhs):
                     hit = cm
                     break

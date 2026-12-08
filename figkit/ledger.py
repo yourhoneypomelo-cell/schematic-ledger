@@ -154,6 +154,9 @@ class CalcSpec:
     b: str
     value: float
     unit: str = ""
+    raw_value: str = ""
+    target: str = ""
+    places: Optional[int] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -365,7 +368,7 @@ def _extract_sources_and_kv(
 def parse_ledger_text(text: str, source_name: str = "ledger.txt") -> Ledger:
     """Parse ledger text into a Ledger dataclass without throwing on bad lines."""
     ledger = Ledger(source_files=[source_name])
-    _parse_into_ledger(ledger, text, source_name)
+    _parse_into_ledger(ledger, text.lstrip("\ufeff"), source_name)
     _validate_cross_references(ledger)
     return ledger
 
@@ -375,7 +378,7 @@ def parse_ledger_files(paths: Iterable[Path]) -> Ledger:
     sorted_paths = sorted((Path(p) for p in paths), key=lambda p: p.name)
     ledger = Ledger(source_files=[str(p) for p in sorted_paths])
     for p in sorted_paths:
-        content = p.read_text(encoding="utf-8", errors="replace")
+        content = p.read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
         _parse_into_ledger(ledger, content, p.name)
     _validate_cross_references(ledger)
     return ledger
@@ -770,6 +773,9 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
+            pl_opt: Optional[int] = None
+            if kv.get("places", "").isdigit():
+                pl_opt = int(kv["places"])
             ledger.calcs.append(
                 CalcSpec(
                     id=cid,
@@ -778,6 +784,9 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     b=b_ref,
                     value=val_f,
                     unit=kv.get("unit", ""),
+                    raw_value=val_raw.replace(",", "").rstrip("%x"),
+                    target=kv.get("target", "").lstrip("#"),
+                    places=pl_opt,
                     sources=sources,
                     line_no=line_no,
                     source_file=source_name,

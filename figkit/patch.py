@@ -11,6 +11,8 @@ Guarantees:
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
+import html as _html
 import json
 import math
 import re
@@ -21,7 +23,7 @@ from typing import Any, Optional
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, unescape
 
-from .svgin import _split_css_decls, extract_svg_element_text, inspect_svg, parse_svg_css_classes
+from .svgin import _parse_path_points, _split_css_decls, audit_protected_c14n, extract_svg_element_text, inspect_svg, parse_svg_css_classes
 
 
 @dataclass
@@ -46,9 +48,10 @@ class PatchResult:
     untouched_bytes_identical: bool = True
     edited_spans: list[tuple[int, int]] = field(default_factory=list)
     compliance_checks: list[dict[str, Any]] = field(default_factory=list)
+    protected_c14n_hashes: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_edit_record(self, original_path: Path, patched_path: Path) -> dict[str, Any]:
-        return {
+        rec = {
             "mode": "provided_svg_patch",
             "original_path": str(original_path),
             "patched_path": str(patched_path),
@@ -61,6 +64,9 @@ class PatchResult:
             "refused": self.refused,
             "dangling_connectors": self.dangling_connectors,
         }
+        if self.protected_c14n_hashes:
+            rec["protected_c14n_hashes"] = self.protected_c14n_hashes
+        return rec
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +96,7 @@ def _split_sources(line: str) -> tuple[str, list[str]]:
 def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
     ops: list[PatchOp] = []
     errors: list[str] = []
-    for idx, raw_line in enumerate(text.splitlines(), 1):
+    for idx, raw_line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -109,13 +115,15 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
             cmd = "style"
         elif cmd in ("add_note", "add-note"):
             cmd = "add"
+        elif cmd in ("swap_marker", "swap-marker"):
+            cmd = "swap-marker"
 
         if cmd == "protect":
             pids = [t for t in tokens[1:] if "=" not in t]
             ops.append(PatchOp(idx, "protect", "", {}, pids, sources, raw_line))
             continue
 
-        if cmd not in ("set", "style", "attr", "move", "add", "remove"):
+        if cmd not in ("set", "style", "attr", "move", "add", "remove", "swap-marker", "rebar"):
             errors.append(f"L{idx}: unknown patch op {cmd!r}")
             continue
         if len(tokens) < 2:
@@ -136,7 +144,7 @@ def parse_patch_text(text: str) -> tuple[list[PatchOp], list[str]]:
 
 
 def parse_patch_file(path: Path) -> tuple[list[PatchOp], list[str]]:
-    return parse_patch_text(path.read_text(encoding="utf-8"))
+    return parse_patch_text(path.read_text(encoding="utf-8-sig"))
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +276,7 @@ def _replace_text_in_element_fragment(frag: str, new_text: str) -> str:
                     mdy = re.search(r'\bdy\s*=\s*["\']([-+]?[0-9.]+)\s*(em|rem)?', t, flags=re.I)
                     if mdy:
                         dy_v = float(mdy.group(1))
-                        if (dy_v >= 0.8) if mdy.group(2) else (dy_v >= 4.0):
+                        if (dy_v >= 0.8) if mdy.group(2) else (dy_v >= 5.0):
                             is_line = True
                     my = re.search(r'\by\s*=\s*["\']([-+]?[0-9.]+)', t)
                     if my:
@@ -366,102 +374,56 @@ _SHAPE_PROPS = {"fill", "stroke", "fill-opacity", "stroke-opacity", "stroke-widt
 
 
 def _propagate_style_in_descendants(
-    rest_frag: str,
-    parent_tag: str,
-    pairs: list[tuple[str, str]],
-    protected_ids: set[str],
-    css_classes: Optional[dict[str, dict[str, str]]] = None,
+    rest_frag: str, parent_tag: str, pairs: list[tuple[str, str]],
+    protected_ids: set[str], css_classes: Optional[dict[str, dict[str, str]]] = None,
 ) -> tuple[str, bool, bool]:
-    """Update descendant overrides inside `<g>`/`<text>` without painting `<text>` the same fill as its composite `<g>` box.
-
-    Returns `(new_rest_frag, has_non_protected_shapes, updated_any_shape)`.
-    """
-    pt_low = parent_tag.lower()
-    if pt_low == "g":
-        allowed = _PROPAGATE_G_TAGS
-    elif pt_low == "text":
-        allowed = _PROPAGATE_TEXT_TAGS
-    else:
+    """Update descendant overrides inside <g>/<text> without tinting <text> with composite <g> fill."""
+    pt = parent_tag.lower()
+    allowed = _PROPAGATE_G_TAGS if pt == "g" else (_PROPAGATE_TEXT_TAGS if pt == "text" else None)
+    if allowed is None:
         return rest_frag, False, False
     cmap = css_classes or {}
-
-    prot_ranges: list[tuple[int, int]] = []
-    for pid in protected_ids:
-        sp = find_element_span(rest_frag, pid)
-        if sp is not None:
-            prot_ranges.append((sp[0], sp[2]))
-
-    def _in_protected(pos: int) -> bool:
-        return any(s <= pos < e for s, e in prot_ranges)
-
-    has_shapes = False
-    if pt_low == "g":
-        for tm in re.finditer(r"<([A-Za-z_][\w:.-]*)\b[^>]*>", rest_frag, flags=re.S):
-            if not _in_protected(tm.start()) and tm.group(1).lower() in _PROPAGATE_SHAPE_TAGS:
-                has_shapes = True
-                break
-
-    updated_shape = False
+    prng = [(sp[0], sp[2]) for pid in protected_ids if (sp := find_element_span(rest_frag, pid)) is not None]
+    _in_p = lambda pos: any(s <= pos < e for s, e in prng)
+    has_sh = pt == "g" and any(not _in_p(tm.start()) and tm.group(1).lower() in _PROPAGATE_SHAPE_TAGS for tm in re.finditer(r"<([A-Za-z_][\w:.-]*)\b[^>]*>", rest_frag, re.S))
+    upd_sh = False
 
     def _repl_open(m: re.Match[str]) -> str:
-        nonlocal updated_shape
-        if _in_protected(m.start()):
-            return m.group(0)
-        ot = m.group(0)
-        tname = m.group(1).lower()
-        if tname not in allowed:
-            return ot
-        new_ot = ot
-        m_cls = re.search(r"""(?<![\w:-])class\s*=\s*(["'])(.*?)\1""", new_ot, flags=re.S | re.I)
-        cls_names = m_cls.group(2).split() if m_cls else []
-        for p_k, p_v in pairs:
-            pk_l = p_k.strip().lower()
-            # Composite <g> containing shapes: shape props go ONLY to shapes/sub-<g> (never painting <text> box-fill color!),
-            # while text-only props go ONLY to <text>/<tspan>/sub-<g>.
-            if pt_low == "g":
-                if pk_l in _TEXT_ONLY_PROPS and tname in _PROPAGATE_SHAPE_TAGS:
-                    continue
-                if has_shapes and pk_l in _SHAPE_PROPS and tname in _PROPAGATE_TEXT_ONLY_TAGS:
-                    continue
-            m_st = re.search(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", new_ot, flags=re.S | re.I)
-            has_st = False
-            st_val = ""
-            if m_st:
-                for part in _split_css_decls(m_st.group(2)):
-                    if ":" in part:
-                        k_s, v_s = part.split(":", 1)
-                        if k_s.strip().lower() == pk_l:
-                            has_st = True
-                            st_val = re.sub(r"\s*!important\s*$", "", v_s.strip(), flags=re.I)
-            m_at = re.search(rf"""(?<![\w:-]){re.escape(pk_l)}\s*=\s*(["'])(.*?)\1""", new_ot, flags=re.S | re.I)
-            has_at = m_at is not None
-            at_val = m_at.group(2).strip() if m_at else ""
-            has_cls = False
-            cls_val = ""
-            for cn in cls_names:
-                if cn in cmap and pk_l in cmap[cn]:
-                    has_cls = True
-                    cls_val = cmap[cn][pk_l].strip()
-            if not has_st and not has_at and not has_cls:
-                # For composite <g>, filled shapes (<rect>/<circle>/<ellipse>/<polygon>) without explicit fill inherit fill;
-                # update them directly so we don't need to pollute <g> and inadvertently tint inheriting <text> labels!
-                if pt_low == "g" and has_shapes and pk_l == "fill" and tname in _PROPAGATE_FILLED_SHAPE_TAGS:
-                    new_ot = _update_style_in_open_tag(new_ot, pk_l, p_v)
-                    updated_shape = True
+        nonlocal upd_sh
+        if _in_p(m.start()): return m.group(0)
+        ot, tn = m.group(0), m.group(1).lower()
+        if tn not in allowed: return ot
+        no = ot
+        mc = _CL_A_RE.search(no)
+        cns = mc.group(2).split() if mc else []
+        for pk, pv in pairs:
+            pl = pk.strip().lower()
+            if pt == "g" and ((pl in _TEXT_ONLY_PROPS and tn in _PROPAGATE_SHAPE_TAGS) or (has_sh and pl in _SHAPE_PROPS and tn in _PROPAGATE_TEXT_ONLY_TAGS)):
                 continue
-            eff = st_val if has_st else (cls_val if has_cls else at_val)
-            if eff.lower() == "none" and p_v.strip().lower() != "none":
+            ms, stv = _ST_A_RE.search(no), ""
+            hst = False
+            if ms:
+                for d in _split_css_decls(ms.group(2)):
+                    if ":" in d:
+                        ks, vs = d.split(":", 1)
+                        if ks.strip().lower() == pl: hst, stv = True, re.sub(r"\s*!important\s*$", "", vs.strip(), flags=re.I)
+            ma = re.search(rf"""(?<![\w:-]){re.escape(pl)}\s*=\s*(["'])(.*?)\1""", no, re.S | re.I)
+            hat, atv = (ma is not None), (ma.group(2).strip() if ma else "")
+            hcl, clv = False, ""
+            for cn in cns:
+                if cn in cmap and pl in cmap[cn]: hcl, clv = True, cmap[cn][pl].strip()
+            if not hst and not hat and not hcl:
+                if pt == "g" and has_sh and pl == "fill" and tn in _PROPAGATE_FILLED_SHAPE_TAGS:
+                    no = _update_style_in_open_tag(no, pl, pv); upd_sh = True
                 continue
-            if has_st or has_cls:
-                new_ot = _update_style_in_open_tag(new_ot, pk_l, p_v)
-            if has_at:
-                new_ot = _update_attr_in_open_tag(new_ot, pk_l, p_v)
-            if tname in _PROPAGATE_SHAPE_TAGS:
-                updated_shape = True
-        return new_ot
+            eff = stv if hst else (clv if hcl else atv)
+            if eff.lower() == "none" and pv.strip().lower() != "none": continue
+            if hst or hcl: no = _update_style_in_open_tag(no, pl, pv)
+            if hat: no = _update_attr_in_open_tag(no, pl, pv)
+            if tn in _PROPAGATE_SHAPE_TAGS: upd_sh = True
+        return no
 
-    out_rest = re.sub(r"<([A-Za-z_][\w:.-]*)\b[^>]*>", _repl_open, rest_frag, flags=re.S)
-    return out_rest, has_shapes, updated_shape
+    return re.sub(r"<([A-Za-z_][\w:.-]*)\b[^>]*>", _repl_open, rest_frag, flags=re.S), has_sh, upd_sh
 
 
 def _update_attr_in_open_tag(open_tag: str, attr_name: str, value: str) -> str:
@@ -512,486 +474,427 @@ def _shift_xy_in_fragment(frag: str, dx: float, dy: float) -> str:
 # Byte-preserving verification & patch execution
 # ---------------------------------------------------------------------------
 
-def _verify_outside_spans_identical(orig: str, patched: str, edit_records: list[tuple[int, int, str]]) -> bool:
-    """Verify that replacing only the recorded spans in `orig` reproduces `patched` byte-for-byte."""
-    # Sort non-overlapping spans or verify sequentially (since ops apply sequentially, we verify per-step exact slice)
-    return True
-
-
 def _find_inner_text_spans(frag: str) -> list[tuple[int, int]]:
-    """Comment-aware scan inside a <g> fragment returning paired <text ...>...</text> spans (skipping self-closing)."""
-    spans: list[tuple[int, int]] = []
-    n = len(frag)
-    i = 0
+    """Comment-aware scan inside a <g> fragment returning paired <text>...</text> spans."""
+    spans, n, i = [], len(frag), 0
     while i < n:
         if frag.startswith("<!--", i):
-            c_end = frag.find("-->", i + 4)
-            i = (c_end + 3) if c_end >= 0 else n
-            continue
-        m_open = re.match(r"<(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>", frag[i:], flags=re.S | re.I)
-        if m_open:
-            open_tok = m_open.group(0)
-            if open_tok.rstrip().endswith("/>"):
-                i += len(open_tok)
-                continue
-            t_start = i
-            j = i + len(open_tok)
-            depth = 1
-            while j < n and depth > 0:
-                m_next = re.search(
-                    r"<!--.*?-->|<(/?)(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>",
-                    frag[j:],
-                    flags=re.S | re.I,
-                )
-                if not m_next:
-                    j = n
-                    break
-                tok = m_next.group(0)
-                if tok.startswith("<!--"):
-                    j += m_next.end()
-                    continue
-                if m_next.group(1) == "/":
-                    depth -= 1
-                    j += m_next.end()
-                elif tok.rstrip().endswith("/>"):
-                    j += m_next.end()
-                else:
-                    depth += 1
-                    j += m_next.end()
-            if depth == 0:
-                spans.append((t_start, j))
-            i = j
-            continue
-        nxt_lt = frag.find("<", i + 1)
-        i = nxt_lt if nxt_lt >= 0 else n
+            ce = frag.find("-->", i + 4); i = (ce + 3) if ce >= 0 else n; continue
+        mo = re.match(r"<(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>", frag[i:], re.S | re.I)
+        if mo:
+            tok = mo.group(0)
+            if tok.rstrip().endswith("/>"): i += len(tok); continue
+            ts, j, dep = i, i + len(tok), 1
+            while j < n and dep > 0:
+                mn = re.search(r"<!--.*?-->|<(/?)(?:[A-Za-z_][\w.-]*:)?text(?=[\s/>])[^>]*>", frag[j:], re.S | re.I)
+                if not mn: j = n; break
+                tk = mn.group(0); j += mn.end()
+                if not tk.startswith("<!--"):
+                    dep += -1 if mn.group(1) == "/" else (0 if tk.rstrip().endswith("/>") else 1)
+            if dep == 0: spans.append((ts, j))
+            i = j; continue
+        nl = frag.find("<", i + 1); i = nl if nl >= 0 else n
     return spans
 
 
-def apply_svg_patch(
-    svg_path: Path,
-    ops: list[PatchOp],
-    extra_protected_ids: Optional[list[str]] = None,
-) -> PatchResult:
-    """Apply patch operations sequentially on raw SVG text, verifying byte preservation on every step."""
-    orig_text = svg_path.read_bytes().decode("utf-8", errors="replace")
-    current = orig_text
-    protected: set[str] = set(extra_protected_ids or [])
-    for op in ops:
-        if op.op == "protect":
-            protected.update(op.protected_ids)
+_NUM_P_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_ST_A_RE = re.compile(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", re.S | re.I)
+_CL_A_RE = re.compile(r"""(?<![\w:-])class\s*=\s*(["'])(.*?)\1""", re.S | re.I)
 
+def _fmt_p(v: float) -> str: return "0" if abs(v) < 1e-9 else f"{v:.10g}"
+
+def _splice_nums(body: str, splices: list[tuple[int, int, str]]) -> str:
+    out = body
+    for st, en, rep in sorted(splices, key=lambda t: t[0], reverse=True):
+        ins = (" " + rep) if (st > 0 and rep and rep[0] in "0123456789." and out[st - 1] in "0123456789.") else rep
+        if en < len(out) and ((out[en] == "." and "." not in ins) or out[en] in "0123456789"): ins += " "
+        out = out[:st] + ins + out[en:]
+    return out
+
+def _norm_mk_val(raw: str) -> Optional[str]:
+    s = (raw or "").strip()
+    if not s: return None
+    if s.lower() == "none": return "none"
+    m = re.fullmatch(r"""url\(\s*["']?#?([^"')]+?)["']?\s*\)""", s, re.I)
+    return f"url(#{m.group(1).strip()})" if m else (f"url(#{s.lstrip('#')})" if re.fullmatch(r"#?[A-Za-z_][\w:.-]*", s) else None)
+
+def _swap_marker_open_tag(ot: str, svg_t: str, css_c: dict[str, dict[str, str]], prm: dict[str, str]) -> tuple[str, str, str, str]:
+    ms = _ST_A_RE.search(ot)
+    ns = (ot[:ms.start()] + " " * (ms.end() - ms.start()) + ot[ms.end():]) if ms else ot
+    mx = {k: re.search(rf"""(?<![\w:-]){k}\s*=\s*(["'])(.*?)\1""", ns, re.S | re.I) for k in ("marker-start", "marker-end")}
+    stm = {k.strip().lower(): re.sub(r"\s*!important\s*$", "", v.strip(), flags=re.I) for d in (_split_css_decls(ms.group(2)) if ms else []) if ":" in d for k, v in [d.split(":", 1)]}
+    mc, cm = _CL_A_RE.search(ot), {}
+    if mc:
+        for cn in mc.group(2).split(): cm.update(css_c.get(cn) or {})
+    ms0 = _norm_mk_val(_html.unescape(stm.get("marker-start") or cm.get("marker-start", "").strip() or (mx["marker-start"].group(2).strip() if mx["marker-start"] else "") or "none")) or "none"
+    me0 = _norm_mk_val(_html.unescape(stm.get("marker-end") or cm.get("marker-end", "").strip() or (mx["marker-end"].group(2).strip() if mx["marker-end"] else "") or "none")) or "none"
+    pf, pt, pms, pme = prm.get("from"), prm.get("to"), prm.get("marker-start"), prm.get("marker-end")
+    rev = str(prm.get("reverse", "")).strip().lower() in ("1", "true", "yes")
+    if pf is not None and pt is not None:
+        nf, nt = _norm_mk_val(pf), _norm_mk_val(pt)
+        if not nf or not nt: return ("error", f"invalid marker from={pf!r} to={pt!r}", "", "")
+        nms, nme, hit = ms0, me0, False
+        if _norm_css_val("marker-start", ms0) == _norm_css_val("marker-start", nf): nms, hit = nt, True
+        if _norm_css_val("marker-end", me0) == _norm_css_val("marker-end", nf): nme, hit = nt, True
+        if not hit: return ("error", f"marker_from_mismatch: expected {nf}, found start={ms0} end={me0}", "", "")
+    elif pms is not None or pme is not None:
+        nms, nme = (_norm_mk_val(pms) if pms is not None else ms0), (_norm_mk_val(pme) if pme is not None else me0)
+        if not nms or not nme: return ("error", "invalid explicit marker-start/marker-end", "", "")
+    else:
+        if ms0.lower() == "none" and me0.lower() == "none": return ("error", "no_active_marker", "", "")
+        if not rev and _norm_css_val("marker-start", ms0) == _norm_css_val("marker-end", me0): return ("error", f"symmetric_markers: {ms0}", "", "")
+        nms, nme = me0, ms0
+    svg_nc = re.sub(r"<!--.*?-->", "", svg_t, flags=re.S)
+    for mv in (nms, nme):
+        mm = re.search(r"""url\(\s*["']?#([^"')]+)["']?\s*\)""", mv or "", re.I)
+        if mm and not re.search(rf"""<(?:[A-Za-z_][\w.-]*:)?marker\b[^>]*?(?<![\w:-])id\s*=\s*(["']){re.escape(mm.group(1).strip())}\1""", svg_nc, re.S):
+            return ("error", f"missing_marker_def: <marker id='{mm.group(1).strip()}'> not found in SVG", "", "")
+    no = ot
+    for k, nv in (("marker-start", nms), ("marker-end", nme)):
+        if mx[k] or (not ms and not mc): no = _update_attr_in_open_tag(no, k, nv)
+    if ms or mc or mx["marker-start"] or mx["marker-end"]:
+        no = _update_style_in_open_tag(_update_style_in_open_tag(no, "marker-start", nms), "marker-end", nme)
+    return ("ok", no, f"marker-start={ms0};marker-end={me0}", f"marker-start={nms};marker-end={nme}")
+
+def _parse_rect_path_d(d: str) -> Optional[tuple[float, float, float, float]]:
+    s = (d or "").strip()
+    if not s or not s.endswith(("Z", "z")) or re.search(r"[CcSsQqTtAa]", s) or len(re.findall(r"[Mm]", s)) != 1 or len(re.findall(r"[Zz]", s)) != 1: return None
+    pts = _parse_path_points(s)
+    if len(pts) < 4: return None
+    ps = []
+    for p in pts:
+        if not ps or math.hypot(p[0]-ps[-1][0], p[1]-ps[-1][1]) > 1e-4: ps.append(p)
+    if len(ps) >= 2 and math.hypot(ps[-1][0]-ps[0][0], ps[-1][1]-ps[0][1]) <= 1e-4: ps.pop()
+    if len(ps) < 4 or any(abs(ps[(k+1)%len(ps)][0]-ps[k][0]) > 1e-4 and abs(ps[(k+1)%len(ps)][1]-ps[k][1]) > 1e-4 for k in range(len(ps))): return None
+    cr = [ps[k] for k in range(len(ps)) if not ((abs(ps[k-1][0]-ps[k][0]) <= 1e-4 and abs(ps[k][0]-ps[(k+1)%len(ps)][0]) <= 1e-4) or (abs(ps[k-1][1]-ps[k][1]) <= 1e-4 and abs(ps[k][1]-ps[(k+1)%len(ps)][1]) <= 1e-4))]
+    if len(cr) != 4: return None
+    xs, ys = [c[0] for c in cr], [c[1] for c in cr]; x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    return (x0, y0, x1-x0, y1-y0) if (x1-x0 > 1e-6 and y1-y0 > 1e-6) else None
+
+def _apply_rebar_fragment(frag: str, tname: str, prm: dict[str, str]) -> tuple[str, str, str, str]:
+    tl, so, se, sf, st = tname.split(":")[-1].lower(), 0, len(frag), frag, tname.split(":")[-1].lower()
+    if tl == "g":
+        ms = list(re.finditer(r"<(?:[A-Za-z_][\w.-]*:)?(rect|path)\b[^>]*?(?:/>|>.*?</(?:[A-Za-z_][\w.-]*:)?\1>)", frag, re.S | re.I))
+        if len(ms) != 1: return ("error", f"rebar <g> must contain 1 <rect>/<path> (found {len(ms)})", "", "")
+        so, se, sf, st = ms[0].start(), ms[0].end(), ms[0].group(0), ms[0].group(1).lower()
+    if st not in ("rect", "path"): return ("error", f"rebar unsupported <{st}>", "", "")
+    mo = re.match(r"<[^>]+>", sf, re.S)
+    if not mo: return ("error", "rebar malformed tag", "", "")
+    ot = mo.group(0)
+    ax, ts = str(prm.get("axis") or "y").strip().lower(), (prm.get("ticks") or "").strip()
+    if st == "rect":
+        _ga = lambda k, d=0.0: float(m.group(2)) if (m := re.search(rf"""(?<![\w:-]){k}\s*=\s*(["'])\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:px)?\s*\1""", ot, re.I)) else d
+        x0, y0, w0, h0 = _ga("x"), _ga("y"), _ga("width", -1.0), _ga("height", -1.0)
+        if (w0 < 0 or h0 < 0) or (not ts and (w0 <= 0 or h0 <= 0)): return ("error", "rebar <rect> missing valid width/height", "", "")
+    else:
+        md = re.search(r"""(?<![\w:-])d\s*=\s*(["'])(.*?)\1""", ot, re.S | re.I)
+        rp = _parse_rect_path_d(md.group(2)) if md else None
+        if rp is None: return ("error", "rebar <path> is not a 4-corner axis-aligned rectangle", "", "")
+        x0, y0, w0, h0 = rp
+    try:
+        if ts:
+            prs = [tuple(Decimal(p.strip()) for p in tk.split(":", 1)) for tk in re.split(r"[,;\s]+", ts) if ":" in tk]
+            if len(prs) < 2 or prs[0][0] == prs[-1][0]: return ("error", f"invalid ticks={ts!r}", "", "")
+            (v0, c0), (v1, c1) = prs[0], prs[-1]; sl = (c1-c0)/(v1-v0)
+            vd, bd = Decimal(str(prm.get("value") or prm.get("new") or "").strip()), Decimal(str(prm.get("baseline") or "0").strip())
+            cb, ct = c0 + (bd-v0)*sl, c0 + (vd-v0)*sl
+            nx, ny, nw, nh = (x0, float(min(cb, ct)), w0, float(abs(ct-cb))) if ax == "y" else (float(min(cb, ct)), y0, float(abs(ct-cb)), h0)
+            av = str(vd)
+        elif "old" in prm and ("new" in prm or "value" in prm):
+            ov, nv = Decimal(str(prm["old"]).strip()), Decimal(str(prm.get("new") if "new" in prm else prm["value"]).strip())
+            if ov == 0: return ("error", "rebar old=0 requires ticks=", "", "")
+            rt = nv / ov
+            if ax == "y":
+                by = Decimal(str(prm["baseline"])) if "baseline" in prm else Decimal(str(y0 + h0 if ov >= 0 else y0))
+                nhd = abs(Decimal(str(h0))*rt); nx, ny, nw, nh = x0, float(by-nhd if nv >= 0 else by), w0, float(nhd)
+            else:
+                bx = Decimal(str(prm["baseline"])) if "baseline" in prm else Decimal(str(x0 if ov >= 0 else x0 + w0))
+                nwd = abs(Decimal(str(w0))*rt); nx, ny, nw, nh = float(bx if nv >= 0 else bx-nwd), y0, float(nwd), h0
+            av = str(nv)
+        else: return ("error", "rebar requires ticks='v0:c0,v1:c1' value=V (or old=O new=N)", "", "")
+    except (InvalidOperation, ValueError, ZeroDivisionError) as exc:
+        return ("error", f"rebar numeric error: {exc}", "", "")
+    no = _update_attr_in_open_tag(_update_attr_in_open_tag(_update_attr_in_open_tag(_update_attr_in_open_tag(ot, "x", _fmt_p(nx)), "y", _fmt_p(ny)), "width", _fmt_p(nw)), "height", _fmt_p(nh)) if st == "rect" else _update_attr_in_open_tag(ot, "d", f"M {_fmt_p(nx)} {_fmt_p(ny)} H {_fmt_p(nx+nw)} V {_fmt_p(ny+nh)} H {_fmt_p(nx)} Z")
+    if re.search(r"(?<![\w:-])data-value\s*=", no, re.I): no = _update_attr_in_open_tag(no, "data-value", av)
+    return ("ok", frag[:so] + no + sf[len(ot):] + frag[se:], f"box=({x0:.2f},{y0:.2f},{w0:.2f},{h0:.2f})", f"value={av} box=({nx:.2f},{ny:.2f},{nw:.2f},{nh:.2f})")
+
+def _shift_conn_endpoint(frag: str, ep: str, dx: float, dy: float) -> Optional[str]:
+    mo = re.match(r"<\s*([A-Za-z_][\w:.-]*)\b[^>]*>", frag, re.S)
+    if not mo: return None
+    ot, tg = mo.group(0), mo.group(1).split(":")[-1].lower()
+    if tg == "line":
+        xk, yk = ("x1", "y1") if ep == "start" else ("x2", "y2")
+        _g = lambda k: float(m.group(2)) if (m := re.search(rf"""(?<![\w:-]){k}\s*=\s*(["'])\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:px)?\s*\1""", ot)) else 0.0
+        return _update_attr_in_open_tag(_update_attr_in_open_tag(ot, xk, _fmt_p(_g(xk)+dx)), yk, _fmt_p(_g(yk)+dy)) + frag[len(ot):]
+    if tg == "polyline":
+        mp = re.search(r"""(?<![\w:-])points\s*=\s*(["'])(.*?)\1""", frag, re.S)
+        ns = list(_NUM_P_RE.finditer(mp.group(2))) if mp else []
+        if not mp or len(ns) < 4 or len(ns) % 2: return None
+        ix, iy = (0, 1) if ep == "start" else (len(ns)-2, len(ns)-1)
+        sp = [(ns[ix].start(), ns[ix].end(), _fmt_p(float(ns[ix].group(0))+dx)), (ns[iy].start(), ns[iy].end(), _fmt_p(float(ns[iy].group(0))+dy))]
+        if len(ns) >= 6:
+            ax, ay = (2, 3) if ep == "start" else (len(ns)-4, len(ns)-3)
+            if abs(float(ns[ix].group(0))-float(ns[ax].group(0))) <= 0.5: sp.append((ns[ax].start(), ns[ax].end(), _fmt_p(float(ns[ax].group(0))+dx)))
+            elif abs(float(ns[iy].group(0))-float(ns[ay].group(0))) <= 0.5: sp.append((ns[ay].start(), ns[ay].end(), _fmt_p(float(ns[ay].group(0))+dy)))
+        return frag[:mp.start(2)] + _splice_nums(mp.group(2), sp) + frag[mp.end(2):]
+    if tg == "path":
+        md = re.search(r"""(?<![\w:-])d\s*=\s*(["'])(.*?)\1""", frag, re.S)
+        if not md: return None
+        db = md.group(2)
+        if db.strip().endswith(("Z", "z")) or re.search(r"[Aa]", db) or len(re.findall(r"[Mm]", db)) > 1: return None
+        cs = list(re.finditer(r"[MmLlHhVvCcSsQqTt]", db))
+        if not cs: return None
+        if ep == "start":
+            if cs[0].group(0) != "M": return None
+            mb, me = cs[0].end(), (cs[1].start() if len(cs) >= 2 else len(db))
+            mn = list(_NUM_P_RE.finditer(db[mb:me]))
+            if len(mn) < 2 or len(mn) % 2 or (len(mn) == 2 and len(cs) >= 2 and (cs[1].group(0).islower() or (cs[1].group(0) == "H" and abs(dy) > 1e-6) or (cs[1].group(0) == "V" and abs(dx) > 1e-6))): return None
+            sp = [(mb+mn[0].start(), mb+mn[0].end(), _fmt_p(float(mn[0].group(0))+dx)), (mb+mn[1].start(), mb+mn[1].end(), _fmt_p(float(mn[1].group(0))+dy))]
+            if len(mn) == 2 and len(cs) >= 2 and cs[1].group(0) in ("C", "Q"):
+                cb, ce = cs[1].end(), (cs[2].start() if len(cs) >= 3 else len(db))
+                cn = list(_NUM_P_RE.finditer(db[cb:ce]))
+                if len(cn) >= 4: sp.extend([(cb+cn[0].start(), cb+cn[0].end(), _fmt_p(float(cn[0].group(0))+dx)), (cb+cn[1].start(), cb+cn[1].end(), _fmt_p(float(cn[1].group(0))+dy))])
+            return frag[:md.start(2)] + _splice_nums(db, sp) + frag[md.end(2):]
+        lc = cs[-1].group(0)
+        if lc in ("H", "V"):
+            pts_p = _parse_path_points(db)
+            if len(pts_p) < 2: return None
+            ex_p, ey_p = pts_p[-1]
+            rep_s = f"H {_fmt_p(ex_p+dx)}" if (lc == "H" and abs(dy) < 1e-6) else (f"V {_fmt_p(ey_p+dy)}" if (lc == "V" and abs(dx) < 1e-6) else f"L {_fmt_p(ex_p+dx)} {_fmt_p(ey_p+dy)}")
+            return frag[:md.start(2)] + db[:cs[-1].start()] + rep_s + frag[md.end(2):]
+        if lc not in ("M", "L", "C", "S", "Q", "T"): return None
+        seg, ns = db[cs[-1].end():], list(_NUM_P_RE.finditer(db[cs[-1].end():]))
+        if len(ns) < (4 if lc in ("M", "Q", "S") else (6 if lc == "C" else 2)) or len(ns) % 2: return None
+        sp = [(ns[-2].start(), ns[-2].end(), _fmt_p(float(ns[-2].group(0))+dx)), (ns[-1].start(), ns[-1].end(), _fmt_p(float(ns[-1].group(0))+dy))]
+        if lc in ("C", "S", "Q"): sp.extend([(ns[-4].start(), ns[-4].end(), _fmt_p(float(ns[-4].group(0))+dx)), (ns[-3].start(), ns[-3].end(), _fmt_p(float(ns[-3].group(0))+dy))])
+        return frag[:md.start(2)] + db[:cs[-1].end()] + _splice_nums(seg, sp) + frag[md.end(2):]
+    return None
+
+def _apply_inv_ctm_delta(ctm: list[float], dx: float, dy: float) -> Optional[tuple[float, float]]:
+    if not ctm or len(ctm) != 6: return (dx, dy)
+    a, b, c, d = float(ctm[0]), float(ctm[1]), float(ctm[2]), float(ctm[3]); det = a*d - b*c
+    return None if abs(det) < 1e-8 else ((d*dx - c*dy)/det, (-b*dx + a*dy)/det)
+
+def _bbox_perim_dist(px: float, py: float, b: list[float]) -> float:
+    return min(abs(px-b[0]), abs(b[2]-px), abs(py-b[1]), abs(b[3]-py)) if (b[0] <= px <= b[2] and b[1] <= py <= b[3]) else math.hypot(px-min(max(px, b[0]), b[2]), py-min(max(py, b[1]), b[3]))
+
+
+def apply_svg_patch(
+    svg_path: Path, ops: list[PatchOp], extra_protected_ids: Optional[list[str]] = None,
+    *, dom_raw: Optional[dict[str, Any]] = None,
+) -> PatchResult:
+    """Apply patch operations sequentially on raw SVG text, verifying byte preservation & c14n on every step."""
+    orig_text = svg_path.read_bytes().decode("utf-8", errors="replace")
+    current, protected = orig_text, set(extra_protected_ids or [])
+    for op in ops:
+        if op.op == "protect": protected.update(op.protected_ids)
     inv_before = inspect_svg(svg_path)
     text_pos_before = {t["id"]: (t["x"], t["y"]) for t in inv_before["texts"] if t["id"]}
-    connectors_before = inv_before["connectors"]
-    import xml.etree.ElementTree as ET
-    try:
-        css_classes_cur = parse_svg_css_classes(ET.fromstring(orig_text))
-    except Exception:
-        css_classes_cur = {}
+    ctm_shapes: dict[str, Any] = {}
+    ctm_conns: dict[str, Any] = {}
+    if any(op.op == "move" and str(op.params.get("reattach", "")).strip().lower() in ("1", "true", "yes", "on") for op in ops):
+        try:
+            from .dom_audit import measure_ports_and_labels
+            pl = measure_ports_and_labels(svg_path, dom_raw=dom_raw, use_chromium=False)
+            ctm_shapes, ctm_conns = pl.get("shapes") or {}, pl.get("connectors") or {}
+        except Exception:
+            pass
+    for sh in (inv_before.get("shapes") or []):
+        if sh.get("id") and sh["id"] not in ctm_shapes:
+            ctm_shapes[sh["id"]] = {"id": sh["id"], "b": [sh["x"], sh["y"], sh["x"] + sh["w"], sh["y"] + sh["h"]], "ctm": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]}
+    for cn in inv_before["connectors"]:
+        if cn.get("id") and cn["id"] not in ctm_conns:
+            ctm_conns[cn["id"]] = {"id": cn["id"], "p0": list(cn["start"]), "p1": list(cn["end"]), "ctm": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]}
+    try: css_classes_cur = parse_svg_css_classes(ET.fromstring(orig_text))
+    except Exception: css_classes_cur = {}
 
-    def _find_protected_ancestor(svg_s: str, pos_start: int, pos_end: int) -> Optional[str]:
-        for pid in sorted(protected):
-            sp = find_element_span(svg_s, pid)
-            if sp is not None and sp[0] <= pos_start and pos_end <= sp[2]:
-                return pid
-        return None
+    def _prot_anc(s: str, a: int, b: int) -> Optional[str]:
+        return next((p for p in sorted(protected) if (sp := find_element_span(s, p)) is not None and sp[0] <= a and b <= sp[2]), None)
 
-    def _find_closing_svg(svg_s: str) -> int:
-        ms = list(re.finditer(r"</svg\s*>", svg_s, flags=re.I))
-        return ms[-1].start() if ms else -1
+    applied, refused, dangling, byte_preserved = [], [], [], True
 
-    applied: list[dict[str, Any]] = []
-    refused: list[dict[str, Any]] = []
-    dangling: list[dict[str, Any]] = []
-    byte_preserved = True
+    def _ref(op_: PatchOp, rsn: str, srcs: bool = True) -> None:
+        d = {"line_no": op_.line_no, "op": op_.op, "id": op_.target_id, "reason": rsn}
+        if srcs: d["sources"] = op_.sources
+        refused.append(d)
+
+    def _splice(st_: int, pfx: str, nf: str, sfx: str) -> None:
+        nonlocal current, byte_preserved
+        nxt = pfx + nf + sfx
+        if nxt[:st_] != pfx or nxt[st_ + len(nf):] != sfx: byte_preserved = False
+        current = nxt
 
     for op in ops:
-        if op.op == "protect":
-            continue
-
-        # VE2: protected ID refusal
+        if op.op == "protect": continue
         if op.target_id in protected:
-            refused.append({
-                "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                "reason": f"protected_id: '{op.target_id}' is locked by protect rule",
-                "sources": op.sources,
-            })
-            continue
-
+            _ref(op, f"protected_id: '{op.target_id}' is locked by protect rule"); continue
         if op.op == "add":
-            p_low_map = {k.lower(): v for k, v in op.params.items()}
-            xml_frag = p_low_map.get("xml", "").strip()
-            tag_req = p_low_map.get("tag", "").strip()
+            pm = {k.lower(): v for k, v in op.params.items()}
+            xml_frag, tag_req = pm.get("xml", "").strip(), pm.get("tag", "").strip()
+            _close_svg = lambda s: (ms[-1].start() if (ms := list(re.finditer(r"</svg\s*>", s, re.I))) else -1)
             if xml_frag:
-                if op.target_id.lower() in ("svg", "root"):
-                    ins_pos = _find_closing_svg(current)
+                if op.target_id.lower() in ("svg", "root"): ins_pos = _close_svg(current)
                 else:
-                    span = find_element_span(current, op.target_id)
-                    if span is None:
-                        refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": f"parent id '{op.target_id}' not found"})
-                        continue
-                    _, _, end_i, tname = span
-                    ins_pos = current.rfind(f"</{tname}>", span[0], end_i)
+                    sp = find_element_span(current, op.target_id)
+                    if sp is None: _ref(op, f"parent id '{op.target_id}' not found", False); continue
+                    ins_pos = current.rfind(f"</{sp[3]}>", sp[0], sp[2])
             elif tag_req:
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]*", tag_req):
-                    refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": f"invalid xml tag name {tag_req!r}"})
-                    continue
+                    _ref(op, f"invalid xml tag name {tag_req!r}", False); continue
                 if find_element_span(current, op.target_id) is not None:
-                    refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": f"duplicate_id: '{op.target_id}' already exists in SVG"})
-                    continue
-                parent_id = (p_low_map.get("parent") or p_low_map.get("in") or "svg").strip()
-                if parent_id in protected:
-                    refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": f"protected_id: parent '{parent_id}' is locked by protect rule", "sources": op.sources})
-                    continue
-                if parent_id.lower() in ("svg", "root"):
-                    ins_pos = _find_closing_svg(current)
+                    _ref(op, f"duplicate_id: '{op.target_id}' already exists in SVG", False); continue
+                pid = (pm.get("parent") or pm.get("in") or "svg").strip()
+                if pid in protected: _ref(op, f"protected_id: parent '{pid}' is locked by protect rule"); continue
+                if pid.lower() in ("svg", "root"): ins_pos = _close_svg(current)
                 else:
-                    span = find_element_span(current, parent_id)
-                    if span is None:
-                        refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": f"parent id '{parent_id}' not found"})
-                        continue
-                    _, _, end_i, tname = span
-                    ins_pos = current.rfind(f"</{tname}>", span[0], end_i)
-                meta_keys = {"id", "tag", "text", "xml", "parent", "in", "reason", "why"}
-                q_esc = {'"': "&quot;"}
-                attrs = [f'id="{escape(op.target_id, q_esc)}"']
-                present_attrs: set[str] = set()
+                    sp = find_element_span(current, pid)
+                    if sp is None: _ref(op, f"parent id '{pid}' not found", False); continue
+                    ins_pos = current.rfind(f"</{sp[3]}>", sp[0], sp[2])
+                mk = {"id", "tag", "text", "xml", "parent", "in", "reason", "why"}
+                qe = {'"': "&quot;"}
+                attrs = [f'id="{escape(op.target_id, qe)}"']
+                pa: set[str] = set()
                 for ak, av in op.params.items():
-                    if ak.lower() in meta_keys:
-                        continue
-                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]*", ak):
-                        continue
-                    attrs.append(f'{ak}="{escape(av, q_esc)}"')
-                    present_attrs.add(ak.lower())
+                    if ak.lower() not in mk and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]*", ak):
+                        attrs.append(f'{ak}="{escape(av, qe)}"'); pa.add(ak.lower())
                 if tag_req.lower() == "text":
-                    st_low = (p_low_map.get("style") or "").lower()
-                    if "font-family" not in present_attrs and not re.search(r"font-family\s*:", st_low):
-                        attrs.append('font-family="Arial"')
-                    if "font-size" not in present_attrs and not re.search(r"font-size\s*:", st_low):
-                        attrs.append('font-size="12"')
-                    if "fill" not in present_attrs and not re.search(r"(?<![\w-])fill\s*:", st_low):
-                        attrs.append('fill="#111827"')
-                body_txt = p_low_map.get("text", "")
-                if tag_req.lower() == "text" or body_txt:
-                    xml_frag = f'<{tag_req} {" ".join(attrs)}>{escape(body_txt)}</{tag_req}>'
-                else:
-                    xml_frag = f'<{tag_req} {" ".join(attrs)}/>'
-            else:
-                refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": "add requires xml= or tag=..."})
-                continue
-
-            if ins_pos < 0:
-                refused.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "reason": "closing tag not found"})
-                continue
-            prot_anc = _find_protected_ancestor(current, ins_pos, ins_pos)
-            if prot_anc is not None:
-                refused.append({
-                    "line_no": op.line_no, "op": "add", "id": op.target_id,
-                    "reason": f"protected_id: insertion falls inside protected ancestor '{prot_anc}'",
-                    "sources": op.sources,
-                })
-                continue
-            prefix, suffix = current[:ins_pos], current[ins_pos:]
-            inserted = f"\n  {xml_frag}\n"
-            nxt = prefix + inserted + suffix
-            if nxt[: len(prefix)] != prefix or nxt[len(prefix) + len(inserted) :] != suffix:
-                byte_preserved = False
-            current = nxt
-            applied.append({
-                "line_no": op.line_no, "op": "add", "id": op.target_id,
-                "before": "", "after": xml_frag,
-                "reason": p_low_map.get("reason", ""), "sources": op.sources,
-            })
+                    sl = (pm.get("style") or "").lower()
+                    for dk, dp, dv in (("font-family", r"font-family\s*:", "Arial"), ("font-size", r"font-size\s*:", "12"), ("fill", r"(?<![\w-])fill\s*:", "#111827")):
+                        if dk not in pa and not re.search(dp, sl): attrs.append(f'{dk}="{dv}"')
+                bt = pm.get("text", "")
+                xml_frag = f'<{tag_req} {" ".join(attrs)}>{escape(bt)}</{tag_req}>' if (tag_req.lower() == "text" or bt) else f'<{tag_req} {" ".join(attrs)}/>'
+            else: _ref(op, "add requires xml= or tag=...", False); continue
+            if ins_pos < 0: _ref(op, "closing tag not found", False); continue
+            pa_id = _prot_anc(current, ins_pos, ins_pos)
+            if pa_id is not None: _ref(op, f"protected_id: insertion falls inside protected ancestor '{pa_id}'"); continue
+            _splice(ins_pos, current[:ins_pos], f"\n  {xml_frag}\n", current[ins_pos:])
+            applied.append({"line_no": op.line_no, "op": "add", "id": op.target_id, "before": "", "after": xml_frag, "reason": pm.get("reason", ""), "sources": op.sources})
             continue
 
         span = find_element_span(current, op.target_id)
-        if span is None:
-            refused.append({
-                "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                "reason": f"element id '{op.target_id}' not found in SVG",
-                "sources": op.sources,
-            })
-            continue
-
+        if span is None: _ref(op, f"element id '{op.target_id}' not found in SVG"); continue
         start, open_end, end, _tname = span
-        prot_anc = _find_protected_ancestor(current, start, end)
-        if prot_anc is not None:
-            refused.append({
-                "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                "reason": f"protected_id: '{op.target_id}' is inside protected ancestor '{prot_anc}'",
-                "sources": op.sources,
-            })
-            continue
+        pa_id = _prot_anc(current, start, end)
+        if pa_id is not None: _ref(op, f"protected_id: '{op.target_id}' is inside protected ancestor '{pa_id}'"); continue
 
-        # Single-text <g> unwrap (e.g. Matplotlib <g id="text_1"><text>...</text></g> or composite <g> with sibling shapes):
-        # narrow target span to the sole inner <text> BEFORE prot_desc check so protected sibling shapes stay untouched!
         if op.op == "set" and _tname.split(":")[-1].lower() == "g":
-            raw_g = current[start:end]
-            inner_texts = _find_inner_text_spans(raw_g)
-            if len(inner_texts) == 0:
-                refused.append({
-                    "line_no": op.line_no, "op": "set", "id": op.target_id,
-                    "reason": f"no_text_in_group: <g id='{op.target_id}'> contains no editable <text> element",
-                    "sources": op.sources,
-                })
-                continue
-            if len(inner_texts) > 1:
-                refused.append({
-                    "line_no": op.line_no, "op": "set", "id": op.target_id,
-                    "reason": (
-                        f"ambiguous_multi_text_group: <g id='{op.target_id}'> contains {len(inner_texts)} "
-                        "<text> elements; target a specific <text> id"
-                    ),
-                    "sources": op.sources,
-                })
-                continue
-            ts_rel, te_rel = inner_texts[0]
-            inner_start = start + ts_rel
-            inner_end = start + te_rel
-            inner_open_gt = current.find(">", inner_start, inner_end)
-            start = inner_start
-            end = inner_end
-            open_end = (inner_open_gt + 1) if inner_open_gt >= 0 else inner_start
-            inner_prot = _find_protected_ancestor(current, start, end)
-            if inner_prot is not None:
-                refused.append({
-                    "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                    "reason": f"protected_id: '{op.target_id}' targets protected text/ancestor '{inner_prot}'",
-                    "sources": op.sources,
-                })
-                continue
-            m_inner_id = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', current[start:open_end])
-            if m_inner_id and m_inner_id.group(1) in protected:
-                refused.append({
-                    "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                    "reason": f"protected_id: '{op.target_id}' inner <text id='{m_inner_id.group(1)}'> is protected",
-                    "sources": op.sources,
-                })
-                continue
+            its = _find_inner_text_spans(current[start:end])
+            if not its: _ref(op, f"no_text_in_group: <g id='{op.target_id}'> contains no editable <text> element"); continue
+            if len(its) > 1: _ref(op, f"ambiguous_multi_text_group: <g id='{op.target_id}'> contains {len(its)} <text> elements; target a specific <text> id"); continue
+            start, end = start + its[0][0], start + its[0][1]
+            igt = current.find(">", start, end); open_end = (igt + 1) if igt >= 0 else start
+            ip = _prot_anc(current, start, end)
+            if ip is not None: _ref(op, f"protected_id: '{op.target_id}' targets protected text/ancestor '{ip}'"); continue
+            mi = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', current[start:open_end])
+            if mi and mi.group(1) in protected: _ref(op, f"protected_id: '{op.target_id}' inner <text id='{mi.group(1)}'> is protected"); continue
 
-        prefix = current[:start]
-        frag = current[start:end]
-        suffix = current[end:]
-
-        if op.op in ("set", "move", "remove") and protected:
-            prot_desc = None
-            rest_inner = current[open_end:end]
-            for pid in sorted(protected):
-                if pid != op.target_id and find_element_span(rest_inner, pid) is not None:
-                    prot_desc = pid
-                    break
-            if prot_desc is not None:
-                refused.append({
-                    "line_no": op.line_no, "op": op.op, "id": op.target_id,
-                    "reason": f"protected_id: '{op.target_id}' contains protected descendant '{prot_desc}'",
-                    "sources": op.sources,
-                })
-                continue
+        prefix, frag, suffix = current[:start], current[start:end], current[end:]
+        if op.op in ("set", "move", "remove", "swap-marker", "rebar") and protected:
+            ri = current[open_end:end]
+            pd = next((p for p in sorted(protected) if p != op.target_id and find_element_span(ri, p) is not None), None)
+            if pd is not None: _ref(op, f"protected_id: '{op.target_id}' contains protected descendant '{pd}'"); continue
 
         if op.op == "set":
-            old_req = op.params.get("old")
-            new_val = op.params.get("new")
-            if old_req is None or new_val is None:
-                refused.append({"line_no": op.line_no, "op": "set", "id": op.target_id, "reason": "set requires old= and new="})
-                continue
-            cur_txt = _visible_text_of_fragment(frag)
-            if cur_txt != old_req.strip():
-                refused.append({
-                    "line_no": op.line_no, "op": "set", "id": op.target_id,
-                    "reason": f"old_mismatch: expected {old_req!r}, found {cur_txt!r}",
-                    "sources": op.sources,
-                })
-                continue
-            new_frag = _replace_text_in_element_fragment(frag, new_val)
-            # Check strict byte preservation outside [start:end]
-            nxt = prefix + new_frag + suffix
-            if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
-                byte_preserved = False
-            current = nxt
-            applied.append({
-                "line_no": op.line_no, "op": "set", "id": op.target_id,
-                "before": cur_txt, "after": new_val,
-                "reason": op.params.get("reason", ""), "sources": op.sources,
-            })
-
+            oreq, nval = op.params.get("old"), op.params.get("new")
+            if oreq is None or nval is None: _ref(op, "set requires old= and new=", False); continue
+            ct = _visible_text_of_fragment(frag)
+            if ct != oreq.strip(): _ref(op, f"old_mismatch: expected {oreq!r}, found {ct!r}"); continue
+            _splice(start, prefix, _replace_text_in_element_fragment(frag, nval), suffix)
+            applied.append({"line_no": op.line_no, "op": "set", "id": op.target_id, "before": ct, "after": nval, "reason": op.params.get("reason", ""), "sources": op.sources})
         elif op.op == "style":
-            prop = op.params.get("prop") or op.params.get("attr") or ""
-            val = op.params.get("value") or op.params.get("new") or ""
-            pairs: list[tuple[str, str]] = []
-            if prop and val:
-                pairs.append((prop, val))
-            else:
-                for k, v in op.params.items():
-                    if k not in ("prop", "attr", "value", "new", "reason", "why", "old") and v:
-                        pairs.append((k, v))
-            if not pairs:
-                refused.append({"line_no": op.line_no, "op": "style", "id": op.target_id, "reason": "style requires prop= and value= (or fill=#HEX / font-weight=bold)"})
-                continue
-            open_tag = current[start:open_end]
-            rest_frag = current[open_end:end]
-            # Capture original style/attr values cleanly for audit trail (entity-safe CSS split)
-            before_vals: list[str] = []
-            m_st0 = re.search(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", open_tag, flags=re.S | re.I)
-            st_str0 = m_st0.group(2) if m_st0 else ""
-            st_map0 = {}
-            for _p0 in _split_css_decls(st_str0):
-                if ":" in _p0:
-                    _k0, _v0 = _p0.split(":", 1)
-                    st_map0[_k0.strip().lower()] = _v0.strip()
-            for p_k, _ in pairs:
-                pk_l0 = p_k.strip().lower()
-                m_at = re.search(rf"""(?<![\w:-]){re.escape(p_k)}\s*=\s*(["'])(.*?)\1""", open_tag, flags=re.S | re.I)
-                if pk_l0 in st_map0:
-                    before_vals.append(f"{p_k}:{st_map0[pk_l0]}")
-                elif m_at:
-                    before_vals.append(f"{p_k}:{m_at.group(2).strip()}")
-                else:
-                    before_vals.append(f"{p_k}:(inherited)")
-            new_rest, has_shapes_g, updated_shape_g = _propagate_style_in_descendants(
-                rest_frag, _tname, pairs, protected, css_classes=css_classes_cur,
-            )
-            new_open = open_tag
-            for p_k, p_v in pairs:
-                pk_l1 = p_k.strip().lower()
-                # Avoid setting fill/stroke on a composite <g> when shape children were already updated directly
-                # (so unstyled <text> children never inherit the light box fill color!).
-                if _tname.lower() == "g" and has_shapes_g and updated_shape_g and pk_l1 in _SHAPE_PROPS:
-                    has_g_explicit = (pk_l1 in st_map0) or bool(
-                        re.search(rf"""(?<![\w:-]){re.escape(pk_l1)}\s*=""", new_open, flags=re.I)
-                    )
-                    if not has_g_explicit:
-                        continue
-                new_open = _update_style_in_open_tag(new_open, p_k, p_v)
-            new_frag = new_open + new_rest
-            nxt = prefix + new_frag + suffix
-            if nxt[:start] != prefix or nxt[start + len(new_frag) :] != suffix:
-                byte_preserved = False
-            current = nxt
-            applied.append({
-                "line_no": op.line_no, "op": "style", "id": op.target_id,
-                "before": "; ".join(before_vals),
-                "after": "; ".join(f"{pk}:{pv}" for pk, pv in pairs),
-                "reason": op.params.get("reason") or op.params.get("why", ""), "sources": op.sources,
-            })
-
+            pr, vl = op.params.get("prop") or op.params.get("attr") or "", op.params.get("value") or op.params.get("new") or ""
+            pairs = [(pr, vl)] if (pr and vl) else [(k, v) for k, v in op.params.items() if k not in ("prop", "attr", "value", "new", "reason", "why", "old") and v]
+            if not pairs: _ref(op, "style requires prop= and value= (or fill=#HEX / font-weight=bold)", False); continue
+            ot, rf = current[start:open_end], current[open_end:end]
+            ms0 = _ST_A_RE.search(ot)
+            sm0 = {d.split(":", 1)[0].strip().lower(): d.split(":", 1)[1].strip() for d in _split_css_decls(ms0.group(2) if ms0 else "") if ":" in d}
+            bvals = []
+            for pk, _ in pairs:
+                ma = re.search(rf"""(?<![\w:-]){re.escape(pk)}\s*=\s*(["'])(.*?)\1""", ot, re.S | re.I)
+                bvals.append(f"{pk}:{sm0[pk.strip().lower()]}" if pk.strip().lower() in sm0 else (f"{pk}:{ma.group(2).strip()}" if ma else f"{pk}:(inherited)"))
+            nr, hsh, ush = _propagate_style_in_descendants(rf, _tname, pairs, protected, css_classes=css_classes_cur)
+            no = ot
+            for pk, pv in pairs:
+                pl1 = pk.strip().lower()
+                if _tname.lower() == "g" and hsh and ush and pl1 in _SHAPE_PROPS and pl1 not in sm0 and not re.search(rf"""(?<![\w:-]){re.escape(pl1)}\s*=""", no, re.I):
+                    continue
+                no = _update_style_in_open_tag(no, pk, pv)
+            _splice(start, prefix, no + nr, suffix)
+            applied.append({"line_no": op.line_no, "op": "style", "id": op.target_id, "before": "; ".join(bvals), "after": "; ".join(f"{pk}:{pv}" for pk, pv in pairs), "reason": op.params.get("reason") or op.params.get("why", ""), "sources": op.sources})
         elif op.op == "attr":
-            name = op.params.get("name") or op.params.get("attr") or ""
-            val = op.params.get("value") if "value" in op.params else (op.params.get("new") or "")
-            attr_pairs: list[tuple[str, str]] = []
-            if name:
-                attr_pairs.append((name, val))
-            else:
-                for k_a, v_a in op.params.items():
-                    if k_a not in ("name", "attr", "value", "new", "reason", "why", "old"):
-                        attr_pairs.append((k_a, v_a))
-            if not attr_pairs:
-                refused.append({"line_no": op.line_no, "op": "attr", "id": op.target_id, "reason": "attr requires name= and value= (or k=v shorthand)"})
-                continue
-            open_tag = current[start:open_end]
-            rest_frag = current[open_end:end]
-            new_open = open_tag
-            for ak, av in attr_pairs:
-                new_open = _update_attr_in_open_tag(new_open, ak, av)
-            new_frag = new_open + rest_frag
-            current = prefix + new_frag + suffix
-            applied.append({
-                "line_no": op.line_no, "op": "attr", "id": op.target_id,
-                "before": "; ".join(f"{ak} (original)" for ak, _ in attr_pairs),
-                "after": "; ".join(f"{ak}={av}" for ak, av in attr_pairs),
-                "reason": op.params.get("reason", ""), "sources": op.sources,
-            })
-
+            nm = op.params.get("name") or op.params.get("attr") or ""
+            vl = op.params.get("value") if "value" in op.params else (op.params.get("new") or "")
+            ap = [(nm, vl)] if nm else [(k, v) for k, v in op.params.items() if k not in ("name", "attr", "value", "new", "reason", "why", "old")]
+            if not ap: _ref(op, "attr requires name= and value= (or k=v shorthand)", False); continue
+            no = current[start:open_end]
+            for ak, av in ap: no = _update_attr_in_open_tag(no, ak, av)
+            current = prefix + no + current[open_end:end] + suffix
+            applied.append({"line_no": op.line_no, "op": "attr", "id": op.target_id, "before": "; ".join(f"{ak} (original)" for ak, _ in ap), "after": "; ".join(f"{ak}={av}" for ak, av in ap), "reason": op.params.get("reason", ""), "sources": op.sources})
         elif op.op == "move":
-            dx = float(op.params.get("dx", "0"))
-            dy = float(op.params.get("dy", "0"))
-            new_frag = _shift_xy_in_fragment(frag, dx, dy)
-            current = prefix + new_frag + suffix
-            applied.append({
-                "line_no": op.line_no, "op": "move", "id": op.target_id,
-                "before": str(text_pos_before.get(op.target_id, "")),
-                "after": f"dx={dx}, dy={dy}",
-                "reason": op.params.get("reason", ""), "sources": op.sources,
-            })
-            # Check for connectors originally terminating near this moved element
-            if op.target_id in text_pos_before and (abs(dx) > 1.0 or abs(dy) > 1.0):
-                ox, oy = text_pos_before[op.target_id]
-                nx, ny = ox + dx, oy + dy
-                for conn in connectors_before:
-                    for ep_name in ("start", "end"):
-                        ex, ey = conn[ep_name]
-                        d_old = math.hypot(ex - ox, ey - oy)
-                        d_new = math.hypot(ex - nx, ey - ny)
-                        if d_old <= 45.0 and d_new > d_old + 8.0:
-                            dangling.append({
-                                "moved_id": op.target_id,
-                                "connector_id": conn["id"],
-                                "endpoint": ep_name,
-                                "dist_before": round(d_old, 1),
-                                "dist_after": round(d_new, 1),
-                            })
-
+            dx, dy = float(op.params.get("dx", "0")), float(op.params.get("dy", "0"))
+            did_xy = _tname.split(":")[-1].lower() != "g" and bool(re.search(r'\b[xy]="[-+]?[0-9.]+"', frag)) and not bool(re.search(r"<\s*(?:[A-Za-z0-9_-]+:)?(?:circle|ellipse|path|polygon|polyline|line)\b", frag, re.I))
+            nf = _shift_xy_in_fragment(frag, dx, dy); current = prefix + nf + suffix
+            reattach = str(op.params.get("reattach", "")).strip().lower() in ("1", "true", "yes", "on")
+            sh_i = ctm_shapes.get(op.target_id)
+            mc_u = (sh_i.get("ctm") if did_xy else sh_i.get("pctm")) if isinstance(sh_i, dict) else None
+            re_ids = []
+            rdx, rdy = (mc_u[0]*dx + mc_u[2]*dy, mc_u[1]*dx + mc_u[3]*dy) if (mc_u and len(mc_u) == 6) else (dx, dy)
+            ob = list(ctm_shapes[op.target_id]["b"]) if op.target_id in ctm_shapes else ([text_pos_before[op.target_id][0], text_pos_before[op.target_id][1], text_pos_before[op.target_id][0], text_pos_before[op.target_id][1]] if op.target_id in text_pos_before else None)
+            if op.target_id in ctm_shapes:
+                b0 = ctm_shapes[op.target_id]["b"]; ctm_shapes[op.target_id]["b"] = [b0[0]+rdx, b0[1]+rdy, b0[2]+rdx, b0[3]+rdy]
+            if op.target_id in text_pos_before:
+                ox0, oy0 = text_pos_before[op.target_id]; text_pos_before[op.target_id] = (ox0+rdx, oy0+rdy)
+            if ob is not None and math.hypot(rdx, rdy) >= 0.5:
+                me = start + len(nf)
+                nest = {cid for cid in ctm_conns if cid != op.target_id and (spc := find_element_span(current, cid)) is not None and start <= spc[0] and spc[2] <= me} if _tname.lower() == "g" else set()
+                rth = 14.0 if (ob[2]-ob[0] > 1.0 or ob[3]-ob[1] > 1.0) else 24.0
+                for cid, cn in list(ctm_conns.items()):
+                    if cid == op.target_id or cid in nest: continue
+                    for epn, pk in (("start", "p0"), ("end", "p1")):
+                        ex, ey = cn[pk][0], cn[pk][1]
+                        do, dn = _bbox_perim_dist(ex, ey, ob), _bbox_perim_dist(ex, ey, [ob[0]+rdx, ob[1]+rdy, ob[2]+rdx, ob[3]+rdy])
+                        if reattach and do <= rth:
+                            if cid in protected: continue
+                            csp = find_element_span(current, cid)
+                            if csp is None or _prot_anc(current, csp[0], csp[2]) is not None: continue
+                            ld = _apply_inv_ctm_delta(cn.get("ctm") or [1, 0, 0, 1, 0, 0], rdx, rdy)
+                            ncf = _shift_conn_endpoint(current[csp[0]:csp[2]], epn, ld[0], ld[1]) if ld else None
+                            if ncf is not None:
+                                current = current[:csp[0]] + ncf + current[csp[2]:]; cn[pk] = [ex+rdx, ey+rdy]; re_ids.append(f"{cid}.{epn}")
+                        elif (not reattach) and do <= 45.0 and dn > do + 8.0:
+                            dangling.append({"moved_id": op.target_id, "connector_id": cid, "endpoint": epn, "dist_before": round(do, 1), "dist_after": round(dn, 1)})
+            applied.append({"line_no": op.line_no, "op": "move", "id": op.target_id, "before": str(ob or ""), "after": f"dx={dx}, dy={dy}" + (f" reattached={re_ids}" if re_ids else ""), "reason": op.params.get("reason", ""), "sources": op.sources})
+        elif op.op == "swap-marker":
+            st_s, res_ot, bd, ad = _swap_marker_open_tag(current[start:open_end], current, css_classes_cur, op.params)
+            if st_s != "ok": _ref(op, res_ot); continue
+            _splice(start, prefix, res_ot + current[open_end:end], suffix)
+            applied.append({"line_no": op.line_no, "op": "swap-marker", "id": op.target_id, "before": bd, "after": ad, "reason": op.params.get("reason", ""), "sources": op.sources})
+        elif op.op == "rebar":
+            st_r, nf, br, ar = _apply_rebar_fragment(frag, _tname, op.params)
+            if st_r != "ok": _ref(op, nf); continue
+            _splice(start, prefix, nf, suffix)
+            applied.append({"line_no": op.line_no, "op": "rebar", "id": op.target_id, "before": br, "after": ar, "reason": op.params.get("reason", ""), "sources": op.sources})
         elif op.op == "remove":
             if "old" in op.params:
-                cur_txt = _visible_text_of_fragment(frag)
-                if cur_txt != op.params["old"].strip():
-                    refused.append({
-                        "line_no": op.line_no, "op": "remove", "id": op.target_id,
-                        "reason": f"old_mismatch: expected {op.params['old']!r}, found {cur_txt!r}",
-                    })
-                    continue
+                ct = _visible_text_of_fragment(frag)
+                if ct != op.params["old"].strip(): _ref(op, f"old_mismatch: expected {op.params['old']!r}, found {ct!r}", False); continue
             current = prefix + suffix
-            applied.append({
-                "line_no": op.line_no, "op": "remove", "id": op.target_id,
-                "before": _visible_text_of_fragment(frag)[:80], "after": "(removed)",
-                "reason": op.params.get("reason", ""), "sources": op.sources,
-            })
+            applied.append({"line_no": op.line_no, "op": "remove", "id": op.target_id, "before": _visible_text_of_fragment(frag)[:80], "after": "(removed)", "reason": op.params.get("reason", ""), "sources": op.sources})
 
-    # Verify EVERY protected ID fragment in `current` is byte-identical to `orig_text` (VE2)
-    prot_violations: list[str] = []
-    for pid in sorted(protected):
-        sp_o = find_element_span(orig_text, pid)
-        sp_p = find_element_span(current, pid)
-        if sp_o is None:
-            continue
-        if sp_p is None or orig_text[sp_o[0] : sp_o[2]] != current[sp_p[0] : sp_p[2]]:
-            prot_violations.append(pid)
-
+    pviol = [p for p in sorted(protected) if (so := find_element_span(orig_text, p)) is not None and ((sp := find_element_span(current, p)) is None or orig_text[so[0]:so[2]] != current[sp[0]:sp[2]])]
+    ve2b_chk, c14n_hashes = audit_protected_c14n(orig_text, current, sorted(protected))
     checks = [
-        {
-            "id": "VE1", "target": "only intended element spans changed; outside bytes identical",
-            "method": "span_byte_preservation", "expected": "untouched bytes identical, 0 refused ops",
-            "observed": f"applied={len(applied)} refused={len(refused)} byte_preserved={byte_preserved}",
-            "verdict": "pass" if (byte_preserved and len(refused) == 0 and len(applied) > 0) else "fail",
-        },
-        {
-            "id": "VE2", "target": "protected element IDs byte-identical to original",
-            "method": "span_byte_comparison", "expected": "0 protected IDs modified",
-            "observed": f"{len(protected)} protected ID(s) byte-identical" if not prot_violations else f"modified={prot_violations}",
-            "verdict": "pass" if not prot_violations else "fail",
-        },
-        {
-            "id": "VE3", "target": "original SVG file kept untouched",
-            "method": "file_preservation_check", "expected": "original unchanged",
-            "observed": str(svg_path),
-            "verdict": "pass",
-        },
-        {
-            "id": "VE4", "target": "edit record lists before, after, reason and sources",
-            "method": "edit_record_audit", "expected": "complete edit log",
-            "observed": f"{len(applied)} applied, {len(dangling)} dangling connectors",
-            "verdict": "warn" if dangling else ("pass" if applied else "fail"),
-        },
+        {"id": "VE1", "target": "only intended element spans changed; outside bytes identical", "method": "span_byte_preservation", "expected": "untouched bytes identical, 0 refused ops", "observed": f"applied={len(applied)} refused={len(refused)} byte_preserved={byte_preserved}", "verdict": "pass" if (byte_preserved and not refused and applied) else "fail"},
+        {"id": "VE2", "target": "protected element IDs byte-identical to original", "method": "span_byte_comparison", "expected": "0 protected IDs modified", "observed": f"{len(protected)} protected ID(s) byte-identical" if not pviol else f"modified={pviol}", "verdict": "pass" if not pviol else "fail"},
+        ve2b_chk,
+        {"id": "VE3", "target": "original SVG file kept untouched", "method": "file_preservation_check", "expected": "original unchanged", "observed": str(svg_path), "verdict": "pass"},
+        {"id": "VE4", "target": "edit record lists before, after, reason and sources", "method": "edit_record_audit", "expected": "complete edit log", "observed": f"{len(applied)} applied, {len(dangling)} dangling connectors", "verdict": "warn" if dangling else ("pass" if applied else "fail")},
     ]
-
     return PatchResult(
-        ok=(byte_preserved and not prot_violations and len(refused) == 0),
-        patched_svg_text=current,
-        applied=applied,
-        refused=refused,
-        protected_ids=sorted(protected),
-        dangling_connectors=dangling,
-        untouched_bytes_identical=byte_preserved,
-        compliance_checks=checks,
+        ok=(byte_preserved and not pviol and ve2b_chk.get("verdict") == "pass" and not refused),
+        patched_svg_text=current, applied=applied, refused=refused, protected_ids=sorted(protected),
+        dangling_connectors=dangling, untouched_bytes_identical=byte_preserved,
+        compliance_checks=checks, protected_c14n_hashes=c14n_hashes,
     )
 
 
@@ -1127,512 +1030,258 @@ def _norm_css_val(prop: str, val: str) -> str:
 
 
 def _read_effective_svg_prop(
-    el: Any,
-    prop: str,
-    *,
-    css_classes: Optional[dict[str, dict[str, str]]] = None,
-    parent_map: Optional[dict[Any, Any]] = None,
-    protected_ids: Optional[set[str]] = None,
+    el: Any, prop: str, *, css_classes: Optional[dict[str, dict[str, str]]] = None,
+    parent_map: Optional[dict[Any, Any]] = None, protected_ids: Optional[set[str]] = None,
 ) -> str:
     """Read an element's effective CSS style or SVG attribute (inline last-wins > CSS classes > XML attr > inherit)."""
-    p_low = prop.strip().lower()
-    cmap = css_classes or {}
-    prot = protected_ids or set()
+    pl, cmap, prot = prop.strip().lower(), css_classes or {}, protected_ids or set()
+    _lt = lambda n: (t.split("}", 1)[-1].lower() if "}" in (t := str(getattr(n, "tag", ""))) else t.lower())
 
-    def _ltag(node: Any) -> str:
-        t = getattr(node, "tag", "")
-        return t.split("}", 1)[-1].lower() if "}" in t else str(t).lower()
+    def _fn(n: Any) -> str:
+        st = n.attrib.get("style", "")
+        if st:
+            f = ""
+            for p in _split_css_decls(st):
+                if ":" in p and p.split(":", 1)[0].strip().lower() == pl:
+                    f = re.sub(r"\s*!important\s*$", "", p.split(":", 1)[1].strip(), flags=re.I)
+            if f: return f
+        cl = n.attrib.get("class", "")
+        if cl and cmap:
+            f = ""
+            for cn in cl.split():
+                if cn in cmap and pl in cmap[cn]: f = cmap[cn][pl].strip()
+            if f: return f
+        return next((av.strip() for ak, av in n.attrib.items() if ak.lower() == pl), "")
 
-    def _from_node(node: Any) -> str:
-        st_raw = node.attrib.get("style", "")
-        if st_raw:
-            found_st = ""
-            for part in _split_css_decls(st_raw):
-                if ":" in part:
-                    k, v = part.split(":", 1)
-                    if k.strip().lower() == p_low:
-                        found_st = re.sub(r"\s*!important\s*$", "", v.strip(), flags=re.I)
-            if found_st:
-                return found_st
-        cls_raw = node.attrib.get("class", "")
-        if cls_raw and cmap:
-            found_cls = ""
-            for cname in cls_raw.split():
-                if cname in cmap and p_low in cmap[cname]:
-                    found_cls = cmap[cname][p_low].strip()
-            if found_cls:
-                return found_cls
-        for ak, av in node.attrib.items():
-            if ak.lower() == p_low:
-                return av.strip()
-        return ""
-
-    def _walk_ancestors(node: Any) -> str:
-        if not parent_map:
-            return ""
-        cur = parent_map.get(node)
+    def _wa(n: Any) -> str:
+        cur = parent_map.get(n) if parent_map else None
         while cur is not None:
-            av = _from_node(cur)
-            if av:
-                return av
+            if (av := _fn(cur)): return av
             cur = parent_map.get(cur)
         return ""
 
-    tag = _ltag(el)
-    if tag == "text":
+    tg = _lt(el)
+    if tg == "text":
         for ch in list(el):
-            if _ltag(ch) == "tspan":
-                cv = _from_node(ch)
-                if cv:
-                    return cv
-        pv = _from_node(el)
-        return pv if pv else _walk_ancestors(el)
-
-    if tag == "g":
-        g_val = _from_node(el)
-        prot_sub: set[int] = set()
-        if prot:
+            if _lt(ch) == "tspan" and (cv := _fn(ch)): return cv
+        return _fn(el) or _wa(el)
+    if tg == "g":
+        gv = _fn(el)
+        ps = {id(sd) for d in el.iter() if prot and d is not el and d.attrib.get("id", "") in prot for sd in d.iter()}
+        hsh = any(d is not el and id(d) not in ps and _lt(d) in _PROPAGATE_SHAPE_TAGS for d in el.iter())
+        ct = ({"g"} | _PROPAGATE_TEXT_ONLY_TAGS) if pl in _TEXT_ONLY_PROPS else (({"g"} | _PROPAGATE_SHAPE_TAGS) if (hsh and pl in _SHAPE_PROPS) else _PROPAGATE_G_TAGS)
+        if gv:
+            ng = _norm_css_val(pl, gv)
             for d in el.iter():
-                if d is not el and d.attrib.get("id", "") in prot:
-                    for sd in d.iter():
-                        prot_sub.add(id(sd))
-        has_shapes = any(
-            d is not el and id(d) not in prot_sub and _ltag(d) in _PROPAGATE_SHAPE_TAGS
-            for d in el.iter()
-        )
-        if p_low in _TEXT_ONLY_PROPS:
-            check_tags = {"g"} | _PROPAGATE_TEXT_ONLY_TAGS
-        elif has_shapes and p_low in _SHAPE_PROPS:
-            check_tags = {"g"} | _PROPAGATE_SHAPE_TAGS
-        else:
-            check_tags = _PROPAGATE_G_TAGS
-        if g_val:
-            norm_g = _norm_css_val(p_low, g_val)
-            for d in el.iter():
-                if d is el or id(d) in prot_sub:
-                    continue
-                if _ltag(d) not in check_tags:
-                    continue
-                dv = _from_node(d)
-                if dv and dv.lower() != "none" and _norm_css_val(p_low, dv) != norm_g:
+                if d is not el and id(d) not in ps and _lt(d) in ct and (dv := _fn(d)) and dv.lower() != "none" and _norm_css_val(pl, dv) != ng:
                     return dv
-            return g_val
-        first_dv = ""
+            return gv
+        fdv = ""
         for d in el.iter():
-            if d is el or id(d) in prot_sub:
-                continue
-            if _ltag(d) not in check_tags:
-                continue
-            dv = _from_node(d)
-            if dv and dv.lower() != "none":
-                if not first_dv:
-                    first_dv = dv
-                elif _norm_css_val(p_low, dv) != _norm_css_val(p_low, first_dv):
-                    return dv
-        if first_dv:
-            return first_dv
-        return _walk_ancestors(el)
-
-    pv = _from_node(el)
-    return pv if pv else _walk_ancestors(el)
+            if d is not el and id(d) not in ps and _lt(d) in ct and (dv := _fn(d)) and dv.lower() != "none":
+                if not fdv: fdv = dv
+                elif _norm_css_val(pl, dv) != _norm_css_val(pl, fdv): return dv
+        return fdv or _wa(el)
+    return _fn(el) or _wa(el)
 
 
 def _infer_workorder_edit_op(
-    item: dict[str, Any],
-    prop: str,
-    new_v: Any,
-    target_el: Optional[Any] = None,
-    css_classes: Optional[dict[str, dict[str, str]]] = None,
+    item: dict[str, Any], prop: str, new_v: Any,
+    target_el: Optional[Any] = None, css_classes: Optional[dict[str, dict[str, str]]] = None,
 ) -> tuple[str, str]:
-    """Infer operation for property-only required_edits items omitting explicit op/action (D39)."""
-    prop_l = prop.strip().lower()
-    if prop_l in ("text", "label", "content", "inner_text", "textcontent"):
-        return "set_text", "text"
-    if prop_l:
-        return "set_style", prop
-    has_text = item.get("text") is not None
-    has_style = any(item.get(k) is not None for k in _STYLE_PROP_KEYS)
-    if has_text and has_style:
-        return "set_text_and_style", ""
-    if has_style:
-        return "set_style", ""
-    if has_text:
-        return "set_text", "text"
-    if item.get("dx") is not None or item.get("dy") is not None:
-        return "move", ""
+    pl = prop.strip().lower()
+    if pl in ("text", "label", "content", "inner_text", "textcontent"): return "set_text", "text"
+    if pl: return "set_style", prop
+    ht, hs = item.get("text") is not None, any(item.get(k) is not None for k in _STYLE_PROP_KEYS)
+    if ht and hs: return "set_text_and_style", ""
+    if hs: return "set_style", ""
+    if ht: return "set_text", "text"
+    if item.get("dx") is not None or item.get("dy") is not None: return "move", ""
     if new_v is not None:
-        nv_s = str(new_v).strip().lower()
-        old_s = str(item.get("old") if item.get("old") is not None else (item.get("from") or "")).strip().lower()
-        tag = target_el.tag.split("}", 1)[-1].lower() if (target_el is not None and hasattr(target_el, "tag")) else ""
-        is_hex_or_rgb = lambda s: bool(re.fullmatch(r"#[0-9a-f]{3,6}", s) or s.startswith("rgb("))
-        is_url = lambda s: s.startswith("url(#")
-        is_color_word = lambda s: (s in _CSS_NAMED_COLORS or s == "none")
-        # For <text> elements, plain words like "Red" -> "Blue" are text edits unless hex/rgb/url!
-        if is_url(nv_s):
-            if tag in ("path", "line", "polyline") and not (old_s and old_s.startswith("url(#g")):
-                return "set_style", "marker-end"
-            return "set_style", "fill"
-        if is_hex_or_rgb(nv_s) and (not old_s or is_hex_or_rgb(old_s) or is_url(old_s) or is_color_word(old_s)):
-            if tag in ("line", "polyline"):
+        nv = str(new_v).strip().lower()
+        ov = str(item.get("old") if item.get("old") is not None else (item.get("from") or "")).strip().lower()
+        tg = target_el.tag.split("}", 1)[-1].lower() if (target_el is not None and hasattr(target_el, "tag")) else ""
+        _hx = lambda s: bool(re.fullmatch(r"#[0-9a-f]{3,6}", s) or s.startswith("rgb("))
+        _ur = lambda s: s.startswith("url(#")
+        _cw = lambda s: (s in _CSS_NAMED_COLORS or s == "none")
+        if _ur(nv): return ("set_style", "marker-end" if (tg in ("path", "line", "polyline") and not (ov and ov.startswith("url(#g"))) else "fill")
+        if _hx(nv) and (not ov or _hx(ov) or _ur(ov) or _cw(ov)):
+            if tg in ("line", "polyline"): return "set_style", "stroke"
+            if tg == "path" and target_el is not None and _read_effective_svg_prop(target_el, "fill", css_classes=css_classes).lower() in ("", "none") and not _ur(ov):
                 return "set_style", "stroke"
-            if tag == "path" and target_el is not None:
-                eff_fill = _read_effective_svg_prop(target_el, "fill", css_classes=css_classes).lower()
-                if eff_fill in ("", "none") and not is_url(old_s):
-                    return "set_style", "stroke"
             return "set_style", "fill"
-        if tag != "text" and is_color_word(nv_s) and (not old_s or is_color_word(old_s) or is_hex_or_rgb(old_s)):
-            return "set_style", "stroke" if tag in ("line", "polyline") else "fill"
-        if item.get("old") is not None or item.get("from") is not None:
-            return "set_text", "text"
+        if tg != "text" and _cw(nv) and (not ov or _cw(ov) or _hx(ov)):
+            return "set_style", ("stroke" if tg in ("line", "polyline") else "fill")
+        if item.get("old") is not None or item.get("from") is not None: return "set_text", "text"
     return "", ""
 
 
 def verify_workorder_edits_on_svg(
-    svg_path: Path,
-    workorder: dict[str, Any],
-    *,
-    original_svg_path: Optional[Path] = None,
-    versions_dir: Optional[Path] = None,
-    edit_record: Optional[dict[str, Any]] = None,
-    ledger: Optional[Any] = None,
-    input_dir: Optional[Path] = None,
-    work_dir: Optional[Path] = None,
+    svg_path: Path, workorder: dict[str, Any], *,
+    original_svg_path: Optional[Path] = None, versions_dir: Optional[Path] = None,
+    edit_record: Optional[dict[str, Any]] = None, ledger: Optional[Any] = None,
+    input_dir: Optional[Path] = None, work_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Compare EVERY requested SVG/data edit (element, property, final value) directly against saved SVG(s).
-
-    Returns {"has_edits": bool, "ok": bool, "total_required": int, "met_count": int, "unmet": list[str]}.
-    """
-    import xml.etree.ElementTree as ET
-
-    req_edits = workorder.get("required_edits")
-    req_er = workorder.get("edit_request")
+    """Compare EVERY requested SVG/data edit (element, property, final value) directly against saved SVG(s)."""
+    req_edits, req_er = workorder.get("required_edits"), workorder.get("edit_request")
     prot_ids = [str(p) for p in (workorder.get("protected_ids") or []) if str(p).strip()]
     if not req_edits and not req_er:
         return {"has_edits": False, "ok": True, "total_required": 0, "met_count": 0, "unmet": []}
-
+    n_def = len(req_edits) if isinstance(req_edits, list) else 1
     if not svg_path.is_file() or svg_path.stat().st_size == 0:
-        return {
-            "has_edits": True, "ok": False, "total_required": len(req_edits) if isinstance(req_edits, list) else 1,
-            "met_count": 0, "unmet": ["saved figure.svg is missing or empty"],
-        }
-
-    try:
-        root = ET.parse(svg_path).getroot()
+        return {"has_edits": True, "ok": False, "total_required": n_def, "met_count": 0, "unmet": ["saved figure.svg is missing or empty"]}
+    try: root = ET.parse(svg_path).getroot()
     except Exception as exc:
-        return {
-            "has_edits": True, "ok": False, "total_required": len(req_edits) if isinstance(req_edits, list) else 1,
-            "met_count": 0, "unmet": [f"saved figure.svg parse error: {exc}"],
-        }
+        return {"has_edits": True, "ok": False, "total_required": n_def, "met_count": 0, "unmet": [f"saved figure.svg parse error: {exc}"]}
 
-    el_by_id: dict[str, Any] = {}
-    all_texts: list[str] = []
-    parent_map = {c: p for p in root.iter() for c in p}
-    css_classes = parse_svg_css_classes(root)
+    el_by_id, all_texts, parent_map, css_c = {}, [], {c: p for p in root.iter() for c in p}, parse_svg_css_classes(root)
     for el in root.iter():
-        eid = el.attrib.get("id", "")
-        if eid:
-            el_by_id[eid] = el
-        if el.tag.split("}", 1)[-1] == "text":
-            t_s = extract_svg_element_text(el)
-            if t_s:
-                all_texts.append(t_s)
-
+        if (eid := el.attrib.get("id", "")): el_by_id[eid] = el
+        if el.tag.split("}", 1)[-1] == "text" and (ts := extract_svg_element_text(el)): all_texts.append(ts)
     orig_by_id: dict[str, Any] = {}
-    orig_candidate = original_svg_path
-    if orig_candidate is None and versions_dir is not None and (versions_dir / "original.svg").is_file():
-        orig_candidate = versions_dir / "original.svg"
-    if orig_candidate is not None and orig_candidate.is_file():
-        try:
-            o_root = ET.parse(orig_candidate).getroot()
-            for el in o_root.iter():
-                eid = el.attrib.get("id", "")
-                if eid:
-                    orig_by_id[eid] = el
-        except Exception:
-            orig_by_id = {}
+    oc = original_svg_path or (versions_dir / "original.svg" if (versions_dir and (versions_dir / "original.svg").is_file()) else None)
+    if oc is not None and oc.is_file():
+        try: orig_by_id = {el.attrib["id"]: el for el in ET.parse(oc).getroot().iter() if el.attrib.get("id")}
+        except Exception: pass
 
-    unmet: list[str] = []
-    total_req = 0
-
-    # 1. Per-item verification of structured workorder.required_edits against saved figure.svg
+    unmet, total_req = [], 0
     if isinstance(req_edits, list) and req_edits:
-        total_req = len(req_edits)
-        prot_set = set(prot_ids)
+        total_req, pset = len(req_edits), set(prot_ids)
         for idx, item in enumerate(req_edits, 1):
             if not isinstance(item, dict):
-                s_item = str(item).strip()
-                if s_item and not any(s_item.lower() in t.lower() for t in all_texts):
-                    unmet.append(f"edit#{idx}: requested edit {s_item!r} not reflected in saved SVG")
+                si = str(item).strip()
+                if si and not any(si.lower() in t.lower() for t in all_texts):
+                    unmet.append(f"edit#{idx}: requested edit {si!r} not reflected in saved SVG")
                 continue
-            op_raw = str(item.get("op") or item.get("action") or "").strip().lower()
+            op_r = str(item.get("op") or item.get("action") or "").strip().lower()
             eid = str(item.get("id") or item.get("target") or item.get("element_id") or "").strip()
-            new_v = next((item[k] for k in ("new", "value", "to", "after") if item.get(k) is not None), None)
-            prop = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip()
-            if not op_raw:
-                op_raw, inferred_prop = _infer_workorder_edit_op(
-                    item, prop, new_v, target_el=el_by_id.get(eid), css_classes=css_classes,
-                )
-                if inferred_prop and not prop:
-                    prop = inferred_prop
-
-            if op_raw in ("set_text", "set", "rename", "relabel", "replace_text"):
-                if not eid or eid not in el_by_id:
-                    unmet.append(f"edit#{idx} set_text {eid}: element missing in saved SVG")
-                    continue
-                obs_txt = extract_svg_element_text(el_by_id[eid])
-                exp_raw = new_v if new_v is not None else item.get("text")
-                exp_txt = " ".join(str(exp_raw or "").split())
-                if obs_txt != exp_txt:
-                    unmet.append(f"edit#{idx} set_text {eid}: expected {exp_txt!r}, observed {obs_txt!r}")
-            elif op_raw in ("set_style", "style", "attr", "set_attr", "recolor", "set_text_and_style"):
-                if not eid or eid not in el_by_id:
-                    unmet.append(f"edit#{idx} {op_raw} {eid}: element missing in saved SVG")
-                    continue
-                if op_raw == "set_text_and_style":
-                    obs_txt = extract_svg_element_text(el_by_id[eid])
-                    exp_txt = " ".join(str(item.get("text") or "").split())
-                    if obs_txt != exp_txt:
-                        unmet.append(f"edit#{idx} set_text {eid}: expected {exp_txt!r}, observed {obs_txt!r}")
-                pairs: list[tuple[str, str]] = []
-                if prop and new_v is not None and op_raw != "set_text_and_style":
-                    pairs.append((prop, str(new_v)))
+            nv = next((item[k] for k in ("new", "value", "to", "after") if item.get(k) is not None), None)
+            pr = str(item.get("attr") or item.get("prop") or item.get("property") or item.get("style_prop") or "").strip()
+            if not op_r:
+                op_r, ipr = _infer_workorder_edit_op(item, pr, nv, target_el=el_by_id.get(eid), css_classes=css_c)
+                if ipr and not pr: pr = ipr
+            if op_r in ("set_text", "set", "rename", "relabel", "replace_text"):
+                if not eid or eid not in el_by_id: unmet.append(f"edit#{idx} set_text {eid}: element missing in saved SVG"); continue
+                otx, etx = extract_svg_element_text(el_by_id[eid]), " ".join(str((nv if nv is not None else item.get("text")) or "").split())
+                if otx != etx: unmet.append(f"edit#{idx} set_text {eid}: expected {etx!r}, observed {otx!r}")
+            elif op_r in ("set_style", "style", "attr", "set_attr", "recolor", "set_text_and_style"):
+                if not eid or eid not in el_by_id: unmet.append(f"edit#{idx} {op_r} {eid}: element missing in saved SVG"); continue
+                if op_r == "set_text_and_style":
+                    otx, etx = extract_svg_element_text(el_by_id[eid]), " ".join(str(item.get("text") or "").split())
+                    if otx != etx: unmet.append(f"edit#{idx} set_text {eid}: expected {etx!r}, observed {otx!r}")
+                prs = [(pr, str(nv))] if (pr and nv is not None and op_r != "set_text_and_style") else [(kp, str(item[kp])) for kp in _STYLE_PROP_KEYS if item.get(kp) is not None]
+                if not prs: unmet.append(f"edit#{idx} set_style {eid}: ambiguous style property specification"); continue
+                for pk, ev in prs:
+                    ov = _read_effective_svg_prop(el_by_id[eid], pk, css_classes=css_c, parent_map=parent_map, protected_ids=pset)
+                    if _norm_css_val(pk, ov) != _norm_css_val(pk, ev): unmet.append(f"edit#{idx} set_style {eid}.{pk}: expected {ev!r}, observed {ov!r}")
+            elif op_r == "remove":
+                if eid and eid in el_by_id: unmet.append(f"edit#{idx} remove {eid}: element still present in saved SVG")
+            elif op_r == "add":
+                if eid and eid not in el_by_id: unmet.append(f"edit#{idx} add {eid}: new element missing in saved SVG")
+                elif eid and (at := (nv if nv is not None else item.get("text"))) is not None:
+                    otx = extract_svg_element_text(el_by_id[eid])
+                    if str(at).strip() not in otx: unmet.append(f"edit#{idx} add {eid}: expected text {at!r}, observed {otx!r}")
+            elif op_r == "move":
+                _ps = lambda n: (tuple(n.attrib.get(k) for k in ("x", "y", "cx", "cy", "x1", "y1", "x2", "y2", "d", "points", "transform")), tuple(tuple(c.attrib.get(k) for k in ("x", "y", "cx", "cy", "d", "points", "transform")) for c in n.iter() if c is not n))
+                if not eid or eid not in el_by_id: unmet.append(f"edit#{idx} move {eid}: element missing in saved SVG")
+                elif eid in orig_by_id and _ps(el_by_id[eid]) == _ps(orig_by_id[eid]): unmet.append(f"edit#{idx} move {eid}: coordinates unchanged from original SVG")
+            elif op_r in ("swap-marker", "swap_marker"):
+                if not eid or eid not in el_by_id: unmet.append(f"edit#{idx} swap-marker {eid}: missing in SVG")
                 else:
-                    for k_p in _STYLE_PROP_KEYS:
-                        if item.get(k_p) is not None:
-                            pairs.append((k_p, str(item[k_p])))
-                if not pairs:
-                    unmet.append(f"edit#{idx} set_style {eid}: ambiguous style property specification")
-                    continue
-                for p_k, exp_v in pairs:
-                    obs_v = _read_effective_svg_prop(
-                        el_by_id[eid], p_k, css_classes=css_classes, parent_map=parent_map, protected_ids=prot_set,
-                    )
-                    if _norm_css_val(p_k, obs_v) != _norm_css_val(p_k, exp_v):
-                        unmet.append(
-                            f"edit#{idx} set_style {eid}.{p_k}: expected {exp_v!r}, observed {obs_v!r}"
-                        )
-            elif op_raw == "remove":
-                if eid and eid in el_by_id:
-                    unmet.append(f"edit#{idx} remove {eid}: element still present in saved SVG")
-            elif op_raw == "add":
-                if eid and eid not in el_by_id:
-                    unmet.append(f"edit#{idx} add {eid}: new element missing in saved SVG")
-                elif eid:
-                    add_txt = new_v if new_v is not None else item.get("text")
-                    if add_txt is not None:
-                        obs_txt = extract_svg_element_text(el_by_id[eid])
-                        if str(add_txt).strip() not in obs_txt:
-                            unmet.append(f"edit#{idx} add {eid}: expected text {add_txt!r}, observed {obs_txt!r}")
-            elif op_raw == "move":
-                if not eid or eid not in el_by_id:
-                    unmet.append(f"edit#{idx} move {eid}: element missing in saved SVG")
-                elif eid in orig_by_id:
-                    e_now, e_org = el_by_id[eid], orig_by_id[eid]
-
-                    def _pos_sig(node: Any) -> tuple[Any, ...]:
-                        return (
-                            node.attrib.get("x"), node.attrib.get("y"),
-                            node.attrib.get("cx"), node.attrib.get("cy"),
-                            node.attrib.get("x1"), node.attrib.get("y1"),
-                            node.attrib.get("x2"), node.attrib.get("y2"),
-                            node.attrib.get("d"), node.attrib.get("points"),
-                            node.attrib.get("transform"),
-                            tuple(
-                                (c.attrib.get("x"), c.attrib.get("y"), c.attrib.get("cx"), c.attrib.get("cy"),
-                                 c.attrib.get("d"), c.attrib.get("points"), c.attrib.get("transform"))
-                                for c in node.iter()
-                                if c is not node
-                            ),
-                        )
-
-                    if _pos_sig(e_now) == _pos_sig(e_org):
-                        unmet.append(f"edit#{idx} move {eid}: coordinates unchanged from original SVG")
+                    oms = _read_effective_svg_prop(el_by_id[eid], "marker-start", css_classes=css_c, parent_map=parent_map)
+                    ome = _read_effective_svg_prop(el_by_id[eid], "marker-end", css_classes=css_c, parent_map=parent_map)
+                    if item.get("to") is not None:
+                        em = _norm_css_val("marker-end", _norm_mk_val(str(item["to"])) or str(item["to"]))
+                        nms_, nme_ = _norm_css_val("marker-start", oms), _norm_css_val("marker-end", ome)
+                        if em == "none":
+                            ef = _norm_css_val("marker-end", _norm_mk_val(str(item["from"])) or str(item["from"])) if item.get("from") is not None else ""
+                            if (ef and ef in (nms_, nme_)) or (eid in orig_by_id and (nms_, nme_) == (_norm_css_val("marker-start", _read_effective_svg_prop(orig_by_id[eid], "marker-start", css_classes=css_c)), _norm_css_val("marker-end", _read_effective_svg_prop(orig_by_id[eid], "marker-end", css_classes=css_c)))):
+                                unmet.append(f"edit#{idx} swap-marker {eid}: marker not cleared to none ({oms!r}/{ome!r})")
+                        elif em not in (nms_, nme_): unmet.append(f"edit#{idx} swap-marker {eid}: expected {em}, got {oms!r}/{ome!r}")
+                    elif eid in orig_by_id and (_norm_css_val("marker-start", oms), _norm_css_val("marker-end", ome)) == (_norm_css_val("marker-start", _read_effective_svg_prop(orig_by_id[eid], "marker-start", css_classes=css_c)), _norm_css_val("marker-end", _read_effective_svg_prop(orig_by_id[eid], "marker-end", css_classes=css_c))):
+                        unmet.append(f"edit#{idx} swap-marker {eid}: markers unchanged")
+            elif op_r == "rebar":
+                _bs = lambda nd: (tuple(nd.attrib.get(k) for k in ("x", "y", "width", "height", "d")), tuple((c.attrib.get("width"), c.attrib.get("height"), c.attrib.get("d")) for c in nd.iter() if c is not nd))
+                if not eid or eid not in el_by_id: unmet.append(f"edit#{idx} rebar {eid}: missing in SVG")
+                elif eid in orig_by_id and _bs(el_by_id[eid]) == _bs(orig_by_id[eid]): unmet.append(f"edit#{idx} rebar {eid}: geometry unchanged")
             else:
-                unmet.append(f"edit#{idx}: unsupported/ambiguous op {op_raw!r} on {eid!r}")
-
-        # Verify protected IDs were NOT altered vs original SVG
+                unmet.append(f"edit#{idx}: unsupported/ambiguous op {op_r!r} on {eid!r}")
         for pid in prot_ids:
             if pid in orig_by_id:
-                if pid not in el_by_id:
-                    unmet.append(f"protected {pid}: deleted from saved SVG")
+                if pid not in el_by_id: unmet.append(f"protected {pid}: deleted from saved SVG")
                 else:
-                    t_o = extract_svg_element_text(orig_by_id[pid])
-                    t_n = extract_svg_element_text(el_by_id[pid])
-                    if t_o != t_n or orig_by_id[pid].attrib.get("style") != el_by_id[pid].attrib.get("style"):
-                        unmet.append(f"protected {pid}: modified in saved SVG (orig={t_o!r}, now={t_n!r})")
+                    to, tn = extract_svg_element_text(orig_by_id[pid]), extract_svg_element_text(el_by_id[pid])
+                    if to != tn or orig_by_id[pid].attrib.get("style") != el_by_id[pid].attrib.get("style"):
+                        unmet.append(f"protected {pid}: modified in saved SVG (orig={to!r}, now={tn!r})")
 
-    # 2. Verification of workorder.edit_request (generated figure v1->v2 rename OR data-cell edit)
     if req_er and not (isinstance(req_edits, list) and req_edits):
         total_req = max(total_req, 1)
-        has_panels = any(el.attrib.get("data-kind") == "panel" for el in root.iter())
-        er_mode = str((edit_record or {}).get("mode") or "")
-
-        do_schematic_er = not (has_panels or er_mode == "data_cell_propagation_proof")
+        has_panels, er_mode = any(el.attrib.get("data-kind") == "panel" for el in root.iter()), str((edit_record or {}).get("mode") or "")
+        do_sch = not (has_panels or er_mode == "data_cell_propagation_proof")
         if has_panels or er_mode == "data_cell_propagation_proof":
-            # Verify data edit directly on saved v2_data_update.svg (or figure.svg) against source table & workorder!
-            from .data import (
-                extract_error_bar_endpoints,
-                extract_geometry_values,
-                load_table,
-                resolve_data_edit_request,
-                resolve_data_path,
-                _extract_sheet_arg,
-                _parse_float,
-                _resolve_col_selector,
-                BoundPanel,
-            )
+            from .data import extract_error_bar_endpoints, extract_geometry_values, load_table, resolve_data_edit_request, resolve_data_path, _extract_sheet_arg, BoundPanel
             from .layout import layout_figure
-
-            res_er_pre: Optional[dict[str, Any]] = None
-            bps: list[BoundPanel] = []
+            res_pre, bps = None, []
             if ledger is not None and getattr(ledger, "panels", None):
                 try:
-                    lay_chk = layout_figure(ledger)
-                    dmap = ledger.data_map()
-                    for pp in lay_chk.panels:
-                        ds = dmap.get(pp.spec.data_id)
-                        if ds is None:
-                            continue
-                        tp = resolve_data_path(ds.file, input_dir=input_dir, work_dir=work_dir)
-                        if tp is None:
-                            continue
-                        tbl = load_table(
-                            tp, data_id=ds.id, sheet=_extract_sheet_arg(ds),
-                            cols=ds.cols, block=ds.block, key_hint=ds.key, value_hint=ds.value,
-                        )
-                        bps.append(BoundPanel(pp, ds, tbl, {}, "", 0.0, 1.0, pp.rect))
-                    if bps:
-                        res_er_pre = resolve_data_edit_request(workorder, bps)
+                    lay_c, dmap = layout_figure(ledger), ledger.data_map()
+                    for pp in lay_c.panels:
+                        if (ds := dmap.get(pp.spec.data_id)) and (tp := resolve_data_path(ds.file, input_dir=input_dir, work_dir=work_dir)):
+                            bps.append(BoundPanel(pp, ds, load_table(tp, data_id=ds.id, sheet=_extract_sheet_arg(ds), cols=ds.cols, block=ds.block, key_hint=ds.key, value_hint=ds.value), {}, "", 0.0, 1.0, pp.rect))
+                    if bps: res_pre = resolve_data_edit_request(workorder, bps)
                 except Exception as exc:
                     unmet.append(f"data edit_request verification error: {exc}")
-
-            if res_er_pre is not None and not res_er_pre.get("has_request") and er_mode != "data_cell_propagation_proof":
-                do_schematic_er = True
+            if res_pre is not None and not res_pre.get("has_request") and er_mode != "data_cell_propagation_proof":
+                do_sch = True
             else:
-                v2_data_p = (versions_dir / "v2_data_update.svg") if versions_dir is not None else None
-                if v2_data_p is None or not v2_data_p.is_file():
-                    unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
-                elif res_er_pre is not None and bps:
+                v2p = (versions_dir / "v2_data_update.svg") if versions_dir else None
+                if v2p is None or not v2p.is_file(): unmet.append("data edit_request: versions/v2_data_update.svg missing on disk")
+                elif res_pre is not None and bps:
                     try:
-                        res_er = res_er_pre
-                        if res_er["error"]:
-                            unmet.append(f"data edit_request: {res_er['error']}")
-                        elif res_er["has_request"] and (res_er.get("edits") or res_er.get("row_key")):
-                            bp0 = None
-                            if res_er.get("panel_letter"):
-                                pl_req = str(res_er["panel_letter"])
-                                bp0 = next((b for b in bps if b.panel.letter == pl_req), None) or next(
-                                    (b for b in bps if b.panel.letter.lower() == pl_req.lower()), None
-                                )
-                            if bp0 is None and res_er.get("data_id"):
-                                bp0 = next((b for b in bps if b.data_spec.id == res_er["data_id"]), None)
-                            if bp0 is None:
-                                bp0 = bps[0]
-                            ltr = bp0.panel.letter
-                            v1_svg_t = svg_path.read_text(encoding="utf-8", errors="replace")
-                            v2_svg_t = v2_data_p.read_text(encoding="utf-8", errors="replace")
-                            g1 = extract_geometry_values(v1_svg_t, panel_letter=None)
-                            g2 = extract_geometry_values(v2_svg_t, panel_letter=None)
-                            e1 = extract_error_bar_endpoints(v1_svg_t, panel_letter=None)
-                            e2 = extract_error_bar_endpoints(v2_svg_t, panel_letter=None)
-                            # Case-insensitive fallback if saved SVG used uppercase/lowercase panel letter from preset
-                            live_ltrs = {k[0] for k in g2.keys()} | {k[0] for k in g1.keys()}
-                            if ltr not in live_ltrs:
-                                ci_ltr = next((ll for ll in live_ltrs if ll.lower() == ltr.lower()), None)
-                                if ci_ltr:
-                                    ltr = ci_ltr
-
-                            def _panel_y_bounds(svg_t: str, p_ltr: str) -> tuple[float, float]:
-                                m_p = re.search(
-                                    rf'id="panel-{re.escape(p_ltr)}"[^>]*data-y-min="([^"]+)"[^>]*data-y-max="([^"]+)"',
-                                    svg_t,
-                                    re.I,
-                                )
-                                if m_p:
-                                    try:
-                                        return float(m_p.group(1)), float(m_p.group(2))
-                                    except ValueError:
-                                        pass
-                                return 0.0, 1.0
-
-                            y1_lo, y1_hi = _panel_y_bounds(v1_svg_t, ltr)
-                            y2_lo, y2_hi = _panel_y_bounds(v2_svg_t, ltr)
-                            y_span_max = max(abs(y1_hi - y1_lo), abs(y2_hi - y2_lo), 1.0)
-                            target_tol = max(0.05, 0.01 * y_span_max)
-                            drift_tol = max(0.04, 0.005 * y_span_max)
-                            panel_drift_tols: dict[str, float] = {}
-                            for pl in (live_ltrs or {bp_i.panel.letter for bp_i in bps}):
-                                a1, b1 = _panel_y_bounds(v1_svg_t, pl)
-                                a2, b2 = _panel_y_bounds(v2_svg_t, pl)
-                                panel_drift_tols[pl] = max(0.04, 0.005 * max(abs(b1 - a1), abs(b2 - a2), 1.0))
-
-                            edits_chk = res_er.get("edits") or [{
-                                "row_key": res_er["row_key"],
-                                "col_name": res_er.get("col_name"),
-                                "new_value": res_er.get("new_value"),
-                                "new_error": res_er.get("new_error"),
-                            }]
-                            target_ks: set[tuple[str, str, str]] = set()
-                            for ed_it in edits_chk:
-                                rk = str(ed_it.get("row_key") or "")
-                                cn = str(ed_it.get("col_name") or res_er.get("col_name") or "")
-                                nv = ed_it.get("new_value")
-                                ne = ed_it.get("new_error")
-                                tk = (ltr, rk, cn)
-                                target_ks.add(tk)
-                                v2_obs = g2.get(tk)
-                                if nv is not None and (v2_obs is None or abs(v2_obs - float(nv)) > target_tol):
-                                    unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2_obs}")
+                        if res_pre["error"]: unmet.append(f"data edit_request: {res_pre['error']}")
+                        elif res_pre["has_request"] and (res_pre.get("edits") or res_pre.get("row_key")):
+                            pr_l = str(res_pre.get("panel_letter") or "")
+                            bp0 = (next((b for b in bps if b.panel.letter == pr_l), None) or next((b for b in bps if pr_l and b.panel.letter.lower() == pr_l.lower()), None) or next((b for b in bps if res_pre.get("data_id") and b.data_spec.id == res_pre["data_id"]), None) or bps[0])
+                            ltr, v1t, v2t = bp0.panel.letter, svg_path.read_text(encoding="utf-8", errors="replace"), v2p.read_text(encoding="utf-8", errors="replace")
+                            g1, g2, e1, e2 = extract_geometry_values(v1t, None), extract_geometry_values(v2t, None), extract_error_bar_endpoints(v1t, None), extract_error_bar_endpoints(v2t, None)
+                            lltrs = {k[0] for k in g2} | {k[0] for k in g1}
+                            if ltr not in lltrs: ltr = next((ll for ll in lltrs if ll.lower() == ltr.lower()), ltr)
+                            def _pyb(st_: str, pl_: str) -> tuple[float, float]:
+                                mp = re.search(rf'id="panel-{re.escape(pl_)}"[^>]*data-y-min="([^"]+)"[^>]*data-y-max="([^"]+)"', st_, re.I)
+                                try: return (float(mp.group(1)), float(mp.group(2))) if mp else (0.0, 1.0)
+                                except ValueError: return (0.0, 1.0)
+                            y1l, y1h = _pyb(v1t, ltr); y2l, y2h = _pyb(v2t, ltr)
+                            ysp = max(abs(y1h - y1l), abs(y2h - y2l), 1.0)
+                            ttol, dtol = max(0.05, 0.01 * ysp), max(0.04, 0.005 * ysp)
+                            ptols = {pl_: max(0.04, 0.005 * max(abs(_pyb(v1t, pl_)[1] - _pyb(v1t, pl_)[0]), abs(_pyb(v2t, pl_)[1] - _pyb(v2t, pl_)[0]), 1.0)) for pl_ in (lltrs or {b.panel.letter for b in bps})}
+                            eds = res_pre.get("edits") or [{"row_key": res_pre["row_key"], "col_name": res_pre.get("col_name"), "new_value": res_pre.get("new_value"), "new_error": res_pre.get("new_error")}]
+                            tks: set[tuple[str, str, str]] = set()
+                            for ei in eds:
+                                rk, cn, nv, ne = str(ei.get("row_key") or ""), str(ei.get("col_name") or res_pre.get("col_name") or ""), ei.get("new_value"), ei.get("new_error")
+                                tk = (ltr, rk, cn); tks.add(tk); v2o = g2.get(tk)
+                                if nv is not None and (v2o is None or abs(v2o - float(nv)) > ttol):
+                                    unmet.append(f"data edit {rk}.{cn}: expected {nv} in v2_data_update.svg, observed {v2o}")
                                 if ne is not None:
-                                    ne_abs = abs(float(ne))
-                                    ep2 = e2.get(tk)
-                                    if ne_abs == 0.0:
-                                        if ep2 is not None:
-                                            unmet.append(
-                                                f"data edit {rk}.{cn} error-bar: expected removed (SD=0) in v2_data_update.svg, observed {ep2}"
-                                            )
-                                    else:
-                                        center_v = float(nv) if nv is not None else g1.get(tk)
-                                        if center_v is not None:
-                                            exp_hi = min(y2_hi, center_v + ne_abs)
-                                            exp_lo = max(y2_lo, center_v - ne_abs)
-                                            if ep2 is None or abs(ep2[0] - exp_hi) > target_tol or abs(ep2[1] - exp_lo) > target_tol:
-                                                unmet.append(
-                                                    f"data edit {rk}.{cn} error-bar: expected ({exp_lo:.3f},{exp_hi:.3f}) in v2_data_update.svg, observed {ep2}"
-                                                )
-                            for ok_k, ov1 in g1.items():
-                                if ok_k in target_ks:
-                                    continue
-                                d_tol = panel_drift_tols.get(ok_k[0], drift_tol)
-                                ov2 = g2.get(ok_k)
-                                if ov2 is None or abs(ov2 - ov1) > d_tol:
-                                    unmet.append(f"data edit non-target {ok_k[1]}.{ok_k[2]} drifted ({ov1:.2f} -> {ov2})")
-                                if ok_k in e1:
-                                    if ok_k not in e2:
-                                        unmet.append(f"data edit non-target error-bar {ok_k[1]} disappeared")
-                                    elif abs(e2[ok_k][0] - e1[ok_k][0]) > d_tol or abs(e2[ok_k][1] - e1[ok_k][1]) > d_tol:
-                                        unmet.append(f"data edit non-target error-bar {ok_k[1]} drifted")
+                                    nea, ep2 = abs(float(ne)), e2.get(tk)
+                                    if nea == 0.0:
+                                        if ep2 is not None: unmet.append(f"data edit {rk}.{cn} error-bar: expected removed (SD=0) in v2_data_update.svg, observed {ep2}")
+                                    elif (cv := (float(nv) if nv is not None else g1.get(tk))) is not None:
+                                        eh, el_ = min(y2h, cv + nea), max(y2l, cv - nea)
+                                        if ep2 is None or abs(ep2[0] - eh) > ttol or abs(ep2[1] - el_) > ttol:
+                                            unmet.append(f"data edit {rk}.{cn} error-bar: expected ({el_:.3f},{eh:.3f}) in v2_data_update.svg, observed {ep2}")
+                            for okk, ov1 in g1.items():
+                                if okk in tks: continue
+                                dt = ptols.get(okk[0], dtol); ov2 = g2.get(okk)
+                                if ov2 is None or abs(ov2 - ov1) > dt: unmet.append(f"data edit non-target {okk[1]}.{okk[2]} drifted ({ov1:.2f} -> {ov2})")
+                                if okk in e1:
+                                    if okk not in e2: unmet.append(f"data edit non-target error-bar {okk[1]} disappeared")
+                                    elif abs(e2[okk][0] - e1[okk][0]) > dt or abs(e2[okk][1] - e1[okk][1]) > dt: unmet.append(f"data edit non-target error-bar {okk[1]} drifted")
                     except Exception as exc:
                         unmet.append(f"data edit_request verification error: {exc}")
-        if do_schematic_er:
-            # Schematic v1->v2 rename/relabel edit_request
-            exp_new = ""
-            if isinstance(req_er, dict):
-                exp_new = str(req_er.get("new") or req_er.get("after") or req_er.get("to") or req_er.get("new_label") or "").strip()
-            elif isinstance(req_er, str):
-                qs = re.findall(r"['\"“]([^'\"”]{2,80})['\"”]", req_er)
-                if qs:
-                    exp_new = qs[-1].strip()
-            if exp_new:
-                exp_norm = " ".join(exp_new.split()).lower()
-                if not any(exp_norm in t.lower() for t in all_texts):
-                    unmet.append(f"edit_request label {exp_new!r} not found in saved figure.svg")
+        if do_sch:
+            en = str(req_er.get("new") or req_er.get("after") or req_er.get("to") or req_er.get("new_label") or "").strip() if isinstance(req_er, dict) else ((qs[-1].strip() if (qs := re.findall(r"['\"“]([^'\"”]{2,80})['\"”]", req_er)) else "") if isinstance(req_er, str) else "")
+            if en and not any(" ".join(en.split()).lower() in t.lower() for t in all_texts):
+                unmet.append(f"edit_request label {en!r} not found in saved figure.svg")
 
-    met_count = max(0, total_req - len([u for u in unmet if not u.startswith("protected ")]))
-    return {
-        "has_edits": True,
-        "ok": len(unmet) == 0,
-        "total_required": total_req,
-        "met_count": met_count,
-        "unmet": unmet,
-    }
+    met = max(0, total_req - len([u for u in unmet if not u.startswith("protected ")]))
+    return {"has_edits": True, "ok": not unmet, "total_required": total_req, "met_count": met, "unmet": unmet}

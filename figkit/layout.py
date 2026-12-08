@@ -252,7 +252,7 @@ def measure_text_pt(text: str, font_size: float, bold: bool = False) -> float:
     return total * font_size * scale
 
 
-def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False) -> list[str]:
+def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False, *, allow_midword: bool = True) -> list[str]:
     words = text.split()
     if not words:
         return []
@@ -270,7 +270,23 @@ def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False)
         if measure_text_pt(word, font_size, bold=bold) <= max_w:
             cur = word
             continue
-        # Break long word cleanly on '-', '/', ';' or character chunks
+        # Prefer breaking cleanly on '-', '/', ';' before mid-word chopping
+        sep_parts = re.split(r"(?<=[-/;])", word)
+        if len(sep_parts) > 1 and all(sep_parts):
+            sub_cur = ""
+            for sp in sep_parts:
+                if sub_cur and measure_text_pt(sub_cur + sp, font_size, bold=bold) > max_w:
+                    lines.append(sub_cur)
+                    sub_cur = sp
+                else:
+                    sub_cur += sp
+            if sub_cur:
+                cur = sub_cur
+            continue
+        # Never split ASCII words mid-letter when allow_midword=False (keeps edge pills legible)
+        if not allow_midword and word.isascii():
+            cur = word
+            continue
         chunk = ""
         for ch in word:
             if chunk and measure_text_pt(chunk + ch, font_size, bold=bold) > max_w:
@@ -320,11 +336,11 @@ def wrap_node_label(
     return all_lines or [clean]
 
 
-def wrap_plain_text(text: str, font_size: float, max_w: float, bold: bool = False) -> list[str]:
+def wrap_plain_text(text: str, font_size: float, max_w: float, bold: bool = False, *, allow_midword: bool = True) -> list[str]:
     clean = " ".join(text.split())
     if not clean:
         return []
-    return _wrap_segment(clean, font_size, max_w, bold=bold)
+    return _wrap_segment(clean, font_size, max_w, bold=bold, allow_midword=allow_midword)
 
 
 # ---------------------------------------------------------------------------
@@ -2142,14 +2158,20 @@ def _place_edge_labels(
             ((gr.x2, gr.y), (gr.x2, gr.y2)),
         ])
 
+    node_group_map = {n.spec.id: (n.spec.group or "") for n in placed_nodes}
+    group_rect_map = {g.spec.id: g.rect for g in placed_groups}
+
     for pe_idx, pe in enumerate(placed_edges):
         if not pe.label_text:
             continue
-        # Candidate wrappings: normal single/78pt width first, then tighter multi-line wraps for narrow gaps
+        src_g = node_group_map.get(pe.spec.src, "")
+        dst_g = node_group_map.get(pe.spec.dst, "")
+        owner_gr = group_rect_map.get(src_g) if (src_g and src_g == dst_g) else None
+        # Candidate wrappings: normal single/78pt width first, then tighter multi-line wraps without mid-word ASCII splits
         wrap_variants: list[list[str]] = []
         seen_variants: set[tuple[str, ...]] = set()
-        for max_wrap_w in (78.0, 46.0, 34.0):
-            cand_lines = wrap_plain_text(pe.label_text, pe.label_font_size, max_wrap_w, bold=False)
+        for max_wrap_w in (78.0, 52.0, 38.0):
+            cand_lines = wrap_plain_text(pe.label_text, pe.label_font_size, max_wrap_w, bold=False, allow_midword=False)
             if cand_lines:
                 key = tuple(cand_lines)
                 if key not in seen_variants:
@@ -2224,6 +2246,7 @@ def _place_edge_labels(
                         )
                         hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
                         hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand.inflated(2.5)))
+                        out_owner = 1 if (owner_gr is not None and (cand.y < owner_gr.y - 1.0 or cand.y2 > owner_gr.y2 + 1.0)) else 0
                         score = (
                             hits_raw_node * 8000.0
                             + hits_lbl * 5000.0
@@ -2231,6 +2254,7 @@ def _place_edge_labels(
                             + hits_hdr * 1500.0
                             + hits_head * 650.0
                             + hits_other_edge * 350.0
+                            + out_owner * 180.0
                             + hits_gborder * 90.0
                             + hits_self * 18.0
                             + wrap_pen

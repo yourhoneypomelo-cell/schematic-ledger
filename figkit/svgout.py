@@ -36,14 +36,16 @@ _KNOWN_CHEM_FORMULAS = {
     "CO2", "H2O", "NH3", "CH4", "NO2", "SO2", "SO3", "NO3", "PO4",
     "SnO2", "TiO2", "SiO2", "ZnO2", "ZrO2", "MnO2", "RuO2", "IrO2",
     "PbI2", "PbI3", "MAPbI3", "FAPbI3", "CsPbI3", "CsPbBr3",
-    "Cu2O", "Ag2O", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2",
+    "Cu2O", "Ag2O", "Ag2Se", "Cu2Se", "MoS2", "WS2", "MoSe2", "WSe2", "Cu2S", "FeS2", "SnS2",
+    "FeSO4", "CuSO4", "ZnSO4", "MgSO4", "CaCl2", "MgCl2", "FeCl3", "FeCl2", "AlCl3", "LiPF6", "LiBF4",
+    "KMnO4", "AgNO3", "NaNO3", "KNO3", "Na2S", "K2S",
     "CaCO3", "NaHCO3", "KHCO3", "Na2CO3", "K2CO3", "Na2SO4", "H2SO4", "HNO3", "H3PO4",
     "LiFePO4", "LiCoO2", "LaNiO3", "BaTiO3", "SrTiO3", "CH3OH", "NH2OH", "C60", "O3", "CF4", "SF6",
     "CHx", "CH2", "CH3", "NH2", "NH4", "OH2",
 }
 
 _UNIT_EXP_RE = re.compile(
-    r"^(?:(cm|mm|nm|μm|um|min|mL|mol|mmol|mg|kg)([-−]?\d)|(m)([-−]\d|[23])|(s|h|L|K|g)([-−]\d))$"
+    r"^(?:(cm|mm|nm|μm|um|Å|min|mL|mol|mmol|mg|kg)([-−]?\d)|(m)([-−]\d|[23])|(s|h|L|K|g|V)([-−]\d))$"
 )
 _EXPLICIT_SCRIPT_RE = re.compile(r"([_^])\{([^}]+)\}")
 _CJK_ASCII_SPLIT_RE = re.compile(r"([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+)")

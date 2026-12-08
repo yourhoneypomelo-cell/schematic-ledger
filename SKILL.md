@@ -41,8 +41,8 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...`
-- `set   <id> old="<exact_old>" new="<new_text>" [reason="..."] @<src>,W:/required_edits`
-- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0` | `add <new_id> tag=text text="..." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
+- `set <id> old="<old>" new="<new>"` | `add <id> tag=text text=".." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits`
+- `style <id> fill=#HEX` | `attr <id> k=v` | `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id> [from=#a to=#b]` | `rebar <id> ticks="0:0,1:1" value=V` `@<src>,W:/required_edits`
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when the cited sentence states the relation directly.

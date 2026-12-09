@@ -27,8 +27,8 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 
 ## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
 - `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] [panels="a/(b|c)"] font=Arial title="..." scale=none|proportional`
-- `group   <id> "Label" [in=<pgid>] at=1-2,1-3 @<unit_id>`
-- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="alias"] @<unit_id>`
+- `group   <id> "Label" [in=<pgid>] [style=bilayer|nucleus|slab] at=1-2,1-3 @<unit_id>`
+- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [shape=pill|ellipse|diamond|hexagon] [ptm="P"] [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="a"] @<unit_id>`
 - `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
 - Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
 - `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" [map=fill] legend="..."`
@@ -37,12 +37,12 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - `caption "Text ... Schematic, not to scale." @<unit_id>`
 - `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
 - `gap     missing|conflict about=<id> note="reason" @<id1>,<id2>`
-- **Modeling**: concise noun-phrase labels; model abnormal excess inhibiting Y as a separate condition node instead of `-|` on active X; `>10:1` stacks use `scale=none` and `"not to scale"`.
+- **Modeling**: concise labels; model excess inhibiting Y as a condition node (not `-|` on X); `>10:1` stacks use `scale=none` + `"not to scale"`.
 
 ## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
 - `protect <id1> <id2> ...`
-- `set <id> old="<exact_old>" new="<new_text>" [reason="..."]` | `add <id> tag=text text=".." x=10 y=20` | `remove <id>` `@<src>,W:/required_edits`
-- `style <id> fill=#HEX [stroke=#HEX]` | `attr <id> k=v` | `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id> [from=#a to=#b]` | `rebar <id> ticks="0:0,1:1" value=V` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
+- `set <id> old="<exact_old>" new="<new_text>"` | `add-box <id> text=".." x=10 y=20 [w=90 h=34 shape=pill]` | `add-arrow <id> from=<a> to=<b> op=->|-|` | `remove <id>` `@<src>,W:/required_edits`
+- `style <id> fill=#HEX [stroke=#HEX]` | `style-rule .cls fill=#HEX` | `attr <id> k=v` | `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id> [from=#a to=#b sync-color=true]` | `rebar <id> ticks="0:0,1:1" value=V` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
 
 ## Relation Reading Protocol (5 Bases)
 - `direct`: solid edge when cited sentence states relation directly.
@@ -52,10 +52,10 @@ For a data edit, resolve the exact table, row key, value column, paired error co
 - **Containment**: NEVER draw "located in / part of / subunit of" as an edge; use `in=<group_id>`.
 
 ## Hard Rules & Exceptions
-- Names, numbers, units, paired conditions MUST co-occur in one source sentence/row (`PR1`-`PR5`) or `calc` (`DT6`). Never swap conditions, mix error cols, invent data/citations, or deliver a plan instead of files.
+- Names, numbers, units, and paired conditions MUST co-occur in one source sentence/row (`PR1`-`PR5`) or `calc` (`DT6`). Never swap conditions, mix error cols, invent data/citations, or deliver a plan instead of files.
 - `gap missing` -> `exceptions.missing_material` (`partial`); `gap conflict` -> `exceptions.undecidable`.
-- Fallback ladder (`FN1=warn`): Chromium -> Chromium CLI -> CairoSVG/rsvg -> PyMuPDF -> matplotlib -> stdlib -> SVG-only.
-- Budget: `<420 s`: fix warnings if needed; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check` now.
+- Fallback (`FN1=warn`): Chromium -> CLI -> CairoSVG/rsvg -> PyMuPDF -> matplotlib -> stdlib -> SVG-only.
+- Budget: `<420 s`: fix warnings; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check`.
 
-## On-Demand Docs (Read ONLY When Troubleshooting)
-- `docs/USAGE.md` | `docs/METHOD.md` | `docs/GRAMMAR.md` | `docs/EXPORT.md` | `docs/EXCEPTIONS.md` | `docs/EVIDENCE.md` | `docs/MAINTENANCE.md` | `docs/LESSONS.md` | `templates/chart.ledger.txt`
+## On-Demand Docs (Troubleshooting Only)
+- `docs/{USAGE,METHOD,GRAMMAR,EXPORT,EXCEPTIONS,EVIDENCE,MAINTENANCE,LESSONS}.md` | `templates/chart.ledger.txt`

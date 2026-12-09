@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
@@ -13,6 +13,8 @@ _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
 CHART_KINDS = ("bar", "hbar", "line", "scatter", "box", "stacked_bar")
+NODE_SHAPES = ("rect", "pill", "capsule", "ellipse", "diamond", "hexagon")
+GROUP_STYLES = ("compartment", "bilayer", "membrane", "nucleus", "slab")
 BASIS_VALUES = ("direct", "perturbation", "hedged", "figure", "workorder")
 GAP_KINDS = ("missing", "conflict", "undecidable")
 
@@ -34,7 +36,11 @@ NODE_STYLES = {
     "drug":         {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 10.0, "text": "#1F2937"},
     "ligand":       {"fill": "#FFEDD5", "stroke": "#C2410C", "accent": "#EA580C", "rx": 10.0, "text": "#1F2937"},
     "molecule":     {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 10.0, "text": "#1F2937"},
+    "metabolite":   {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 10.0, "text": "#1F2937"},
     "modifier":     {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 8.0,  "text": "#1F2937"},
+    "checkpoint":   {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 6.0,  "text": "#111827"},
+    "decision":     {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 6.0,  "text": "#111827"},
+    "complex":      {"fill": "#EDE9FE", "stroke": "#6D28D9", "accent": "#7C3AED", "rx": 6.0,  "text": "#111827"},
     # Proteins / kinases / enzymes / catalysts / receptors
     "protein":      {"fill": "#EBF4FF", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},
     "kinase":       {"fill": "#DBEAFE", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},

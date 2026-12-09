@@ -22,13 +22,13 @@ Compartment membership, cellular localization, device stack layers, and multi-su
 - `RL5` verifies geometrically in the rendered SVG that every member node's bounding box sits completely inside its parent group's rectangle.
 - Group borders render on top of header fills so all four rounded corners remain visually intact.
 
-## Node Visual Hierarchy
+## Node Visual Hierarchy, Semantic Shapes, PTM Badges & Compartments
 
-Node `type=` controls shape and subtle role tinting without relying solely on hue:
-- `ligand`, `drug`: pill or soft rounded card (`rx=9-12`) for upstream stimuli and pharmacological agents.
-- `protein`, `kinase`, `enzyme`, `gene`, `receptor`, `complex`, `entity`, `catalyst`, `material`, `metric`, `control`, `subunit`: structured rounded cards (`rx=5-6`) for domain actors.
-- `process`, `output`: workflow cards with a left color accent bar (`show_accent_bar=True`).
-- `layer`, `electrode`: flat proportional slabs (`rx=2`) for stacked device architectures (`kind=structure`).
+Node `type=` and explicit `shape=`/`ptm=` control semantic geometry with exact perimeter edge anchoring (`RL3`/`VE6` verified across all shapes):
+- **Semantic shapes (`shape=rect|pill|ellipse|diamond|hexagon`)**: `metabolite` defaults to `pill`, `checkpoint`/`decision` to `diamond` (with apex-preferring connector ports), `complex` to `hexagon`, and `protein`/`kinase`/`enzyme`/`gene`/`receptor`/`entity`/`catalyst`/`material`/`process`/`output`/`layer`/`electrode` to crisp cards or slabs (`process`/`output` carry left accent bars on `rect`).
+- **PTM corner badges (`ptm="P,Ub"`)**: compact color-coded modification pills (`P`/`Phos`, `Ub`, `Ac`, `Me`, `Palm`, `SUMO`, `OH`, `GlcNAc`) anchored cleanly to the upper-right corner without overlapping box text or group headers.
+- **Parametric compartments (`group ... style=bilayer|nucleus|slab`)**: opt-in deterministic vector motifs rendered behind member nodes — repeating phospholipid bilayer ribbon (`bilayer`/`membrane`), double-walled dashed nuclear pore envelope (`nucleus`), and catalytic substrate surface with lattice sites (`slab`).
+- **Rounded orthogonal connectors**: multi-segment orthogonal routes use crisp `r = 6.0 pt` quadratic bends with attribution-safe label placement, drift caps, and 2-pass barycenter crossing reduction on auto-placed rows.
 
 ## Data Chart & 2D Multi-Panel Grammar
 

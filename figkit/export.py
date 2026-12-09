@@ -13,51 +13,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape as _xml_esc
+
 from .layout import FigureLayout, PlacedEdge, PlacedGroup, PlacedNode, Rect
 from .measure import MM_PER_INCH, PT_PER_MM, decode_png_rgb_pure_python, measure_pdf, measure_png, measure_svg
-from .svgin import _split_css_decls
+from .svgin import _split_css_decls, parse_svg_css_classes
 
 _FONT_5X7 = {
-    "A": [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-    "B": [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-    "C": [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-    "D": [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-    "E": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-    "F": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-    "G": [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-    "H": [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-    "I": [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-    "J": [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-    "K": [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-    "L": [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-    "M": [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-    "N": [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-    "O": [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-    "P": [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-    "Q": [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-    "R": [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-    "S": [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-    "T": [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-    "U": [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-    "V": [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-    "W": [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-    "X": [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-    "Y": [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-    "Z": [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-    "0": [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-    "1": [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-    "2": [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-    "3": [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-    "4": [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-    "5": [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-    "6": [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-    "7": [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-    "8": [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-    "9": [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-    "-": [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-    ".": [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-    "/": [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-    " ": [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    "A": [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11], "B": [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E], "C": [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], "D": [0x1E,0x11,0x11,0x11,0x11,0x11,0x1E],
+    "E": [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F], "F": [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10], "G": [0x0E,0x11,0x10,0x17,0x11,0x11,0x0F], "H": [0x11,0x11,0x11,0x1F,0x11,0x11,0x11],
+    "I": [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], "J": [0x07,0x02,0x02,0x02,0x12,0x12,0x0C], "K": [0x11,0x12,0x14,0x18,0x14,0x12,0x11], "L": [0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
+    "M": [0x11,0x1B,0x15,0x15,0x11,0x11,0x11], "N": [0x11,0x19,0x15,0x13,0x11,0x11,0x11], "O": [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], "P": [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
+    "Q": [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D], "R": [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11], "S": [0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E], "T": [0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
+    "U": [0x11,0x11,0x11,0x11,0x11,0x11,0x0E], "V": [0x11,0x11,0x11,0x11,0x11,0x0A,0x04], "W": [0x11,0x11,0x11,0x15,0x15,0x1B,0x11], "X": [0x11,0x11,0x0A,0x04,0x0A,0x11,0x11],
+    "Y": [0x11,0x11,0x0A,0x04,0x04,0x04,0x04], "Z": [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F], "0": [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E], "1": [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E],
+    "2": [0x0E,0x11,0x01,0x02,0x04,0x08,0x1F], "3": [0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E], "4": [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02], "5": [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E],
+    "6": [0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E], "7": [0x1F,0x01,0x02,0x04,0x08,0x08,0x08], "8": [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], "9": [0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E],
+    "-": [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], ".": [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C], "/": [0x01,0x02,0x02,0x04,0x08,0x08,0x10], " ": [0x00,0x00,0x00,0x00,0x00,0x00,0x00],
 }
 
 
@@ -73,16 +46,7 @@ class ExportItem:
     attempts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "format": self.fmt,
-            "path": str(self.path) if self.path and self.ok else "",
-            "ok": self.ok,
-            "route": self.route,
-            "route_version": self.route_version,
-            "degraded": self.degraded,
-            "error": self.error,
-            "attempts": list(self.attempts),
-        }
+        return {"format": self.fmt, "path": str(self.path) if self.path and self.ok else "", "ok": self.ok, "route": self.route, "route_version": self.route_version, "degraded": self.degraded, "error": self.error, "attempts": list(self.attempts)}
 
 
 @dataclass
@@ -95,9 +59,6 @@ class ExportBundle:
         it = self.items.get(fmt)
         return it.path if (it and it.ok and it.path) else None
 
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 def _png_chunk(ctype: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
@@ -872,8 +833,10 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         if not m_id:
             continue
         mid = m_id.group(1).strip()
-        low = (mid + " " + attrs).lower()
-        mk = "stop" if any(k in low for k in ("stop", "tbar", "bar", "inhib")) else ("dot" if any(k in low for k in ("dot", "circle", "oval")) else "arrow")
+        low, bl = mid.lower(), body.lower()
+        is_ls = ("<line" in bl and "<polygon" not in bl and "<path" not in bl)
+        is_cd = (("<circle" in bl or "<ellipse" in bl) and "<polygon" not in bl and "<path" not in bl and "<line" not in bl)
+        mk = "stop" if (is_ls or any(k in low for k in ("stop", "tbar", "bar", "inhib", "blunt")) or re.search(r"(?:^|[_-])inh(?:$|[_-])", low)) else ("dot" if (is_cd or any(k in low for k in ("dot", "circle", "oval"))) else "arrow")
         m_col = ""
         for _mc in re.finditer(r'(?<![\w-])(?:stroke|fill)\s*(?:=\s*["\']|:\s*)(#[0-9a-fA-F]{3,6}|rgb\([^)]+\))', body, flags=re.I):
             _cv = _mc.group(1).strip()
@@ -920,7 +883,7 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
         p2x, p2y = bx - px * ahw, by - py * ahw
         return f'<polygon points="{ax:.2f},{ay:.2f} {p1x:.2f},{p1y:.2f} {p2x:.2f},{p2y:.2f}" fill="{col}" stroke="none"{t_attr}/>'
 
-    _mk_ref_pat = r'url\((?:&quot;|["\'])?#([^)\"\'&]+)(?:&quot;|["\'])?\)'
+    _mk_ref_pat = r'url\((?:&quot;|&apos;|["\'])?#([^)\"\'&]+)(?:&quot;|&apos;|["\'])?\)'
 
     def _geom_endpoints(kind: str, tag: str) -> Optional[tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]]:
         if kind == "path":
@@ -1010,180 +973,141 @@ def _expand_markers_for_pymupdf(svg_text: str) -> str:
     )
 
 
-def _export_svg_vector_tools(
-    svg_path: Path,
-    png_path: Optional[Path],
-    pdf_path: Optional[Path],
-    w_mm: float,
-    h_mm: float,
-    dpi: int,
-) -> tuple[bool, bool, str, str]:
-    """Optional vector SVG renderer (CairoSVG / rsvg-convert) preserving external <marker> and gradients."""
-    w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
-    h_px = max(64, int(round((h_mm / MM_PER_INCH) * dpi)))
-    png_ok = False
-    pdf_ok = False
+_XML_ATTR_RE = re.compile(r"""\s+([A-Za-z_][\w:.-]*)\s*=\s*(?:("([^"]*)")|('([^']*)'))""")
+
+
+def _close_polygons_for_pymupdf(svg_text: str) -> str:
+    if "<polygon" not in svg_text.lower(): return svg_text
+    def _cp(m: re.Match[str]) -> str:
+        at, tail = m.group(1), m.group(2)
+        if at is None: return m.group(0)
+        mp = next((a for a in _XML_ATTR_RE.finditer(at) if a.group(1).lower() == "points"), None)
+        if not mp: return m.group(0)
+        pv = mp.group(3) if mp.group(3) is not None else (mp.group(5) or "")
+        ns = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", pv)
+        if len(ns) < 6: return m.group(0)
+        d = f"M {ns[0]},{ns[1]} " + " ".join(f"L {ns[i]},{ns[i+1]}" for i in range(2, len(ns)-1, 2)) + " Z"
+        return "<path" + at[:mp.start()] + f' d="{d}"' + at[mp.end():] + ("/>" if tail == "/>" else tail[:tail.rfind("</")] + "</path>")
+    return re.sub(r"""<!--.*?-->|<polygon\b((?:[^/>"']|/(?!>)|"[^"]*"|'[^']*')*)(/>|>.*?</polygon\s*>)""", _cp, svg_text, flags=re.S | re.I)
+
+def _export_svg_vector_tools(svg_path: Path, png_path: Optional[Path], pdf_path: Optional[Path], w_mm: float, h_mm: float, dpi: int) -> tuple[bool, bool, str, str]:
+    w_px, h_px, png_ok, pdf_ok = max(64, int(round((w_mm / MM_PER_INCH) * dpi))), max(64, int(round((h_mm / MM_PER_INCH) * dpi))), False, False
     try:
         import cairosvg  # type: ignore
-
         ver = getattr(cairosvg, "__version__", "cairosvg")
         if png_path is not None:
             png_path.parent.mkdir(parents=True, exist_ok=True)
             cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=w_px, output_height=h_px, background_color="#FFFFFF")
-            if png_path.is_file() and png_path.stat().st_size > 0:
-                inject_png_phys(png_path, dpi)
-                png_ok = True
+            if png_path.is_file() and png_path.stat().st_size > 0: inject_png_phys(png_path, dpi); png_ok = True
         if pdf_path is not None:
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
-            cairosvg.svg2pdf(
-                url=str(svg_path), write_to=str(pdf_path), dpi=72.0,
-                output_width=w_mm * (72.0 / MM_PER_INCH), output_height=h_mm * (72.0 / MM_PER_INCH),
-            )
+            cairosvg.svg2pdf(url=str(svg_path), write_to=str(pdf_path), dpi=72.0, output_width=w_mm*(72.0/MM_PER_INCH), output_height=h_mm*(72.0/MM_PER_INCH))
             pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
-        if png_ok or pdf_ok:
-            return png_ok, pdf_ok, f"cairosvg-{ver}", ""
-    except Exception:
-        pass
-    rsvg = shutil.which("rsvg-convert")
-    if rsvg:
+        if png_ok or pdf_ok: return png_ok, pdf_ok, f"cairosvg-{ver}", ""
+    except Exception: pass
+    if (rsvg := shutil.which("rsvg-convert")):
         try:
             if png_path is not None:
                 png_path.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run(
-                    [rsvg, "-w", str(w_px), "-h", str(h_px), "-b", "white", "-o", str(png_path), str(svg_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-                )
-                if png_path.is_file() and png_path.stat().st_size > 0:
-                    inject_png_phys(png_path, dpi)
-                    png_ok = True
+                subprocess.run([rsvg, "-w", str(w_px), "-h", str(h_px), "-b", "white", "-o", str(png_path), str(svg_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+                if png_path.is_file() and png_path.stat().st_size > 0: inject_png_phys(png_path, dpi); png_ok = True
             if pdf_path is not None:
                 pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                w_pt = w_mm * (72.0 / MM_PER_INCH)
-                h_pt = h_mm * (72.0 / MM_PER_INCH)
-                subprocess.run(
-                    [rsvg, "-f", "pdf", "-w", f"{w_pt:.2f}", "-h", f"{h_pt:.2f}", "-a", "-o", str(pdf_path), str(svg_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-                )
+                subprocess.run([rsvg, "-f", "pdf", "-w", f"{w_mm*(72.0/MM_PER_INCH):.2f}", "-h", f"{h_mm*(72.0/MM_PER_INCH):.2f}", "-a", "-o", str(pdf_path), str(svg_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
                 pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
-            if png_ok or pdf_ok:
-                return png_ok, pdf_ok, "rsvg-convert", ""
-        except Exception:
-            pass
+            if png_ok or pdf_ok: return png_ok, pdf_ok, "rsvg-convert", ""
+        except Exception: pass
     return False, False, "", "svg_vector_tools_unavailable"
 
 
-def _export_pymupdf(
-    svg_path: Path,
-    png_path: Optional[Path],
-    pdf_path: Optional[Path],
-    w_mm: float,
-    h_mm: float,
-    dpi: int,
-) -> tuple[bool, bool, str, str]:
+def _inline_css_for_pymupdf(svg_text: str) -> str:
+    if "<style" not in svg_text.lower() or "class" not in svg_text.lower(): return svg_text
+    try: css = parse_svg_css_classes(ET.fromstring(svg_text))
+    except Exception: return svg_text
+    if not css: return svg_text
+    _is_pr = lambda k: k in ("fill", "stroke", "opacity", "color", "visibility", "display") or k.startswith(("fill-", "stroke-", "font-", "text-", "marker-"))
+    def _add(m: re.Match[str]) -> str:
+        t = m.group(0)
+        if t[1] == "!" or t[:6].lower() == "<style" or "class" not in t.lower(): return t
+        ats = list(_XML_ATTR_RE.finditer(t))
+        cls_v, sty_m = "", None
+        for a in ats:
+            an = a.group(1).lower()
+            if an == "class": cls_v = a.group(3) if a.group(3) is not None else (a.group(5) or "")
+            elif an == "style": sty_m = a
+        if not cls_v: return t
+        cs_, mg = set(cls_v.split()), {}
+        for cn, pr in css.items():
+            if cn in cs_: mg.update(pr)
+        if not mg: return t
+        cs = ((sty_m.group(3) if sty_m.group(3) is not None else (sty_m.group(5) or "")).strip()) if sty_m else ""
+        ex = {d.split(":", 1)[0].strip().lower() for d in _split_css_decls(cs) if ":" in d}
+        ad = ";".join(f"{k}:{v}" for k, v in mg.items() if k not in ex)
+        ea = _xml_esc(ad, {'"': "&quot;", "'": "&apos;"}) if ad else ""
+        rm = {id(a) for a in ats if a.group(1).lower() in mg and _is_pr(a.group(1).lower())}
+        if not ea and not rm: return t
+        out, pos = [], 0
+        for a in ats:
+            if id(a) in rm: out.append(t[pos:a.start()]); pos = a.end()
+            elif a is sty_m and ea:
+                q = '"' if a.group(2) is not None else "'"
+                out.append(t[pos:a.start()] + f" style={q}{ea};{cs}{q}" if cs else t[pos:a.start()] + f" style={q}{ea}{q}"); pos = a.end()
+        out.append(t[pos:])
+        res = "".join(out)
+        if sty_m is None and ea:
+            ins = -2 if res.endswith("/>") else -1
+            res = res[:ins] + f' style="{ea}"' + res[ins:]
+        return res
+    return re.sub(r"""<!--.*?-->|<style\b[^>]*>.*?</style>|<!\[CDATA\[.*?\]\]>|<[A-Za-z][\w:-]*\b(?:[^>"']|"[^"]*"|'[^']*')*>""", _add, svg_text, flags=re.S | re.I)
+
+
+def _export_pymupdf(svg_path: Path, png_path: Optional[Path], pdf_path: Optional[Path], w_mm: float, h_mm: float, dpi: int) -> tuple[bool, bool, str, str]:
     try:
-        try:
-            import pymupdf as fitz  # type: ignore
-        except ImportError:
-            import fitz  # type: ignore
-
-        ver = getattr(fitz, "VersionBind", getattr(fitz, "__doc__", "fitz"))
-        ver_str = str(ver).splitlines()[0][:32]
+        try: import pymupdf as fitz  # type: ignore
+        except ImportError: import fitz  # type: ignore
+        ver_str = str(getattr(fitz, "VersionBind", getattr(fitz, "__doc__", "fitz"))).splitlines()[0][:32]
         raw_svg = svg_path.read_text(encoding="utf-8-sig", errors="replace")
-        flat_svg = _normalize_legacy_svg_css_for_render(_flatten_svg_gradients_for_pymupdf(raw_svg))
-        flat_svg = _merge_inline_tspans_for_pymupdf(flat_svg)
-        flat_svg = _expand_markers_for_pymupdf(flat_svg)
-        flat_svg = _expand_dasharray_for_pymupdf(flat_svg)
+        flat_svg = _flatten_svg_gradients_for_pymupdf(_inline_css_for_pymupdf(_normalize_legacy_svg_css_for_render(raw_svg)))
+        flat_svg = _expand_dasharray_for_pymupdf(_close_polygons_for_pymupdf(_expand_markers_for_pymupdf(_merge_inline_tspans_for_pymupdf(flat_svg))))
         doc = fitz.open(stream=flat_svg.encode("utf-8"), filetype="svg")
-        page = doc[0]
-        target_w_px = max(64, int(round((w_mm / MM_PER_INCH) * dpi)))
-        zoom = target_w_px / max(1.0, page.rect.width)
-
-        png_ok = False
-        pdf_ok = False
+        page = doc[0]; zoom = max(64, int(round((w_mm / MM_PER_INCH) * dpi))) / max(1.0, page.rect.width)
+        png_ok = pdf_ok = False
         if png_path is not None:
             png_path.parent.mkdir(parents=True, exist_ok=True)
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-            pix.save(str(png_path))
-            inject_png_phys(png_path, dpi)
-            png_ok = png_path.is_file() and png_path.stat().st_size > 0
+            page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).save(str(png_path))
+            inject_png_phys(png_path, dpi); png_ok = png_path.is_file() and png_path.stat().st_size > 0
         if pdf_path is not None:
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
-            pdf_bytes = doc.convert_to_pdf()
-            src_pdf = fitz.open("pdf", pdf_bytes)
+            pdf_bytes = doc.convert_to_pdf(); src_pdf = fitz.open("pdf", pdf_bytes)
             src_w_mm = src_pdf[0].rect.width / (72.0 / MM_PER_INCH)
             if w_mm > 10.0 and h_mm > 10.0 and abs(src_w_mm - w_mm) > 2.0:
-                out_pdf = fitz.open()
-                w_pt = w_mm * (72.0 / MM_PER_INCH)
-                h_pt = h_mm * (72.0 / MM_PER_INCH)
-                new_page = out_pdf.new_page(width=w_pt, height=h_pt)
-                new_page.show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
-                try:
-                    out_pdf.subset_fonts()
-                    out_pdf.save(str(pdf_path), garbage=4, deflate=True)
-                except Exception:
-                    out_pdf.save(str(pdf_path), deflate=True)
+                out_pdf = fitz.open(); w_pt, h_pt = w_mm*(72.0/MM_PER_INCH), h_mm*(72.0/MM_PER_INCH)
+                out_pdf.new_page(width=w_pt, height=h_pt).show_pdf_page(fitz.Rect(0, 0, w_pt, h_pt), src_pdf, 0)
+                try: out_pdf.subset_fonts(); out_pdf.save(str(pdf_path), garbage=4, deflate=True)
+                except Exception: out_pdf.save(str(pdf_path), deflate=True)
                 out_pdf.close()
             else:
-                try:
-                    src_pdf.subset_fonts()
-                    src_pdf.save(str(pdf_path), garbage=4, deflate=True)
-                except Exception:
-                    pdf_path.write_bytes(pdf_bytes)
-            src_pdf.close()
-            pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
-        doc.close()
-        return png_ok, pdf_ok, f"pymupdf-{ver_str}", ""
-    except Exception as exc:
-        return False, False, "", f"pymupdf_error: {exc}"
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
+                try: src_pdf.subset_fonts(); src_pdf.save(str(pdf_path), garbage=4, deflate=True)
+                except Exception: pdf_path.write_bytes(pdf_bytes)
+            src_pdf.close(); pdf_ok = pdf_path.is_file() and pdf_path.stat().st_size > 0
+        doc.close(); return png_ok, pdf_ok, f"pymupdf-{ver_str}", ""
+    except Exception as exc: return False, False, "", f"pymupdf_error: {exc}"
 
 def _select_mpl_font_stack(primary: str, has_cjk: bool) -> list[str]:
-    """Build a verified matplotlib font.sans-serif stack placing an installed CJK font FIRST when CJK text is present."""
     import matplotlib.font_manager as fm  # type: ignore
-
     latin_base = ["Arial", "Liberation Sans", "Helvetica", "DejaVu Sans"]
     p = (primary or "Arial").strip()
-    if p and p.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"):
-        latin_base = [p] + latin_base
-
-    if not has_cjk:
-        return latin_base
-
-    cjk_candidates = (
-        "WenQuanYi Zen Hei",
-        "WenQuanYi Micro Hei",
-        "Noto Sans CJK SC",
-        "Noto Sans SC",
-        "Source Han Sans SC",
-        "Microsoft YaHei",
-        "PingFang SC",
-        "SimHei",
-        "IPAGothic",
-    )
-    registered = {f.name for f in fm.fontManager.ttflist}
-    cjk_found: list[str] = [c for c in cjk_candidates if c in registered]
-
+    if p and p.lower() not in ("arial", "liberation sans", "helvetica", "dejavu sans", "sans-serif"): latin_base = [p] + latin_base
+    if not has_cjk: return latin_base
+    cjk_c = ("WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", "SimHei", "IPAGothic")
+    reg = {f.name for f in fm.fontManager.ttflist}; cjk_found = [c for c in cjk_c if c in reg]
     if not cjk_found:
-        font_files = (
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "C:/Windows/Fonts/msyh.ttc",
-            "C:/Windows/Fonts/simhei.ttf",
-        )
-        for fp in font_files:
+        for fp in ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf"):
             if Path(fp).is_file():
                 try:
-                    fm.fontManager.addfont(fp)
-                    nm = fm.FontProperties(fname=fp).get_name()
-                    if nm and nm not in cjk_found:
-                        cjk_found.append(nm)
-                except Exception:
-                    continue
+                    fm.fontManager.addfont(fp); nm = fm.FontProperties(fname=fp).get_name()
+                    if nm and nm not in cjk_found: cjk_found.append(nm)
+                except Exception: continue
 
     if not cjk_found:
         for f in fm.fontManager.ttflist:
@@ -1194,41 +1118,19 @@ def _select_mpl_font_stack(primary: str, has_cjk: bool) -> list[str]:
     return cjk_found + [f for f in latin_base if f not in cjk_found]
 
 
-def _export_matplotlib(
-    layout: FigureLayout,
-    targets: dict[str, Path],
-    dpi: int,
-    bound_panels: Optional[list[Any]] = None,
-    w_mm: Optional[float] = None,
-    h_mm: Optional[float] = None,
-) -> tuple[dict[str, bool], str, str]:
+def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int, bound_panels: Optional[list[Any]] = None, w_mm: Optional[float] = None, h_mm: Optional[float] = None) -> tuple[dict[str, bool], str, str]:
     results = {k: False for k in targets}
     try:
-        import logging
-        import matplotlib  # type: ignore
-
-        matplotlib.use("Agg")
-        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+        import logging, matplotlib  # type: ignore
+        matplotlib.use("Agg"); logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
         import matplotlib.pyplot as plt  # type: ignore
         from matplotlib.colors import to_rgba  # type: ignore
-        from matplotlib.patches import Circle, FancyBboxPatch, Polygon, Rectangle  # type: ignore
-
+        from matplotlib.patches import Circle, Ellipse, FancyBboxPatch, Polygon, Rectangle  # type: ignore
+        from .svgout import _PTM_BADGE_STYLES
         from .layout import measure_text_pt
-
         ver = getattr(matplotlib, "__version__", "unknown")
-        plt.rcParams["pdf.fonttype"] = 42  # TrueType embedded fonts!
-        plt.rcParams["ps.fonttype"] = 42
-        plt.rcParams["font.family"] = "sans-serif"
-        plt.rcParams["axes.unicode_minus"] = False
-
-        cjk_chunks = (
-            list(layout.title_lines or [])
-            + list(layout.caption_lines or [])
-            + [n.spec.label for n in layout.nodes]
-            + [g.spec.label for g in layout.groups]
-            + [e.label_text for e in layout.edges]
-            + [li.label for li in (layout.legend_items or [])]
-        )
+        plt.rcParams.update({"pdf.fonttype": 42, "ps.fonttype": 42, "font.family": "sans-serif", "axes.unicode_minus": False})
+        cjk_chunks = list(layout.title_lines or []) + list(layout.caption_lines or []) + [n.spec.label for n in layout.nodes] + [g.spec.label for g in layout.groups] + [e.label_text for e in layout.edges] + [li.label for li in (layout.legend_items or [])]
         if bound_panels:
             for bp in bound_panels:
                 cjk_chunks.append(bp.panel.title or "")
@@ -1259,30 +1161,78 @@ def _export_matplotlib(
         def _fb(x: float, y: float, w: float, h: float, rd: float, fc: str, ec: str = "none", lw: float = 0.0, z: float = 1, al: float = 1.0, ls: str = "-") -> None:
             ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rd:.1f}", facecolor=fc, alpha=al, edgecolor=ec, linewidth=lw * fs, linestyle=ls, zorder=z))
 
+        def _rpxy(pts: list[tuple[float, float]], rad: float = 6.0) -> tuple[list[float], list[float]]:
+            if len(pts) < 3: return [p[0] for p in pts], [p[1] for p in pts]
+            ox, oy = [pts[0][0]], [pts[0][1]]
+            for i in range(1, len(pts) - 1):
+                p0, p1, p2 = pts[i-1], pts[i], pts[i+1]
+                d1, d2 = math.hypot(p1[0]-p0[0], p1[1]-p0[1]), math.hypot(p2[0]-p1[0], p2[1]-p1[1])
+                rr = min(rad, d1*0.42, d2*0.42)
+                if rr < 0.8 or d1 < 1e-3 or d2 < 1e-3: ox.append(p1[0]); oy.append(p1[1]); continue
+                q1x, q1y, q2x, q2y = p1[0]-(p1[0]-p0[0])/d1*rr, p1[1]-(p1[1]-p0[1])/d1*rr, p1[0]+(p2[0]-p1[0])/d2*rr, p1[1]+(p2[1]-p1[1])/d2*rr
+                for k in range(7):
+                    t = k / 6.0; u = 1.0 - t
+                    ox.append(u*u*q1x + 2*u*t*p1[0] + t*t*q2x); oy.append(u*u*q1y + 2*u*t*p1[1] + t*t*q2y)
+            return ox + [pts[-1][0]], oy + [pts[-1][1]]
+
         if layout.schematic_letter:
             sr = layout.schematic_rect; _fb(sr.x, sr.y, sr.w, sr.h, 4.0, "#FFFFFF", z=0)
         for g in layout.groups:
-            r, hr = g.rect, g.header_rect
-            _fb(r.x, r.y, r.w, r.h, 7.0, g.fill, z=1, al=0.72)
-            _fb(hr.x + 0.6, hr.y + 0.6, max(1.0, hr.w - 1.2), max(1.0, hr.h - 0.6), 4.0, g.header_bg, z=2)
-            _fb(r.x, r.y, r.w, r.h, 7.0, "none", g.stroke, 1.0, 3, ls=("--" if g.spec.gtype == "compartment" else "-"))
+            r, hr, gs = g.rect, g.header_rect, (getattr(g, "style", "") or "").strip().lower()
+            is_b = gs in ("bilayer", "membrane")
+            rad, hrad = (10.0, 5.0) if gs == "nucleus" else ((5.0, 3.5) if gs == "slab" else (7.0, 4.0))
+            fl, al, hbg, htc = ("#FCFBF7", 0.45, "#F3ECE0", "#5C4930") if is_b else (g.fill, 0.68 if gs == "slab" else 0.72, g.header_bg, g.header_text)
+            bs, blw, bls = ("#B59E82", 0.75, "--") if is_b else ((g.stroke, 1.0, "--") if gs == "nucleus" else ((g.stroke, 1.05, "-") if gs == "slab" else (g.stroke, 1.0, "--" if g.spec.gtype == "compartment" else "-")))
+            _fb(r.x, r.y, r.w, r.h, rad, fl, z=1, al=al); _fb(hr.x+0.6, hr.y+0.6, max(1.0, hr.w-1.2), max(1.0, hr.h-0.6), hrad, hbg, z=2)
+            if is_b:
+                bcy = g.bilayer_cy if g.bilayer_cy is not None else (hr.y2 + (r.y2 - hr.y2) * 0.5)
+                _fb(r.x+2.5, bcy-6.5, max(4.0, r.w-5.0), 13.0, 3.0, "#EFE6D5", z=1.4, al=0.72); _ln([r.x+4.0, r.x2-4.0], [bcy, bcy], "#A68B6B", 0.6, 1.5, "--")
+                lx = r.x + 6.0
+                while lx <= r.x2 - 6.0:
+                    for sg in (-1.0, 1.0):
+                        _ln([lx-0.8, lx-0.7], [bcy+sg*4.8, bcy+sg*0.8], "#9C8468", 0.6, 1.5); _ln([lx+0.8, lx+0.7], [bcy+sg*4.8, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
+                        ax.add_patch(Circle((lx, bcy+sg*6.8), radius=1.95, facecolor="#E6D6BC", edgecolor="#8C7355", linewidth=0.6*fs, zorder=1.6))
+                    lx += 6.2
+            elif gs == "nucleus":
+                _fb(r.x+3.0, r.y+3.0, max(2.0, r.w-6.0), max(2.0, r.h-6.0), 7.5, "none", g.stroke, 0.7, 1.8, al=0.65, ls="--")
+            elif gs == "slab":
+                sy = r.y2 - 9.0
+                _fb(r.x+0.6, sy, max(1.0, r.w-1.2), 8.4, 3.5, g.header_bg, z=1.7); _ln([r.x+0.6, r.x2-0.6], [sy, sy], g.stroke, 0.85, 1.8)
+                sx = r.x + 7.0
+                while sx <= r.x2 - 7.0: ax.add_patch(Circle((sx, sy+4.5), radius=1.35, facecolor=g.stroke, edgecolor="none", alpha=0.4, zorder=1.9)); sx += 8.0
+            _fb(r.x, r.y, r.w, r.h, rad, "none", bs, blw, 3, ls=bls)
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
-            tx = hr.x + 8.0 if ha == "left" else (hr.x2 - 8.0 if ha == "right" else hr.cx)
-            _tx(tx, hr.cy, _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size * 0.94, g.header_text, ha, "center", True, 4, 5.0)
+            _tx(hr.x+8.0 if ha=="left" else (hr.x2-8.0 if ha=="right" else hr.cx), hr.cy, _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size*0.94, htc, ha, "center", True, 4, 5.0)
         for n in layout.nodes:
-            r = n.rect; _fb(r.x, r.y, r.w, r.h, min(n.rx, r.h * 0.45), n.fill, n.stroke, 1.05, 4)
-            if n.show_accent_bar: _fb(r.x + 1.2, r.y + 2.5, 2.8, max(4.0, r.h - 5.0), 1.2, n.accent, z=4.5)
-            nls = n.lines or [n.spec.label]; ys0 = r.y + (r.h - len(nls) * n.line_height) * 0.5 + n.line_height * 0.5
-            cxt, aw, tlc = r.cx + (1.4 if n.show_accent_bar else 0.0), max(16.0, r.w - (10.0 if n.show_accent_bar else 8.0)), getattr(n, "title_line_count", 1)
+            r, sh = n.rect, (getattr(n, "shape", "rect") or "rect").lower()
+            if sh == "ellipse": ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
+            elif sh == "diamond": ax.add_patch(Polygon([(r.cx, r.y), (r.x2, r.cy), (r.cx, r.y2), (r.x, r.cy)], closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
+            elif sh == "hexagon":
+                ch = min(9.0, r.w*0.16, r.h*0.46)
+                ax.add_patch(Polygon([(r.x+ch, r.y), (r.x2-ch, r.y), (r.x2, r.cy), (r.x2-ch, r.y2), (r.x+ch, r.y2), (r.x, r.cy)], closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
+            else: _fb(r.x, r.y, r.w, r.h, min(r.h*0.5, r.w*0.45) if sh == "pill" else min(n.rx, r.h*0.45), n.fill, n.stroke, 1.05, 4)
+            ab = n.show_accent_bar and sh == "rect"
+            if ab: _fb(r.x+1.2, r.y+2.5, 2.8, max(4.0, r.h-5.0), 1.2, n.accent, z=4.5)
+            nls = n.lines or [n.spec.label]; ys0 = r.y + (r.h - len(nls)*n.line_height)*0.5 + n.line_height*0.5
+            cxt, aw, tlc = r.cx + (1.4 if ab else 0.0), max(16.0, r.w*(0.68 if sh == "diamond" else 1.0) - (10.0 if ab else 8.0)), getattr(n, "title_line_count", 1)
             for li, ln in enumerate(nls):
                 isf = li < tlc; bsz = n.font_size if isf else n.detail_font_size; ew = measure_text_pt(ln, bsz, bold=isf) * 1.14
-                _tx(cxt, ys0 + li * n.line_height, _to_mpl_mathtext(ln), bsz * 0.94 * (min(1.0, aw / ew) if ew > aw else 1.0), n.text_color if isf else "#374151", b=isf, z=5)
+                _tx(cxt, ys0 + li*n.line_height, _to_mpl_mathtext(ln), bsz*0.94*(min(1.0, aw/ew) if ew > aw else 1.0), n.text_color if isf else "#374151", b=isf, z=5)
+            if (pr_ := (getattr(n, "ptm", "") or "").strip()):
+                bh = 9.4; bxr = (r.cx+r.w*0.34) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5)); byt = (r.y+r.h*0.14-bh*0.5) if sh == "diamond" else (r.y-3.6)
+                tgs = [t.strip() for t in re.split(r"[,;|]+", pr_) if t.strip()][:4]
+                raw_w = [max(10.5, len(tg)*3.8+5.2) for tg in tgs]
+                sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, sum(raw_w) + 2.5*max(0, len(tgs)-1)))
+                for tg, rw_ in zip(tgs, raw_w):
+                    bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p; bx = bxr - bw
+                    _fb(bx, byt, bw, bh, bh*0.5, bf, bs, 0.65, 5.5); _tx(bx+bw*0.5, byt+bh*0.5, tg, max(4.4, 5.4*sc_p), bt, b=True, z=5.8, msz=4.0); bxr = bx - 2.5*sc_p
         for e in layout.edges:
             if len(e.points) < 2: continue
-            xs, ys = [p[0] for p in e.points], [p[1] for p in e.points]
-            x1, y1 = e.points[-2]; x2, y2 = e.points[-1]; seg = math.hypot(x2 - x1, y2 - y1) or 1.0
+            pts_e = list(e.points)
+            x1, y1 = pts_e[-2]; x2, y2 = pts_e[-1]; seg = math.hypot(x2 - x1, y2 - y1) or 1.0
             ux, uy = (x2 - x1) / seg, (y2 - y1) / seg; px, py = -uy, ux
-            if e.spec.op == "..>" and seg > 6.5: xs[-1], ys[-1] = x2 - ux * 6.5, y2 - uy * 6.5
+            if e.spec.op == "..>" and seg > 6.5: pts_e[-1] = (x2 - ux * 6.5, y2 - uy * 6.5)
+            xs, ys = _rpxy(pts_e, 6.0)
             _ln(xs, ys, e.stroke, e.stroke_width, 6, "--" if e.dash else "-")
             if e.spec.op in ("->", "=>", "..>", "<->"):
                 bx, by = x2 - ux * 7.0, y2 - uy * 7.0
@@ -1650,97 +1600,46 @@ def _export_fallback_pdf(
     return True
 
 
-def _export_fallback_png(
-    layout: FigureLayout,
-    png_path: Path,
-    dpi: int = 300,
-    w_mm: Optional[float] = None,
-    h_mm: Optional[float] = None,
-) -> bool:
+def _export_fallback_png(layout: FigureLayout, png_path: Path, dpi: int = 300, w_mm: Optional[float] = None, h_mm: Optional[float] = None) -> bool:
     """Pure-Python stdlib degraded PNG writer drawing boxes, edges, and 5x7 bitmap labels."""
-    eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
-    eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
-    w = max(64, int(round((eff_w_mm / MM_PER_INCH) * dpi)))
-    h = max(64, int(round((eff_h_mm / MM_PER_INCH) * dpi)))
-    sx = w / max(1.0, layout.width_pt)
-    sy = h / max(1.0, layout.height_pt)
-
-    buf = bytearray([255] * (w * h * 3))
-    stride = w * 3
-
+    ew = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
+    eh = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
+    w, h = max(64, int(round((ew / MM_PER_INCH) * dpi))), max(64, int(round((eh / MM_PER_INCH) * dpi)))
+    sx, sy = w / max(1.0, layout.width_pt), h / max(1.0, layout.height_pt)
+    buf, stride = bytearray([255] * (w * h * 3)), w * 3
     def fill_rect(x1: int, y1: int, x2: int, y2: int, col: tuple[int, int, int]) -> None:
-        x1, x2 = max(0, x1), min(w, x2)
-        y1, y2 = max(0, y1), min(h, y2)
-        if x1 >= x2 or y1 >= y2:
-            return
-        row_bytes = bytes(col) * (x2 - x1)
-        for y in range(y1, y2):
-            off = y * stride + x1 * 3
-            buf[off : off + len(row_bytes)] = row_bytes
-
+        x1, x2, y1, y2 = max(0, x1), min(w, x2), max(0, y1), min(h, y2)
+        if x1 >= x2 or y1 >= y2: return
+        rb = bytes(col) * (x2 - x1)
+        for y in range(y1, y2): off = y * stride + x1 * 3; buf[off : off + len(rb)] = rb
     def stroke_rect(x1: int, y1: int, x2: int, y2: int, col: tuple[int, int, int], t: int = 2) -> None:
-        fill_rect(x1, y1, x2, y1 + t, col)
-        fill_rect(x1, y2 - t, x2, y2, col)
-        fill_rect(x1, y1, x1 + t, y2, col)
-        fill_rect(x2 - t, y1, x2, y2, col)
-
+        fill_rect(x1, y1, x2, y1 + t, col); fill_rect(x1, y2 - t, x2, y2, col); fill_rect(x1, y1, x1 + t, y2, col); fill_rect(x2 - t, y1, x2, y2, col)
     def draw_text(text: str, rx1: int, ry1: int, rx2: int, ry2: int, col: tuple[int, int, int] = (15, 23, 42)) -> None:
-        s = text.upper().strip() or "LABEL"
-        bw = max(8, rx2 - rx1 - 6)
-        bh = max(8, ry2 - ry1 - 4)
-        scale = max(1, min(3, bh // 9))
-        cw = 6 * scale
-        max_chars = max(1, bw // cw)
-        s = s[:max_chars]
-        tx = rx1 + max(3, (rx2 - rx1 - len(s) * cw) // 2)
-        ty = ry1 + max(2, (ry2 - ry1 - 7 * scale) // 2)
+        s = text.upper().strip() or "LABEL"; sc = max(1, min(3, max(8, ry2 - ry1 - 4) // 9)); cw = 6 * sc
+        s = s[:max(1, max(8, rx2 - rx1 - 6) // cw)]; tx = rx1 + max(3, (rx2 - rx1 - len(s) * cw) // 2); ty = ry1 + max(2, (ry2 - ry1 - 7 * sc) // 2)
         for ch in s:
-            glyph = _FONT_5X7.get(ch, _FONT_5X7["-"])
-            for row_i, bits in enumerate(glyph):
-                for col_i in range(5):
-                    if bits & (1 << (4 - col_i)):
-                        fill_rect(
-                            tx + col_i * scale,
-                            ty + row_i * scale,
-                            tx + (col_i + 1) * scale,
-                            ty + (row_i + 1) * scale,
-                            col,
-                        )
+            for ri, bits in enumerate(_FONT_5X7.get(ch, _FONT_5X7["-"])):
+                for ci in range(5):
+                    if bits & (1 << (4 - ci)): fill_rect(tx + ci * sc, ty + ri * sc, tx + (ci + 1) * sc, ty + (ri + 1) * sc, col)
             tx += cw
-
     for g in layout.groups:
-        x1, y1, x2, y2 = int(g.rect.x * sx), int(g.rect.y * sy), int(g.rect.x2 * sx), int(g.rect.y2 * sy)
-        fill_rect(x1, y1, x2, y2, _hex_to_rgb(g.fill, (248, 250, 252)))
-        stroke_rect(x1, y1, x2, y2, _hex_to_rgb(g.stroke, (100, 116, 139)), t=max(2, int(sx)))
-        hx1, hy1, hx2, hy2 = int(g.header_rect.x * sx), int(g.header_rect.y * sy), int(g.header_rect.x2 * sx), int(g.header_rect.y2 * sy)
-        draw_text(" ".join(g.label_lines), hx1, hy1, hx2, hy2, _hex_to_rgb(g.header_text, (30, 41, 59)))
-
+        x1, y1, x2, y2 = int(g.rect.x*sx), int(g.rect.y*sy), int(g.rect.x2*sx), int(g.rect.y2*sy)
+        fill_rect(x1, y1, x2, y2, _hex_to_rgb(g.fill, (248, 250, 252))); stroke_rect(x1, y1, x2, y2, _hex_to_rgb(g.stroke, (100, 116, 139)), t=max(2, int(sx)))
+        draw_text(" ".join(g.label_lines), int(g.header_rect.x*sx), int(g.header_rect.y*sy), int(g.header_rect.x2*sx), int(g.header_rect.y2*sy), _hex_to_rgb(g.header_text, (30, 41, 59)))
     for n in layout.nodes:
-        x1, y1, x2, y2 = int(n.rect.x * sx), int(n.rect.y * sy), int(n.rect.x2 * sx), int(n.rect.y2 * sy)
-        fill_rect(x1, y1, x2, y2, _hex_to_rgb(n.fill, (241, 245, 249)))
-        stroke_rect(x1, y1, x2, y2, _hex_to_rgb(n.stroke, (37, 99, 235)), t=max(2, int(sx)))
+        x1, y1, x2, y2 = int(n.rect.x*sx), int(n.rect.y*sy), int(n.rect.x2*sx), int(n.rect.y2*sy)
+        fill_rect(x1, y1, x2, y2, _hex_to_rgb(n.fill, (241, 245, 249))); stroke_rect(x1, y1, x2, y2, _hex_to_rgb(n.stroke, (37, 99, 235)), t=max(2, int(sx)))
         draw_text(" ".join(n.lines), x1, y1, x2, y2, _hex_to_rgb(n.text_color, (15, 23, 42)))
-
     for e in layout.edges:
-        col = _hex_to_rgb(e.stroke, (37, 99, 235))
-        t = max(2, int(round(1.5 * sx)))
+        col, t = _hex_to_rgb(e.stroke, (37, 99, 235)), max(2, int(round(1.5 * sx)))
         for i in range(len(e.points) - 1):
-            ax, ay = int(e.points[i][0] * sx), int(e.points[i][1] * sy)
-            bx, by = int(e.points[i + 1][0] * sx), int(e.points[i + 1][1] * sy)
+            ax, ay, bx, by = int(e.points[i][0]*sx), int(e.points[i][1]*sy), int(e.points[i+1][0]*sx), int(e.points[i+1][1]*sy)
             fill_rect(min(ax, bx), min(ay, by), max(ax, bx) + t, max(ay, by) + t, col)
         if e.label_rect and e.label_text:
-            lx1, ly1 = int(e.label_rect.x * sx), int(e.label_rect.y * sy)
-            lx2, ly2 = int(e.label_rect.x2 * sx), int(e.label_rect.y2 * sy)
-            fill_rect(lx1, ly1, lx2, ly2, (255, 255, 255))
-            draw_text(e.label_text, lx1, ly1, lx2, ly2, (30, 41, 59))
+            lx1, ly1, lx2, ly2 = int(e.label_rect.x*sx), int(e.label_rect.y*sy), int(e.label_rect.x2*sx), int(e.label_rect.y2*sy)
+            fill_rect(lx1, ly1, lx2, ly2, (255, 255, 255)); draw_text(e.label_text, lx1, ly1, lx2, ly2, (30, 41, 59))
+    png_path.parent.mkdir(parents=True, exist_ok=True); png_path.write_bytes(encode_rgb_png(w, h, bytes(buf), dpi=dpi)); return True
 
-    png_path.parent.mkdir(parents=True, exist_ok=True)
-    png_path.write_bytes(encode_rgb_png(w, h, bytes(buf), dpi=dpi))
-    return True
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 def _disabled_set(disabled_routes: Optional[set[str]]) -> set[str]:
     out = {r.strip().lower() for r in (disabled_routes or set()) if r.strip()}

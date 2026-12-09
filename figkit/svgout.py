@@ -486,99 +486,95 @@ def _top_rounded_rect_path(x: float, y: float, w: float, h: float, r: float) -> 
     )
 
 
+def _bot_rounded_rect_path(x: float, y: float, w: float, h: float, r: float) -> str:
+    rr = max(0.0, min(r, w * 0.5, h))
+    return f"M {_f(x)},{_f(y)} L {_f(x+w)},{_f(y)} L {_f(x+w)},{_f(y+h-rr)} A {_f(rr)},{_f(rr)} 0 0 1 {_f(x+w-rr)},{_f(y+h)} L {_f(x+rr)},{_f(y+h)} A {_f(rr)},{_f(rr)} 0 0 1 {_f(x)},{_f(y+h-rr)} Z"
+
+def _polyline_to_rounded_path(pts: list[tuple[float, float]], radius: float = 6.0) -> str:
+    if len(pts) < 3: return "M " + " L ".join(f"{_f(x)},{_f(y)}" for x, y in pts)
+    ps = [f"M {_f(pts[0][0])},{_f(pts[0][1])}"]
+    for i in range(1, len(pts) - 1):
+        p0, p1, p2 = pts[i-1], pts[i], pts[i+1]
+        d1, d2 = math.hypot(p1[0]-p0[0], p1[1]-p0[1]), math.hypot(p2[0]-p1[0], p2[1]-p1[1])
+        r = min(radius, d1*0.42, d2*0.42)
+        if r < 0.8 or d1 < 1e-3 or d2 < 1e-3: ps.append(f"L {_f(p1[0])},{_f(p1[1])}"); continue
+        ps.append(f"L {_f(p1[0]-(p1[0]-p0[0])/d1*r)},{_f(p1[1]-(p1[1]-p0[1])/d1*r)} Q {_f(p1[0])},{_f(p1[1])} {_f(p1[0]+(p2[0]-p1[0])/d2*r)},{_f(p1[1]+(p2[1]-p1[1])/d2*r)}")
+    return " ".join(ps + [f"L {_f(pts[-1][0])},{_f(pts[-1][1])}"])
+
+_PTM_BADGE_STYLES = {
+    "p": ("#FEF5D9", "#B8821D", "#78350F"), "ub": ("#EFEBF7", "#6F5A8A", "#4C1D95"),
+    "ac": ("#E8F1FA", "#2E6DA4", "#1E3A8A"), "me": ("#E6F4EC", "#2E8555", "#065F46"),
+    "palm": ("#E4F5F0", "#22856D", "#065F46"), "sumo": ("#F9ECF2", "#A84972", "#831843"),
+    "oh": ("#EBF5F9", "#387596", "#0C4A6E"),
+}
+_PTM_BADGE_STYLES.update({"phos": _PTM_BADGE_STYLES["p"], "s-palm": _PTM_BADGE_STYLES["palm"], "glcnac": _PTM_BADGE_STYLES["oh"]})
+
 def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
-    gid = g.spec.id
-    r = g.rect
-    hr = g.header_rect
-    src_attr = ",".join(g.spec.sources)
-    parent_attr = g.spec.parent or ""
-    dash_attr = ' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else ""
-    # Inset header fill by 0.5 pt inside outer box and draw dashed/solid border LAST so
-    # top-left and top-right rounded corners are completely crisp and never covered (P3).
-    inset = 0.55
-    hdr_path = _top_rounded_rect_path(hr.x + inset, hr.y + inset, max(2.0, hr.w - 2.0 * inset), max(2.0, hr.h - inset), 6.5)
+    eg, r, hr, ins = _esc(g.spec.id), g.rect, g.header_rect, 0.55
+    gs = (getattr(g, "style", "") or "").strip().lower(); is_b = gs in ("bilayer", "membrane")
+    st_a = f' data-style="{_esc("bilayer" if is_b else gs)}"' if gs in ("bilayer", "membrane", "nucleus", "slab") else ""
+    rx, hrx = (10.0, 9.2) if gs == "nucleus" else ((5.0, 4.5) if gs == "slab" else (7.0, 6.5))
+    fl, fo, hbg, htc = ("#FCFBF7", "0.45", "#F3ECE0", "#5C4930") if is_b else (g.fill, "0.68" if gs == "slab" else "0.72", g.header_bg, g.header_text)
+    bs, bw, bd = ("#B59E82", "0.75", ' stroke-dasharray="4,3"') if is_b else ((g.stroke, "1.00", ' stroke-dasharray="8,4"') if gs == "nucleus" else ((g.stroke, "1.05", "") if gs == "slab" else (g.stroke, "1.00", ' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else "")))
+    hp = _top_rounded_rect_path(hr.x+ins, hr.y+ins, max(2.0, hr.w-2*ins), max(2.0, hr.h-ins), hrx)
     out = [
-        f'    <g id="group-{_esc(gid)}" class="group" data-kind="group" '
-        f'data-group-id="{_esc(gid)}" data-parent="{_esc(parent_attr)}" '
-        f'data-label="{_esc(g.spec.label)}" data-sources="{_esc(src_attr)}">',
-        f'      <rect id="fill-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-        f'fill="{_esc(g.fill)}" fill-opacity="0.72" stroke="none"/>',
-        f'      <path id="header-group-{_esc(gid)}" d="{hdr_path}" '
-        f'fill="{_esc(g.header_bg)}" stroke="none"/>',
-        f'      <rect id="box-group-{_esc(gid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="7.00" ry="7.00" '
-        f'fill="none" stroke="{_esc(g.stroke)}" stroke-width="1.00"{dash_attr}/>',
+        f'    <g id="group-{eg}" class="group" data-kind="group"{st_a} data-group-id="{eg}" data-parent="{_esc(g.spec.parent or "")}" data-label="{_esc(g.spec.label)}" data-sources="{_esc(",".join(g.spec.sources))}">',
+        f'      <rect id="fill-group-{eg}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rx)}" ry="{_f(rx)}" fill="{_esc(fl)}" fill-opacity="{fo}" stroke="none"/>',
     ]
-    lh = g.font_size * 1.25
-    y0 = hr.y + (hr.h - len(g.label_lines) * lh) * 0.5 + g.font_size * 0.85
-    if g.header_align == "end":
-        hx, h_anchor = hr.x2 - 8.0, "end"
-    elif g.header_align == "middle":
-        hx, h_anchor = hr.cx, "middle"
-    else:
-        hx, h_anchor = hr.x + 8.0, "start"
-    out.append(
-        "      "
-        + _render_multiline_text(
-            f"label-group-{gid}",
-            g.label_lines,
-            hx,
-            y0,
-            lh,
-            font_stack,
-            g.font_size,
-            g.header_text,
-            anchor=h_anchor,
-            all_bold=True,
-            css_class="group-label",
-        )
-    )
-    out.append("    </g>")
+    if gs == "nucleus":
+        out.append(f'      <rect id="motif-inner-{eg}" x="{_f(r.x+3.0)}" y="{_f(r.y+3.0)}" width="{_f(max(2.0, r.w-6.0))}" height="{_f(max(2.0, r.h-6.0))}" rx="7.50" ry="7.50" fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.70" stroke-opacity="0.65" stroke-dasharray="8,4"/>')
+    out.append(f'      <path id="header-group-{eg}" d="{hp}" fill="{_esc(hbg)}" stroke="none"/>')
+    if is_b:
+        bcy = g.bilayer_cy if g.bilayer_cy is not None else (hr.y2 + (r.y2 - hr.y2)*0.5)
+        out.extend([f'      <g id="motif-group-{eg}" class="compartment-bilayer">', f'        <rect id="motif-ribbon-{eg}" x="{_f(r.x+2.5)}" y="{_f(bcy-6.5)}" width="{_f(max(4.0, r.w-5.0))}" height="13.00" rx="3.00" ry="3.00" fill="#EFE6D5" fill-opacity="0.72" stroke="none"/>', f'        <line id="motif-mid-{eg}" x1="{_f(r.x+4.0)}" y1="{_f(bcy)}" x2="{_f(r.x2-4.0)}" y2="{_f(bcy)}" stroke="#A68B6B" stroke-width="0.60" stroke-dasharray="3,2.5"/>'])
+        td, hds, lx = [], [], r.x + 6.0
+        while lx <= r.x2 - 6.0:
+            for sg in (-1.0, 1.0):
+                td.append(f"M {_f(lx-0.8)},{_f(bcy+sg*4.8)} Q {_f(lx-1.5)},{_f(bcy+sg*2.6)} {_f(lx-0.7)},{_f(bcy+sg*0.8)} M {_f(lx+0.8)},{_f(bcy+sg*4.8)} Q {_f(lx+1.5)},{_f(bcy+sg*2.6)} {_f(lx+0.7)},{_f(bcy+sg*0.8)}")
+                hds.append(f'        <circle cx="{_f(lx)}" cy="{_f(bcy+sg*6.8)}" r="1.95" fill="#E6D6BC" stroke="#8C7355" stroke-width="0.60"/>')
+            lx += 6.2
+        if td: out.append(f'        <path id="motif-tails-{eg}" d="{" ".join(td)}" fill="none" stroke="#9C8468" stroke-width="0.60"/>')
+        out.extend(hds + ["      </g>"])
+    elif gs == "slab":
+        sy = r.y2 - 9.0
+        out.extend([f'      <g id="motif-group-{eg}" class="compartment-slab">', f'        <path id="motif-slab-{eg}" d="{_bot_rounded_rect_path(r.x+ins, sy, max(2.0, r.w-2*ins), max(2.0, 9.0-ins), 4.5)}" fill="{_esc(g.header_bg)}" stroke="none"/>', f'        <line id="motif-surf-{eg}" x1="{_f(r.x+ins)}" y1="{_f(sy)}" x2="{_f(r.x2-ins)}" y2="{_f(sy)}" stroke="{_esc(g.stroke)}" stroke-width="0.85"/>'])
+        sx = r.x + 7.0
+        while sx <= r.x2 - 7.0: out.append(f'        <circle cx="{_f(sx)}" cy="{_f(sy+4.5)}" r="1.35" fill="{_esc(g.stroke)}" fill-opacity="0.40" stroke="none"/>'); sx += 8.0
+        out.append("      </g>")
+    out.append(f'      <rect id="box-group-{eg}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rx)}" ry="{_f(rx)}" fill="none" stroke="{_esc(bs)}" stroke-width="{bw}"{bd}/>')
+    lh = g.font_size * 1.25; y0 = hr.y + (hr.h - len(g.label_lines)*lh)*0.5 + g.font_size*0.85
+    hx, ha = (hr.x2-8.0, "end") if g.header_align == "end" else ((hr.cx, "middle") if g.header_align == "middle" else (hr.x+8.0, "start"))
+    out.extend(["      " + _render_multiline_text(f"label-group-{g.spec.id}", g.label_lines, hx, y0, lh, font_stack, g.font_size, htc, anchor=ha, all_bold=True, css_class="group-label"), "    </g>"])
     return out
 
-
 def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
-    nid = n.spec.id
-    r = n.rect
-    src_attr = ",".join(n.spec.sources)
-    grp_attr = n.spec.group or ""
-    qty_attr = f' data-qty="{_f(n.spec.qty)}"' if n.spec.qty is not None else ""
-    out = [
-        f'    <g id="node-{_esc(nid)}" class="node" data-kind="node" '
-        f'data-node-id="{_esc(nid)}" data-type="{_esc(n.spec.ntype)}" '
-        f'data-in="{_esc(grp_attr)}" data-label="{_esc(n.spec.label)}" '
-        f'data-sources="{_esc(src_attr)}"{qty_attr}>',
-        f'      <rect id="shape-node-{_esc(nid)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(n.rx)}" ry="{_f(n.rx)}" '
-        f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"/>',
-    ]
-    if n.show_accent_bar:
-        out.append(
-            f'      <rect id="accent-node-{_esc(nid)}" x="{_f(r.x + 1.2)}" y="{_f(r.y + 2.5)}" '
-            f'width="2.80" height="{_f(max(4.0, r.h - 5.0))}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>'
-        )
-    total_text_h = len(n.lines) * n.line_height
-    y0 = r.y + (r.h - total_text_h) * 0.5 + n.font_size * 0.85
-    cx = r.cx + (1.4 if n.show_accent_bar else 0.0)
-    out.append(
-        "      "
-        + _render_multiline_text(
-            f"label-node-{nid}",
-            n.lines,
-            cx,
-            y0,
-            n.line_height,
-            font_stack,
-            n.font_size,
-            n.text_color,
-            anchor="middle",
-            first_bold=True,
-            bold_lines=getattr(n, "title_line_count", 1),
-            detail_font_size=n.detail_font_size,
-            css_class="node-label",
-        )
-    )
+    en, r = _esc(n.spec.id), n.rect
+    sh, pr = (getattr(n, "shape", "rect") or "rect").lower(), (getattr(n, "ptm", "") or "").strip()
+    qa = f' data-qty="{_f(n.spec.qty)}"' if n.spec.qty is not None else ""
+    sa = (f' data-shape="{_esc(sh)}"' if sh != "rect" else "") + (f' data-ptm="{_esc(pr)}"' if pr else "")
+    fls = f'fill="{_esc(n.fill)}" stroke="{_esc(n.stroke)}" stroke-width="1.05"'
+    if sh == "ellipse": se = f'      <ellipse id="shape-node-{en}" cx="{_f(r.cx)}" cy="{_f(r.cy)}" rx="{_f(r.w*0.5)}" ry="{_f(r.h*0.5)}" {fls}/>'
+    elif sh == "diamond": se = f'      <polygon id="shape-node-{en}" points="{_f(r.cx)},{_f(r.y)} {_f(r.x2)},{_f(r.cy)} {_f(r.cx)},{_f(r.y2)} {_f(r.x)},{_f(r.cy)}" {fls} stroke-linejoin="round"/>'
+    elif sh == "hexagon":
+        ch = min(9.0, r.w*0.16, r.h*0.46)
+        se = f'      <polygon id="shape-node-{en}" points="{_f(r.x+ch)},{_f(r.y)} {_f(r.x2-ch)},{_f(r.y)} {_f(r.x2)},{_f(r.cy)} {_f(r.x2-ch)},{_f(r.y2)} {_f(r.x+ch)},{_f(r.y2)} {_f(r.x)},{_f(r.cy)}" {fls} stroke-linejoin="round"/>'
+    else:
+        rr = min(r.h*0.5, r.w*0.45) if sh == "pill" else n.rx
+        se = f'      <rect id="shape-node-{en}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rr)}" ry="{_f(rr)}" {fls}/>'
+    out = [f'    <g id="node-{en}" class="node" data-kind="node" data-node-id="{en}" data-type="{_esc(n.spec.ntype)}" data-in="{_esc(n.spec.group or "")}" data-label="{_esc(n.spec.label)}" data-sources="{_esc(",".join(n.spec.sources))}"{qa}{sa}>', se]
+    ab = n.show_accent_bar and sh == "rect"
+    if ab: out.append(f'      <rect id="accent-node-{en}" x="{_f(r.x+1.2)}" y="{_f(r.y+2.5)}" width="2.80" height="{_f(max(4.0, r.h-5.0))}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>')
+    y0 = r.y + (r.h - len(n.lines)*n.line_height)*0.5 + n.font_size*0.85
+    out.append("      " + _render_multiline_text(f"label-node-{n.spec.id}", n.lines, r.cx+(1.4 if ab else 0.0), y0, n.line_height, font_stack, n.font_size, n.text_color, anchor="middle", first_bold=True, bold_lines=getattr(n, "title_line_count", 1), detail_font_size=n.detail_font_size, css_class="node-label"))
+    if pr:
+        bh = 9.4; bxr = (r.cx+r.w*0.34) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5)); byt = (r.y+r.h*0.14-bh*0.5) if sh == "diamond" else (r.y-3.6)
+        tgs = [t.strip() for t in re.split(r"[,;|]+", pr) if t.strip()][:4]
+        raw_w = [max(10.5, len(tg)*3.8+5.2) for tg in tgs]
+        sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, sum(raw_w) + 2.5*max(0, len(tgs)-1)))
+        for bi, (tg, rw_) in enumerate(zip(tgs, raw_w)):
+            bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p; bx = bxr - bw
+            out.append(f'      <g id="ptm-badge-{en}-{bi}" class="ptm-badge"><rect id="ptm-bg-{en}-{bi}" x="{_f(bx)}" y="{_f(byt)}" width="{_f(bw)}" height="{_f(bh)}" rx="{_f(bh*0.5)}" ry="{_f(bh*0.5)}" fill="{bf}" stroke="{bs}" stroke-width="0.65"/><text id="ptm-lbl-{en}-{bi}" x="{_f(bx+bw*0.5)}" y="{_f(byt+bh*0.72)}" font-family="{_esc(font_stack)}" font-size="{_f(max(4.6, 5.8*sc_p))}" font-weight="700" fill="{bt}" text-anchor="middle">{_esc(tg)}</text></g>')
+            bxr = bx - 2.5*sc_p
     out.append("    </g>")
     return out
 
@@ -595,8 +591,9 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
     trim_start = 5.2 if op == "<->" else (2.2 if op == "--" else 0.0)
     trim_end = 5.2 if op in ("->", "=>", "..>", "<->") else (1.8 if op == "-|" else (2.2 if op == "--" else 0.0))
     line_pts = _shorten_polyline_ends(pts, trim_start, trim_end)
-    pts_str = " ".join(f"{_f(x)},{_f(y)}" for x, y in line_pts)
     dash_attr = f' stroke-dasharray="{_esc(e.dash)}"' if e.dash else ""
+    ge_t = f'path id="line-rel-{_esc(eid)}" class="edge-line" d="{_polyline_to_rounded_path(line_pts, 6.0)}"' if len(line_pts) >= 3 else f'polyline id="line-rel-{_esc(eid)}" class="edge-line" points="{" ".join(f"{_f(x)},{_f(y)}" for x, y in line_pts)}"'
+    geom_el = f'      <{ge_t} fill="none" stroke="{_esc(e.stroke)}" stroke-width="{_f(e.stroke_width)}"{dash_attr} stroke-linecap="round" stroke-linejoin="round"/>'
 
     out = [
         f'    <g id="rel-{_esc(eid)}" class="relation" data-kind="edge" '
@@ -605,9 +602,7 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
         f'data-basis="{_esc(e.spec.basis)}" data-verb="{_esc(e.spec.verb)}" '
         f'data-start="{_f(p_start[0])},{_f(p_start[1])}" data-end="{_f(p_end[0])},{_f(p_end[1])}" '
         f'data-sources="{_esc(src_attr)}">',
-        f'      <polyline id="line-rel-{_esc(eid)}" class="edge-line" points="{pts_str}" '
-        f'fill="none" stroke="{_esc(e.stroke)}" stroke-width="{_f(e.stroke_width)}"'
-        f'{dash_attr} stroke-linecap="round" stroke-linejoin="round"/>',
+        geom_el,
     ]
 
     # Explicit head geometry (zero <marker>)

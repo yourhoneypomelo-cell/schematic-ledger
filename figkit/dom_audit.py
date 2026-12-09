@@ -6,11 +6,12 @@ from typing import Any, Optional
 from .ledger import Ledger
 from .svgin import (
     _DEFS_CONTAINERS, _ltag, _parse_float, _parse_path_points, _parse_polyline_points,
-    _point_to_rect_perimeter_dist, _resolve_el_style, extract_svg_element_text, parse_svg_css_classes,
+    _point_to_rect_perimeter_dist, _point_to_shape_perimeter_dist, _resolve_el_style,
+    extract_svg_element_text, parse_svg_css_classes,
 )
 
 _SUP = re.compile(r"^(?:[+-−–]?\d{1,2}|[+*δ−-])$")
-_EXW = re.compile(r"^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-)")
+_EXW = re.compile(r"^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-|ptm-bg-|motif-)")
 _TKA = re.compile(r"^(?:xtick_|ytick_|xtick-|ytick-|tick-|matplotlib\.axis)", re.I)
 _TFR = re.compile(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)", re.I)
 _NMR = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
@@ -28,13 +29,13 @@ const vb=s.viewBox&&s.viewBox.baseVal,V=vb&&vb.width>0?[vb.x,vb.y,vb.width,vb.he
 const MK=new Set([...Q('marker[id]')].map(m=>m.id)),UM=v=>{const m=/url\(\s*["']?#([^"')]+)["']?\s*\)/i.exec(v||'');return m?[m[1],MK.has(m[1])]:['',true];};
 const EP=e=>{const tg=L(e),gm=e.getScreenCTM()?I.multiply(e.getScreenCTM()):null;if(tg==='line')return[T(parseFloat(A(e,'x1'))||0,parseFloat(A(e,'y1'))||0,gm),T(parseFloat(A(e,'x2'))||0,parseFloat(A(e,'y2'))||0,gm)];if(tg==='polyline'&&e.points&&e.points.numberOfItems>=2){const a=e.points.getItem(0),b=e.points.getItem(e.points.numberOfItems-1);return[T(a.x,a.y,gm),T(b.x,b.y,gm)];}if(e.getTotalLength){const l=e.getTotalLength();if(l>0){const a=e.getPointAtLength(0),b=e.getPointAtLength(l);return[T(a.x,a.y,gm),T(b.x,b.y,gm)];}}return null;};
 const N=[],GR=[],X=[],E=[],C=[],SH=[];
-for(const g of Q('g[id^="node-"]')){if(D(g)||H(g))continue;const fb=B(g);let mb=null,ba=-1;for(const u of g.querySelectorAll('rect,ellipse,circle,polygon,path')){if(D(u)||H(u)||/^(?:accent|header)-/.test(u.id||''))continue;const b=B(u);if(b&&(b[2]-b[0])*(b[3]-b[1])>ba){ba=(b[2]-b[0])*(b[3]-b[1]);mb=b;}}if(mb||fb)N.push({id:g.id.slice(5),m:mb||fb,f:fb||mb});}
+for(const g of Q('g[id^="node-"]')){if(D(g)||H(g))continue;const fb=B(g);let mb=null,ba=-1;for(const u of g.querySelectorAll('rect,ellipse,circle,polygon,path')){if(D(u)||H(u)||/^(?:accent|header|ptm)-/.test(u.id||''))continue;const b=B(u);if(b&&(b[2]-b[0])*(b[3]-b[1])>ba){ba=(b[2]-b[0])*(b[3]-b[1]);mb=b;}}if(mb||fb)N.push({id:g.id.slice(5),m:mb||fb,f:fb||mb});}
 for(const g of Q('g[id^="group-"]'))if(!D(g)&&!H(g)){const b=B(g);if(b)GR.push({id:g.id.slice(6),b});}
 for(const t of Q('text')){if(D(t)||H(t))continue;const w=(t.textContent||'').replace(/\s+/g,' ').trim(),rb=w?B(t):null;if(!rb)continue;const dy=(rb[3]-rb[1])*.12,b=[rb[0],rb[1]+dy,rb[2],rb[3]-dy],z=G(t),f0=parseFloat(z.fontSize||A(t,'font-size')||'8')||8,tl=+A(t,'textLength')||0,nt=t.getComputedTextLength?t.getComputedTextLength():0,cj=(w.match(/[\u4e00-\u9fff]/g)||[]).length,nl=Math.max(1,t.querySelectorAll('tspan[x],tspan[y]').length),es=Math.max(1,((cj*.95+(w.length-cj)*.52)*f0)/nl),pe=t.parentElement,pn=t.closest('g[id^="node-"]'),id=t.id||'';let tk=/^(?:xtick|ytick|tick)-/.test(id)||/\btick\b/i.test(A(t,'class'));for(let q=pe;q&&q!==s&&!tk;q=q.parentElement)if(/^(?:xtick_|ytick_|xtick-|ytick-|tick-|matplotlib\.axis)/i.test(q.id||''))tk=true;X.push({id,t:w.slice(0,28),b,u:f0*S(t),n:pn?pn.id.slice(5):'',pg:pe&&L(pe)==='g'?(pe.id||''):'',k:tk,a:/rotate\(/i.test(A(t,'transform')+(pe?A(pe,'transform'):'')),l:tl>0?Math.min(1,tl/Math.max(nt,es)):1,sup:w.length<=3&&/^(?:[+-−–]?\d{1,2}|[+*δ−-])$/.test(w)});}
 for(const g of Q('g[id^="rel-"]')){if(E.length>=160||D(g)||H(g))continue;const e=g.querySelector('polyline,path')||g.querySelector('line'),ep=e&&!D(e)?EP(e):null;if(!ep)continue;const tps=[],ht=[];for(const pl of g.querySelectorAll('polygon'))if(pl.points&&pl.points.numberOfItems){const pm=pl.getScreenCTM()?I.multiply(pl.getScreenCTM()):null,q=pl.points.getItem(0);tps.push(pm?T(q.x,q.y,pm):[q.x,q.y]);}for(const ln of g.querySelectorAll('line'))if(ln!==e&&!D(ln)){const lm=ln.getScreenCTM()?I.multiply(ln.getScreenCTM()):null;ht.push(lm?T(((parseFloat(A(ln,'x1'))||0)+(parseFloat(A(ln,'x2'))||0))/2,((parseFloat(A(ln,'y1'))||0)+(parseFloat(A(ln,'y2'))||0))/2,lm):[0,0]);}const z=G(e),[ms,msOk]=UM(z.markerStart),[me,meOk]=UM(z.markerEnd);E.push({id:g.id.slice(4),s:A(g,'data-from')||A(g,'data-src'),d:A(g,'data-to')||A(g,'data-dst'),p0:ep[0],p1:ep[1],tps,ht,ms,me,msOk,meOk});}
 for(const e of Q('line[id],polyline[id],path[id]')){if(C.length>=160||D(e)||H(e))continue;const tg=L(e),z=G(e),[ms,msOk]=UM(z.markerStart),[me,meOk]=UM(z.markerEnd);if(tg==='path'&&/[Zz]\s*$/.test(A(e,'d').trim())&&!ms&&!me)continue;const ep=EP(e);if(ep)C.push({id:e.id,tag:tg,p0:ep[0],p1:ep[1],ms,me,msOk,meOk,ctm:M(e)});}
 for(const e of Q('rect[id],circle[id],ellipse[id],polygon[id],g[id]')){if(SH.length>=200||D(e)||H(e))continue;const b=B(e);if(b)SH.push({id:e.id,tag:L(e),b,ctm:M(e),pctm:e.parentElement&&e.parentElement!==s?M(e.parentElement):[1,0,0,1,0,0]});}
-let mS=null;for(const e of Q('path,line,polyline,polygon,rect,circle,ellipse')){if(D(e)||H(e)||/^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-)/.test(e.id||''))continue;const z=G(e),sw=parseFloat(z.strokeWidth||'0');if(parseFloat(z.opacity||'1')>=.35&&z.stroke&&z.stroke!=='none'&&sw>0){const u=sw*S(e);if(mS===null||u<mS)mS=u;}}
+let mS=null;for(const e of Q('path,line,polyline,polygon,rect,circle,ellipse')){if(D(e)||H(e)||e.closest('g[id^="motif-"]')||/^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-|ptm-bg-|motif-)/.test(e.id||''))continue;const z=G(e),sw=parseFloat(z.strokeWidth||'0');if(parseFloat(z.opacity||'1')>=.35&&z.stroke&&z.stroke!=='none'&&sw>0){const u=sw*S(e);if(mS===null||u<mS)mS=u;}}
 return{vb:V,N,G:GR,X,E,C,SH,ms:mS};}"""
 
 def _mm(a, b): return [a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1], a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3], a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5]]
@@ -62,7 +63,11 @@ def _esh(u: ET.Element, m: list[float]) -> Optional[dict[str, Any]]:
     tg = _ltag(u.tag)
     if tg in ("rect", "ellipse", "circle"):
         x, y, w, h = (_ga(u, "x"), _ga(u, "y"), _ga(u, "width"), _ga(u, "height")) if tg == "rect" else (_ga(u, "cx")-(rx := _ga(u, "r") or _ga(u, "rx")), _ga(u, "cy")-(ry := _ga(u, "r") or _ga(u, "ry", rx)), 2*rx, 2*ry)
-        return {"kind": "rect" if tg == "rect" else "ellipse", "box": _bb([_pt(m, x, y), _pt(m, x+w, y), _pt(m, x, y+h), _pt(m, x+w, y+h)])}
+        bb = _bb([_pt(m, x, y), _pt(m, x+w, y), _pt(m, x, y+h), _pt(m, x+w, y+h)])
+        if tg == "rect":
+            rr = _ga(u, "rx") * (math.hypot(m[0], m[1]) or 1.0)
+            return {"kind": "rounded_rect", "rx": rr, "box": bb} if rr >= 4.0 else {"kind": "rect", "box": bb}
+        return {"kind": "ellipse", "cx": .5*(bb[0]+bb[2]), "cy": .5*(bb[1]+bb[3]), "rx": .5*(bb[2]-bb[0]), "ry": .5*(bb[3]-bb[1]), "box": bb}
     if tg in ("polygon", "path"):
         ps = [_pt(m, x, y) for x, y in (_parse_polyline_points(u.attrib.get("points", "")) if tg == "polygon" else _parse_path_points(u.attrib.get("d", "")))]
         return ({"kind": "polygon", "box": _bb(ps), "pts": ps} if tg == "polygon" else {"kind": "rect", "box": _bb(ps)}) if len(ps) >= (3 if tg == "polygon" else 2) else None
@@ -90,7 +95,7 @@ def _el_hid(el: ET.Element, pm: dict[ET.Element, ET.Element], css: dict[str, dic
 def _gsh(g: ET.Element, pm: dict[ET.Element, ET.Element], css: Optional[dict[str, dict[str, str]]] = None) -> Optional[dict[str, Any]]:
     best, ba, cm = None, -1.0, css or {}
     for u in g.iter():
-        if u is not g and not u.attrib.get("id", "").startswith(("accent-", "header-")) and not _el_hid(u, pm, cm) and (sh := _esh(u, _ctm(u, pm))):
+        if u is not g and not u.attrib.get("id", "").startswith(("accent-", "header-", "ptm-")) and not _el_hid(u, pm, cm) and (sh := _esh(u, _ctm(u, pm))):
             if (a := (sh["box"][2]-sh["box"][0])*(sh["box"][3]-sh["box"][1])) > ba: ba, best = a, sh
     return best
 
@@ -99,20 +104,7 @@ def _umk(v: str, mks: set[str]) -> tuple[str, bool]:
     return (m.group(1).strip(), m.group(1).strip() in mks) if m else ("", True)
 
 def _sd(px: float, py: float, sh: Optional[dict[str, Any]], b: list[float]) -> float:
-    dr = _point_to_rect_perimeter_dist(px, py, b[0], b[1], b[2]-b[0], b[3]-b[1])
-    if not sh or sh.get("kind") == "rect": return dr
-    if sh["kind"] == "ellipse":
-        cx, cy, rx, ry = .5*(b[0]+b[2]), .5*(b[1]+b[3]), max(1e-3, .5*(b[2]-b[0])), max(1e-3, .5*(b[3]-b[1]))
-        a = math.atan2((py-cy)/ry, (px-cx)/rx)
-        return math.hypot(px-(cx+rx*math.cos(a)), py-(cy+ry*math.sin(a)))
-    ps = sh.get("pts") or []
-    if len(ps) < 3: return dr
-    best = float("inf")
-    for a, q in zip(ps, ps[1:]+ps[:1]):
-        vx, vy = q[0]-a[0], q[1]-a[1]; l2 = vx*vx+vy*vy
-        t = max(0.0, min(1.0, ((px-a[0])*vx+(py-a[1])*vy)/l2)) if l2 > 1e-9 else 0.0
-        best = min(best, math.hypot(px-(a[0]+t*vx), py-(a[1]+t*vy)))
-    return best
+    return _point_to_shape_perimeter_dist(px, py, sh, (b[0], b[1], b[2]-b[0], b[3]-b[1]))
 
 def _pts(el: ET.Element, tg: str) -> list[tuple[float, float]]:
     if tg == "line": return [(_ga(el, "x1"), _ga(el, "y1")), (_ga(el, "x2"), _ga(el, "y2"))]
@@ -165,7 +157,7 @@ def _xml_fallback(root: ET.Element) -> dict[str, Any]:
             dy = (rb[3]-rb[1])*.12
             tk = eid.startswith(("xtick-", "ytick-", "tick-")) or "tick" in el.attrib.get("class", "").lower() or any(_TKA.match(q.attrib.get("id", "")) for q in anc)
             X.append({"id": eid, "t": txt[:28], "b": [rb[0], rb[1]+dy, rb[2], rb[3]-dy], "u": fs, "n": next((q.attrib["id"][5:] for q in anc if _ltag(q.tag) == "g" and q.attrib.get("id", "").startswith("node-")), ""), "pg": pm[el].attrib.get("id", "") if (el in pm and _ltag(pm[el].tag) == "g") else "", "k": tk, "a": rot, "l": (tl/nw) if tl > 0 else 1.0, "sup": bool(len(txt) <= 3 and _SUP.match(txt))})
-        if tg in ("path", "line", "polyline", "polygon", "rect", "circle", "ellipse") and not _EXW.match(eid):
+        if tg in ("path", "line", "polyline", "polygon", "rect", "circle", "ellipse") and not _EXW.match(eid) and not any(q.attrib.get("id", "").startswith("motif-") for q in anc):
             sc = (st.get("stroke") or "").strip().lower()
             if sc and sc != "none" and _parse_float(st.get("opacity"), 1.0) >= 0.35 and (sw := _parse_float(st.get("stroke-width"), 1.0)*(math.hypot(ctm[0], ctm[1]) or 1.0)) > 0:
                 ms = sw if (ms is None or sw < ms) else ms
@@ -198,7 +190,7 @@ def _summarize(raw: dict[str, Any], root: ET.Element, ledger: Optional[Ledger], 
                 ly1.append(f"text:{a['id'] or a['t'][:12]}~{b['id'] or b['t'][:12]}")
     for t in X:
         if float(t["l"]) < 0.34: ly2.append(f"squish:{t['id'] or t['t'][:12]}({t['l']:.2f})")
-        if t["n"] in nm:
+        if t["n"] in nm and not t["id"].startswith("ptm-lbl-"):
             nb, tb = nm[t["n"]]["m"], t["b"]
             if nb[0] <= .5*(tb[0]+tb[2]) <= nb[2] and nb[1] <= .5*(tb[1]+tb[3]) <= nb[3] and (ov := max(0.0, nb[0]-tb[0], tb[2]-nb[2], nb[1]-tb[1], tb[3]-nb[3])*k) > 4.5:
                 ly2.append(f"overflow:{t['n']}({ov:.1f}pt)")
@@ -232,7 +224,7 @@ def _summarize(raw: dict[str, Any], root: ET.Element, ledger: Optional[Ledger], 
         cl, mg = max(0.0, vx1-b[0], b[2]-vx2, vy1-b[1], b[3]-vy2)*k, min(b[0]-vx1, vx2-b[2], b[1]-vy1, vy2-b[3])*k
         mg_m = mg if (mg_m is None or mg < mg_m) else mg_m
         if cl > 3.5: ly5.append(f"{lb}({cl:.1f}pt)")
-    fp, ms = [float(t["u"])*k for i, t in enumerate(X) if float(t["u"]) > 0 and i not in sup], raw.get("ms")
+    fp, ms = [float(t["u"])*k for i, t in enumerate(X) if float(t["u"]) > 0 and i not in sup and not t["id"].startswith("ptm-lbl-")], raw.get("ms")
     return {"backend": be, "u_to_pt": round(k, 5), "viewBox": vb, "counts": {"nodes": len(N), "groups": len(G), "texts": len(X), "edges": len(E), "connectors": len(C)}, "ly1_items": ly1, "ly2_items": ly2, "ly5_items": ly5, "min_font_pt": round(min(fp), 2) if fp else 8.0, "min_stroke_pt": round(float(ms)*k, 3) if ms is not None else 0.75, "min_margin_pt": round(mg_m, 2) if mg_m is not None else 0.0, "max_port_gap_pt": round(max((max(g.get("d_src_pt") or 0.0, g.get("d_dst_pt") or 0.0) for g in pg.values()), default=0.0), 2), "port_gaps": pg, "broken_markers": brk, "connectors": C, "shapes": raw.get("SH") or []}
 
 def audit_svg_dom(svg_path: Path, *, ledger: Optional[Ledger] = None, target_width_mm: Optional[float] = None, dom_raw: Optional[dict[str, Any]] = None, use_chromium: bool = True) -> dict[str, Any]:

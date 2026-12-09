@@ -118,11 +118,13 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
         # 2. Reversed direction -> JD3 + RL3
         l_rev = parse_ledger_text('figure kind=mechanism title="D2"\nnode b "Beta" @A:p1.s2\nnode g "Gamma" @A:p1.s2\nedge g -> b verb="activated" @A:p1.s2')
         v_d2 = {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_rev, units).compliance_checks}
-        m_e2 = re.search(r'(<g id="rel-e2"[^>]*>.*?<polyline[^>]*\bpoints=")([^"]+)(")', clean_text, flags=re.S)
+        m_e2 = re.search(r'(<g id="rel-e2"[^>]*>.*?<(?:polyline|path)[^>]*\b(?:points|d)=")([^"]+)(")', clean_text, flags=re.S)
         svg_d2 = td / "d2.svg"
         if m_e2:
             coords = re.findall(r"[-0-9.]+,[-0-9.]+", m_e2.group(2))
-            svg_d2.write_text(clean_text[: m_e2.start(2)] + " ".join(reversed(coords)) + clean_text[m_e2.end(2) :], encoding="utf-8")
+            is_path = "<path" in m_e2.group(1)
+            rev_val = ("M " + " L ".join(reversed(coords))) if is_path else " ".join(reversed(coords))
+            svg_d2.write_text(clean_text[: m_e2.start(2)] + rev_val + clean_text[m_e2.end(2) :], encoding="utf-8")
             v_d2.update({c["id"]: c["verdict"] for c in readback_generated_svg(svg_d2, ledger)["checks"]})
         rec("reversed_direction", ["JD3", "RL3"], v_d2)
 
@@ -133,7 +135,9 @@ def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
         # 4. Arrow ending off target -> RL3
         svg_d4 = td / "d4.svg"
         if m_e2:
-            svg_d4.write_text(clean_text[: m_e2.start(2)] + "0.00,0.00 5.00,5.00" + clean_text[m_e2.end(2) :], encoding="utf-8")
+            is_path = "<path" in m_e2.group(1)
+            bad_val = "M 0.00,0.00 L 5.00,5.00" if is_path else "0.00,0.00 5.00,5.00"
+            svg_d4.write_text(clean_text[: m_e2.start(2)] + bad_val + clean_text[m_e2.end(2) :], encoding="utf-8")
             v_d4 = {c["id"]: c["verdict"] for c in readback_generated_svg(svg_d4, ledger)["checks"]}
         else:
             v_d4 = {}

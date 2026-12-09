@@ -97,6 +97,8 @@ class PlacedNode:
     is_slab: bool = False
     show_accent_bar: bool = False
     title_line_count: int = 1
+    shape: str = "rect"
+    ptm: str = ""
 
 
 @dataclass
@@ -112,6 +114,8 @@ class PlacedGroup:
     header_text: str
     depth: int = 0
     header_align: str = "start"
+    style: str = ""
+    bilayer_cy: Optional[float] = None
 
 
 @dataclass
@@ -547,6 +551,23 @@ def _assign_grid(ledger: Ledger) -> tuple[dict[str, tuple[int, int]], int, int]:
         if ledger.groups:
             _separate_nonmembers_from_groups(ledger, raw_pos, occupied)
 
+        # 2-pass barycenter crossing reduction on auto-placed sibling rows in same group
+        adj_n: dict[str, list[str]] = {}
+        for e in ledger.edges:
+            if e.src in raw_pos and e.dst in raw_pos and e.src != e.dst:
+                adj_n.setdefault(e.src, []).append(e.dst); adj_n.setdefault(e.dst, []).append(e.src)
+        auto_rg: dict[tuple[int, Optional[str]], list[str]] = {}
+        for n in ledger.nodes:
+            if n.at is None and n.id in raw_pos: auto_rg.setdefault((raw_pos[n.id][0], n.group), []).append(n.id)
+        d_ord = {n.id: i for i, n in enumerate(ledger.nodes)}
+        for sw in range(2):
+            for rk, gk in sorted(auto_rg, key=lambda k: (k[0], k[1] or ""), reverse=(sw == 1)):
+                nids = auto_rg[(rk, gk)]
+                if len(nids) < 2: continue
+                slots = sorted(raw_pos[x][1] for x in nids)
+                for nid, c_new in zip(sorted(nids, key=lambda x: ((sum(nbs)/len(nbs)) if (nbs := [raw_pos[nb][1] for nb in adj_n.get(x, ()) if raw_pos[nb][0] != rk]) else float(raw_pos[x][1]), d_ord.get(x, 0))), slots):
+                    raw_pos[nid] = (rk, c_new)
+
     # 3. Rank-compress sparse row and column indices -> 0..R-1, 0..C-1
     used_rows = sorted({r for r, _ in raw_pos.values()})
     used_cols = sorted({c for _, c in raw_pos.values()})
@@ -603,6 +624,48 @@ def _separate_nonmembers_from_groups(
 # ---------------------------------------------------------------------------
 # Geometry helpers for segment-rect intersection and edge crossing detection
 # ---------------------------------------------------------------------------
+
+def _resolve_shape_kind(node: Optional[NodeSpec]) -> str:
+    if node is None: return "rect"
+    sh = (getattr(node, "shape", "") or "").strip().lower()
+    if sh: return "pill" if sh == "capsule" else sh
+    return {"metabolite": "pill", "checkpoint": "diamond", "decision": "diamond", "complex": "hexagon"}.get((node.ntype or "").strip().lower(), "rect")
+
+def _point_in_shape_shrunk(px: float, py: float, rect: Rect, shape: str = "rect", pad: float = -2.0) -> bool:
+    r = rect.inflated(pad)
+    if r.w <= 0.0 or r.h <= 0.0 or not (r.x <= px <= r.x2 and r.y <= py <= r.y2): return False
+    if shape == "rect": return True
+    rx, ry = max(1e-3, r.w * 0.5), max(1e-3, r.h * 0.5)
+    dx, dy = abs(px - r.cx) / rx, abs(py - r.cy) / ry
+    if shape == "diamond": return (dx + dy) <= 1.0
+    if shape == "ellipse": return (dx * dx + dy * dy) <= 1.0
+    if shape == "hexagon":
+        ch = min(9.0, r.w * 0.16, r.h * 0.46); fh = max(0.0, rx - ch); adx = abs(px - r.cx)
+        return adx <= fh or ((adx - fh) / max(1e-3, ch) + dy) <= 1.0
+    if shape == "pill":
+        pr = min(r.h * 0.5, r.w * 0.45); fh = max(0.0, rx - pr); adx = abs(px - r.cx)
+        return adx <= fh or math.hypot(adx - fh, py - r.cy) <= pr
+    return True
+
+def _seg_intersects_shape_interior(p1: tuple[float, float], p2: tuple[float, float], rect: Rect, shape: str = "rect", pad: float = -2.0) -> bool:
+    inner = rect.inflated(pad)
+    if inner.w <= 0.0 or inner.h <= 0.0 or not _seg_intersects_rect(p1, p2, inner): return False
+    return True if shape == "rect" else any(_point_in_shape_shrunk(p1[0]+(p2[0]-p1[0])*(k/12.0), p1[1]+(p2[1]-p1[1])*(k/12.0), rect, shape, pad) for k in range(1, 12))
+
+def _has_hairpin_fold(pts: list[tuple[float, float]]) -> bool:
+    for i in range(1, len(pts) - 1):
+        v1x, v1y, v2x, v2y = pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1], pts[i+1][0]-pts[i][0], pts[i+1][1]-pts[i][1]
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 > 1e-3 and l2 > 1e-3 and (v1x*v2x + v1y*v2y) / (l1*l2) < -0.95: return True
+    return False
+
+def _rect_to_seg_dist(rect: Rect, a: tuple[float, float], b: tuple[float, float]) -> float:
+    if _seg_intersects_rect(a, b, rect): return 0.0
+    vx, vy = b[0] - a[0], b[1] - a[1]; l2 = vx*vx + vy*vy
+    _p2s = lambda px, py: math.hypot(px - (a[0] + (max(0.0, min(1.0, ((px-a[0])*vx+(py-a[1])*vy)/l2)) if l2 > 1e-9 else 0.0)*vx), py - (a[1] + (max(0.0, min(1.0, ((px-a[0])*vx+(py-a[1])*vy)/l2)) if l2 > 1e-9 else 0.0)*vy))
+    _p2r = lambda px, py: math.hypot(max(rect.x - px, 0.0, px - rect.x2), max(rect.y - py, 0.0, py - rect.y2))
+    return min(_p2r(*a), _p2r(*b), _p2s(rect.x, rect.y), _p2s(rect.x2, rect.y), _p2s(rect.x, rect.y2), _p2s(rect.x2, rect.y2), _p2s(rect.cx, rect.cy))
+
 
 def _seg_intersects_rect(
     p1: tuple[float, float],
@@ -834,7 +897,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     before = n.label
                     n.label = val
                     _merge_sources(n.sources, ed.sources)
-                    allowed_ids.update({f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}", f"box-node-{tgt}"})
+                    allowed_ids.update({f"node-{tgt}", f"label-node-{tgt}", f"text-node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -861,7 +924,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     before = n.color or "default"
                     n.color = val
                     _merge_sources(n.sources, ed.sources)
-                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"accent-node-{tgt}"})
+                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"accent-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -886,7 +949,7 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
                     before = n.ntype
                     n.ntype = val
                     _merge_sources(n.sources, ed.sources)
-                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}"})
+                    allowed_ids.update({f"node-{tgt}", f"box-node-{tgt}", f"shape-node-{tgt}", f"accent-node-{tgt}", f"label-node-{tgt}"})
                     edit_log.append({
                         "line_no": ed.line_no, "action": act, "target": tgt,
                         "before": before, "after": val, "reason": reason, "sources": list(ed.sources),
@@ -1129,6 +1192,7 @@ def layout_figure(
                 lines, tlc = wrap_node_label_meta(node.label, n_title_f, n_detail_f, lw - 16.0)
                 line_h = n_title_f * 1.28
                 rect = Rect(margin_x + corridor_pad_x, max_y + 24.0, lw, max(26.0, len(lines) * line_h + 12.0))
+            sh_k = _resolve_shape_kind(node)
             pn = PlacedNode(
                 spec=node,
                 row=r,
@@ -1144,8 +1208,10 @@ def layout_figure(
                 text_color=text_c,
                 rx=rx,
                 is_slab=is_slab,
-                show_accent_bar=accent_bar,
+                show_accent_bar=accent_bar and sh_k == "rect",
                 title_line_count=tlc,
+                shape=sh_k,
+                ptm=getattr(node, "ptm", "") or "",
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
@@ -1195,7 +1261,7 @@ def layout_figure(
             else:
                 max_lbl = max(measure_text_pt(n.label, node_title_font, bold=True) for n in cnodes)
                 longest_word_w = max(
-                    (measure_text_pt(w, node_title_font, bold=True) for n in cnodes for w in n.label.split()),
+                    (measure_text_pt(w, node_title_font, bold=True) * (1.48 if _resolve_shape_kind(n) == "diamond" else 1.0) for n in cnodes for w in n.label.split()),
                     default=40.0,
                 )
                 pad_x_est = 7.0 if kind == "workflow" else 6.0
@@ -1254,7 +1320,9 @@ def layout_figure(
             r, c = grid_pos[node.id]
             cw = col_widths[c]
             pad_x = 9.0 if kind == "workflow" else 7.0
-            lines, tlc = wrap_node_label_meta(node.label, node_title_font, node_detail_font, max(28.0, cw - 2.0 * pad_x))
+            sh_k = _resolve_shape_kind(node)
+            wrap_max = max(28.0, (cw - 2.0 * pad_x) * (0.68 if sh_k == "diamond" else 1.0))
+            lines, tlc = wrap_node_label_meta(node.label, node_title_font, node_detail_font, wrap_max)
             node_lines_map[node.id] = lines
             node_tlc_map[node.id] = tlc
 
@@ -1268,11 +1336,16 @@ def layout_figure(
                 nw = cw
             else:
                 min_nw = min(cw, 66.0 if is_narrow else 88.0)
-                nw = min(cw, max(min_nw, max_line_w + 2.0 * pad_x + 6.0))
+                w_req = (max_line_w * 1.48 + 20.0) if sh_k == "diamond" else ((max_line_w * 1.18 + 18.0) if sh_k == "ellipse" else (max_line_w + 2.0 * pad_x + (20.0 if sh_k == "hexagon" else (16.0 if sh_k == "pill" else 6.0))))
+                nw = min(cw, max(min_nw, w_req))
             node_w_map[node.id] = nw
 
             text_h = len(lines) * line_h
             min_nh = max(21.0 if is_narrow else 26.0, text_h + 2.0 * pad_y)
+            if sh_k == "diamond":
+                min_nh = max(36.0, text_h * 1.55 + 18.0)
+            elif sh_k == "ellipse":
+                min_nh = max(28.0, text_h + 2.0 * pad_y + 6.0)
             if (fig.scale == "proportional" or kind == "structure") and node.qty is not None and max_qty > 0:
                 prop_h = 16.0 + (node.qty / max_qty) * 56.0
                 nh = max(min_nh, prop_h)
@@ -1351,6 +1424,7 @@ def layout_figure(
             nh = node_h_map[node.id]
             nx = col_x[c] + (col_widths[c] - nw) * 0.5
             ny = row_y[r] + (row_heights[r] - nh) * 0.5
+            sh_k = _resolve_shape_kind(node)
             pn = PlacedNode(
                 spec=node,
                 row=r,
@@ -1366,8 +1440,10 @@ def layout_figure(
                 text_color=text_c,
                 rx=rx,
                 is_slab=is_slab,
-                show_accent_bar=accent_bar,
+                show_accent_bar=accent_bar and sh_k == "rect",
                 title_line_count=node_tlc_map.get(node.id, 1),
+                shape=sh_k,
+                ptm=getattr(node, "ptm", "") or "",
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
@@ -1664,6 +1740,8 @@ def _shift_schematic(
     for g in groups:
         g.rect = Rect(g.rect.x + dx, g.rect.y + dy, g.rect.w, g.rect.h)
         g.header_rect = Rect(g.header_rect.x + dx, g.header_rect.y + dy, g.header_rect.w, g.header_rect.h)
+        if g.bilayer_cy is not None:
+            g.bilayer_cy += dy
     for e in edges:
         e.points = [(px + dx, py + dy) for px, py in e.points]
         if e.label_rect:
@@ -1704,6 +1782,9 @@ def _place_groups(
         y1 = min(r.y for r in child_rects) - header_h - 6.0
         x2 = max(r.x2 for r in child_rects) + pad_x
         y2 = max(r.y2 for r in child_rects) + pad_bottom
+        top_y_m = min(r.y for r in child_rects)
+        if any(n.spec.group == g.id and (getattr(n.spec, "ptm", "") or "") and n.rect.y <= top_y_m + 4.0 for n in placed_nodes):
+            y1 -= 4.0
 
         # Ensure header label fits inside group width (wrap to 2 lines if needed)
         gw = x2 - x1
@@ -1711,6 +1792,17 @@ def _place_groups(
         real_header_h = max(header_h, len(lbl_lines) * (group_font * 1.25) + 6.0)
         if real_header_h > header_h:
             y1 -= real_header_h - header_h
+
+        gstyle = (getattr(g, "style", "") or "").strip().lower()
+        bilayer_cy: Optional[float] = None
+        if gstyle == "slab":
+            y2 += 8.0
+        elif gstyle in ("bilayer", "membrane"):
+            if (y2 - (y1 + real_header_h)) < 28.0:
+                y2 += 4.0
+            mem_cys = [n.rect.cy for n in placed_nodes if n.spec.group == g.id]
+            raw_cy = (sum(mem_cys) / len(mem_cys)) if mem_cys else 0.5 * (y1 + real_header_h + y2)
+            bilayer_cy = max(y1 + real_header_h + 11.0, min(y2 - 11.0, raw_cy))
 
         base_pal = GROUP_PALETTE[ledger.groups.index(g) % len(GROUP_PALETTE)]
         pal = _soften_group_color(g.color, base_pal)
@@ -1727,6 +1819,8 @@ def _place_groups(
             header_bg=pal["header_bg"],
             header_text=pal["header_text"],
             depth=depths[g.id],
+            style=gstyle,
+            bilayer_cy=bilayer_cy,
         )
 
     # Top-align sibling top-level groups starting on the same grid row without colliding with elements above
@@ -1816,15 +1910,35 @@ def _pick_sides(
     return (ss, ds)
 
 
-def _anchor_on_side(rect: Rect, side: str, frac: float) -> tuple[float, float]:
+def _anchor_on_node(rect: Rect, side: str, frac: float, shape: str = "rect") -> tuple[float, float]:
     f = max(0.18, min(0.82, frac))
-    if side == "top":
-        return (rect.x + rect.w * f, rect.y)
-    if side == "bottom":
-        return (rect.x + rect.w * f, rect.y2)
-    if side == "left":
-        return (rect.x, rect.y + rect.h * f)
-    return (rect.x2, rect.y + rect.h * f)
+    u = abs(2.0 * f - 1.0)
+    if shape == "diamond":
+        return (rect.x+rect.w*f, rect.y+u*rect.h*0.5) if side=="top" else ((rect.x+rect.w*f, rect.y2-u*rect.h*0.5) if side=="bottom" else ((rect.x+u*rect.w*0.5, rect.y+rect.h*f) if side=="left" else (rect.x2-u*rect.w*0.5, rect.y+rect.h*f)))
+    if shape == "ellipse":
+        s = math.sqrt(max(0.0, 1.0 - u*u))
+        return (rect.x+rect.w*f, rect.cy-rect.h*0.5*s) if side=="top" else ((rect.x+rect.w*f, rect.cy+rect.h*0.5*s) if side=="bottom" else ((rect.cx-rect.w*0.5*s, rect.y+rect.h*f) if side=="left" else (rect.cx+rect.w*0.5*s, rect.y+rect.h*f)))
+    if shape == "hexagon":
+        ch = min(9.0, rect.w*0.16, rect.h*0.46)
+        if side in ("top", "bottom"):
+            px = rect.x+rect.w*f; dc = min(px-rect.x, rect.x2-px)
+            dy = ((ch-dc)/max(1e-3, ch))*rect.h*0.5 if dc < ch else 0.0
+            return (px, rect.y+dy if side=="top" else rect.y2-dy)
+        return (rect.x+u*ch if side=="left" else rect.x2-u*ch, rect.y+rect.h*f)
+    if shape == "pill":
+        pr = min(rect.h*0.5, rect.w*0.45)
+        if side in ("top", "bottom"):
+            px = rect.x+rect.w*f; dc = min(px-rect.x, rect.x2-px)
+            dy = pr - math.sqrt(max(0.0, pr*pr-(pr-dc)**2)) if dc < pr else 0.0
+            return (px, rect.y+dy if side=="top" else rect.y2-dy)
+        py = rect.y+rect.h*f; dc = abs(py-rect.cy)
+        dx = pr - math.sqrt(max(0.0, pr*pr-dc*dc)) if dc < pr else pr
+        return (rect.x+dx if side=="left" else rect.x2-dx, py)
+    return (rect.x+rect.w*f, rect.y) if side=="top" else ((rect.x+rect.w*f, rect.y2) if side=="bottom" else ((rect.x, rect.y+rect.h*f) if side=="left" else (rect.x2, rect.y+rect.h*f)))
+
+
+def _anchor_on_side(rect: Rect, side: str, frac: float) -> tuple[float, float]:
+    return _anchor_on_node(rect, side, frac, "rect")
 
 
 def _stub_point(pt: tuple[float, float], side: str, dist: float) -> tuple[float, float]:
@@ -1941,37 +2055,29 @@ def _route_edges(
             frac = 0.5 if k == 1 else (0.24 + 0.52 * (pos_i / (k - 1)))
             port_frac[(eidx, end_kind)] = frac
 
-    # Straighten opposing adjacent single-port edges
+    def _can_sp(nid: str, side: str, ci: int, nf: float, sp: float) -> bool:
+        return (0.18 <= nf <= 0.82) and all(abs(nf - port_frac.get((oi, ok), 0.5)) * sp >= 14.0 for _, oi, ok in port_buckets.get((nid, side), []) if oi != ci)
     for idx, e in enumerate(ledger.edges):
-        sr, srow, scol = get_rect_and_rc(e.src)
-        dr, drow, dcol = get_rect_and_rc(e.dst)
-        if sr is None or dr is None:
-            continue
+        sr, srow, scol = get_rect_and_rc(e.src); dr, drow, dcol = get_rect_and_rc(e.dst)
+        if sr is None or dr is None: continue
         ss, ds = edge_sides[idx]
-        s_cnt = len(port_buckets.get((e.src, ss), []))
-        d_cnt = len(port_buckets.get((e.dst, ds), []))
-        if ss in ("right", "left") and ds in ("right", "left") and ss != ds and srow == drow:
-            if s_cnt > 1 and d_cnt == 1 and dr.h > 1.0:
-                sy = _anchor_on_side(sr, ss, port_frac[(idx, "src")])[1]
-                f = (sy - dr.y) / dr.h
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "dst")] = f
-            elif d_cnt > 1 and s_cnt == 1 and sr.h > 1.0:
-                dy = _anchor_on_side(dr, ds, port_frac[(idx, "dst")])[1]
-                f = (dy - sr.y) / sr.h
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "src")] = f
-        elif ss in ("bottom", "top") and ds in ("bottom", "top") and ss != ds and scol == dcol:
-            if s_cnt > 1 and d_cnt == 1 and dr.w > 1.0:
-                sx = _anchor_on_side(sr, ss, port_frac[(idx, "src")])[0]
-                f = (sx - dr.x) / dr.w
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "dst")] = f
-            elif d_cnt > 1 and s_cnt == 1 and sr.w > 1.0:
-                dx = _anchor_on_side(dr, ds, port_frac[(idx, "dst")])[0]
-                f = (dx - sr.x) / sr.w
-                if 0.18 <= f <= 0.82:
-                    port_frac[(idx, "src")] = f
+        s_sh, d_sh = (node_by_id[e.src].shape if e.src in node_by_id else "rect"), (node_by_id[e.dst].shape if e.dst in node_by_id else "rect")
+        s_cnt, d_cnt = len(port_buckets.get((e.src, ss), [])), len(port_buckets.get((e.dst, ds), []))
+        hz = ss in ("right", "left") and ds in ("right", "left") and ss != ds and srow == drow
+        vt = ss in ("bottom", "top") and ds in ("bottom", "top") and ss != ds and scol == dcol
+        if not (hz or vt): continue
+        s_sp, d_sp = (sr.h, dr.h) if hz else (sr.w, dr.w)
+        s0, d0 = (sr.y, dr.y) if hz else (sr.x, dr.x)
+        sc_, dc_ = (sr.cy, dr.cy) if hz else (sr.cx, dr.cx)
+        ai = 1 if hz else 0
+        if d_sh in ("diamond", "ellipse") and d_cnt == 1 and s_sh not in ("diamond", "ellipse") and s_sp > 1.0:
+            if _can_sp(e.src, ss, idx, f := (dc_ - s0) / s_sp, s_sp): port_frac[(idx, "src")] = f
+        elif s_sh in ("diamond", "ellipse") and s_cnt == 1 and d_sh not in ("diamond", "ellipse") and d_sp > 1.0:
+            if _can_sp(e.dst, ds, idx, f := (sc_ - d0) / d_sp, d_sp): port_frac[(idx, "dst")] = f
+        elif s_cnt > 1 and d_cnt == 1 and d_sh not in ("diamond", "ellipse") and d_sp > 1.0:
+            if 0.18 <= (f := (_anchor_on_node(sr, ss, port_frac[(idx, "src")], s_sh)[ai] - d0) / d_sp) <= 0.82: port_frac[(idx, "dst")] = f
+        elif d_cnt > 1 and s_cnt == 1 and s_sh not in ("diamond", "ellipse") and s_sp > 1.0:
+            if 0.18 <= (f := (_anchor_on_node(dr, ds, port_frac[(idx, "dst")], d_sh)[ai] - s0) / s_sp) <= 0.82: port_frac[(idx, "src")] = f
 
     # Global bounding box of all nodes AND groups so outer bypass corridors clear group borders (P4)
     min_nx = min([n.rect.x for n in placed_nodes] + [g.rect.x for g in placed_groups], default=margin_x)
@@ -2012,128 +2118,99 @@ def _route_edges(
         x_corridors.append(x_mid)
 
     routed_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    placed_edges: list[PlacedEdge] = []
+    placed_by_idx: dict[int, PlacedEdge] = {}
 
-    for idx, e in enumerate(ledger.edges):
+    def _route_prio(item: tuple[int, EdgeSpec]) -> tuple[int, float, int]:
+        i, ed = item
+        sr0, sr_r, sr_c = get_rect_and_rc(ed.src)
+        dr0, dr_r, dr_c = get_rect_and_rc(ed.dst)
+        if sr0 is None or dr0 is None:
+            return (2, 0.0, i)
+        is_diag = 1 if (sr_r != dr_r and sr_c != dr_c) else 0
+        md = abs(dr0.cx - sr0.cx) + abs(dr0.cy - sr0.cy)
+        return (is_diag, round(md, 2), i)
+
+    for idx, e in sorted(enumerate(ledger.edges), key=_route_prio):
         sr, _, _ = get_rect_and_rc(e.src)
         dr, _, _ = get_rect_and_rc(e.dst)
         if sr is None or dr is None:
             continue
         ss, ds = edge_sides[idx]
-        p_start = _anchor_on_side(sr, ss, port_frac.get((idx, "src"), 0.5))
-        p_end = _anchor_on_side(dr, ds, port_frac.get((idx, "dst"), 0.5))
+        s_sh = node_by_id[e.src].shape if e.src in node_by_id else "rect"
+        d_sh = node_by_id[e.dst].shape if e.dst in node_by_id else "rect"
+        p_start = _anchor_on_node(sr, ss, port_frac.get((idx, "src"), 0.5), s_sh)
+        p_end = _anchor_on_node(dr, ds, port_frac.get((idx, "dst"), 0.5), d_sh)
 
         # Obstacles: all other nodes inflated slightly
-        obs_rects = [
-            n.rect.inflated(2.5)
+        obs_nodes = [
+            (n.rect, n.shape)
             for n in placed_nodes
             if n.spec.id != e.src and n.spec.id != e.dst
         ]
-        # Avoid cutting straight through src or dst interior either on bypass loops
-        src_inner = sr.inflated(-1.5)
-        dst_inner = dr.inflated(-1.5)
+        manhattan_d = abs(p_end[0] - p_start[0]) + abs(p_end[1] - p_start[1])
+        on_left_edge = (sr.x <= min_nx + 18.0) or (dr.x <= min_nx + 18.0)
+        on_right_edge = (sr.x2 >= max_nx - 18.0) or (dr.x2 >= max_nx - 18.0)
+        on_top_edge = (sr.y <= min_ny + 18.0) or (dr.y <= min_ny + 18.0)
+        on_bot_edge = (sr.y2 >= max_ny - 18.0) or (dr.y2 >= max_ny - 18.0)
 
-        # Give every orthogonal edge a generous destination lead-in (>= 15 pt, 22 pt on same-side U-brackets)
-        # so 90-degree bends NEVER crowd or collide with arrowheads (P2, P8).
-        if ss == ds:
-            stub_src = 22.0
-            stub_dst = 22.0
-        else:
-            stub_src = 10.0
-            stub_dst = 15.0
-            # Cap only if opposing faces are closer than 28 pt (straight-line candidate handles direct opposing faces)
-            if ss == "right" and ds == "left" and dr.x > sr.x2:
-                gap_d = dr.x - sr.x2
-                if gap_d < 28.0:
-                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
-            elif ss == "left" and ds == "right" and sr.x > dr.x2:
-                gap_d = sr.x - dr.x2
-                if gap_d < 28.0:
-                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
-            elif ss == "bottom" and ds == "top" and dr.y > sr.y2:
-                gap_d = dr.y - sr.y2
-                if gap_d < 28.0:
-                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
-            elif ss == "top" and ds == "bottom" and sr.y > dr.y2:
-                gap_d = sr.y - dr.y2
-                if gap_d < 28.0:
-                    stub_src = stub_dst = max(6.0, gap_d * 0.42)
-        s1 = _stub_point(p_start, ss, stub_src)
-        e1 = _stub_point(p_end, ds, stub_dst)
-
+        stub_src, stub_dst = (22.0, 22.0) if ss == ds else (10.0, 15.0)
+        if ss != ds:
+            gd = (dr.x - sr.x2) if (ss == "right" and ds == "left") else ((sr.x - dr.x2) if (ss == "left" and ds == "right") else ((dr.y - sr.y2) if (ss == "bottom" and ds == "top") else ((sr.y - dr.y2) if (ss == "top" and ds == "bottom") else 99.0)))
+            if 0.0 < gd < 28.0: stub_src = stub_dst = max(6.0, gd * 0.42)
+        s1, e1 = _stub_point(p_start, ss, stub_src), _stub_point(p_end, ds, stub_dst)
         candidates: list[list[tuple[float, float]]] = []
-
-        # Candidate 1: Straight line (if faces oppose and aligned)
-        if (ss == "right" and ds == "left" and p_start[0] < p_end[0] and abs(p_start[1] - p_end[1]) < 1.5) or (
-            ss == "left" and ds == "right" and p_start[0] > p_end[0] and abs(p_start[1] - p_end[1]) < 1.5
-        ) or (
-            ss == "bottom" and ds == "top" and p_start[1] < p_end[1] and abs(p_start[0] - p_end[0]) < 1.5
-        ) or (
-            ss == "top" and ds == "bottom" and p_start[1] > p_end[1] and abs(p_start[0] - p_end[0]) < 1.5
-        ):
+        if ((ss=="right" and ds=="left" and p_start[0]<p_end[0] and abs(p_start[1]-p_end[1])<1.5) or (ss=="left" and ds=="right" and p_start[0]>p_end[0] and abs(p_start[1]-p_end[1])<1.5) or (ss=="bottom" and ds=="top" and p_start[1]<p_end[1] and abs(p_start[0]-p_end[0])<1.5) or (ss=="top" and ds=="bottom" and p_start[1]>p_end[1] and abs(p_start[0]-p_end[0])<1.5)):
             candidates.append([p_start, p_end])
-
-        # Candidate 2: Orthogonal Z-paths through midpoints + shifted offsets
         if ss in ("right", "left") and ds in ("right", "left"):
             if ss != ds:
                 xm = 0.5 * (s1[0] + e1[0])
-                for off in (0.0, -6.0, 6.0, -12.0, 12.0):
-                    candidates.append([p_start, s1, (xm + off, s1[1]), (xm + off, e1[1]), e1, p_end])
-            # Vertical U-bracket / bypass corridors clear of enclosing group borders (P2, P4)
+                candidates.extend([p_start, s1, (xm+o, s1[1]), (xm+o, e1[1]), e1, p_end] for o in (0.0, -6.0, 6.0, -12.0, 12.0))
+                if (ss == "right" and p_end[0] - s1[0] >= 11.5) or (ss == "left" and s1[0] - p_end[0] >= 11.5):
+                    candidates.append([p_start, s1, (s1[0], p_end[1]), p_end])
             base_x = max(s1[0], e1[0]) + 4.0 if ss == "right" else min(s1[0], e1[0]) - 4.0
             for g in placed_groups:
-                if ss == "right" and (g.rect.contains(sr) or g.rect.contains(dr)):
-                    base_x = max(base_x, g.rect.x2 + 16.0)
-                elif ss == "left" and (g.rect.contains(sr) or g.rect.contains(dr)):
-                    base_x = min(base_x, g.rect.x - 16.0)
-            for off in (0.0, 6.0, 12.0, 18.0, 24.0):
-                xc = base_x + (off if ss == "right" else -off)
+                if g.rect.contains(sr) or g.rect.contains(dr): base_x = max(base_x, g.rect.x2+16.0) if ss == "right" else min(base_x, g.rect.x-16.0)
+            for o in (0.0, 6.0, 12.0, 18.0, 24.0):
+                xc = base_x + (o if ss == "right" else -o)
                 candidates.append([p_start, s1, (xc, s1[1]), (xc, e1[1]), e1, p_end])
             for xc in x_corridors:
-                for off in (0.0, -6.0, 6.0):
-                    candidates.append([p_start, s1, (xc + off, s1[1]), (xc + off, e1[1]), e1, p_end])
-            # Horizontal corridor hop (e.g. skipping an intermediate node in the same row)
+                for o in (0.0, -6.0, 6.0, -14.0, 14.0):
+                    xt = xc + o; candidates.append([p_start, s1, (xt, s1[1]), (xt, e1[1]), e1, p_end])
+                    if (ds == "left" and p_end[0]-xt >= 11.5) or (ds == "right" and xt-p_end[0] >= 11.5): candidates.append([p_start, s1, (xt, s1[1]), (xt, p_end[1]), p_end])
             for yc in y_corridors:
-                for off in (0.0, -6.0, 6.0):
-                    candidates.append([p_start, s1, (s1[0], yc + off), (e1[0], yc + off), e1, p_end])
-
+                candidates.extend([p_start, s1, (s1[0], yc+o), (e1[0], yc+o), e1, p_end] for o in (0.0, -6.0, 6.0))
         elif ss in ("bottom", "top") and ds in ("bottom", "top"):
             if ss != ds:
                 ym = 0.5 * (s1[1] + e1[1])
-                for off in (0.0, -6.0, 6.0, -12.0, 12.0):
-                    candidates.append([p_start, s1, (s1[0], ym + off), (e1[0], ym + off), e1, p_end])
+                candidates.extend([p_start, s1, (s1[0], ym+o), (e1[0], ym+o), e1, p_end] for o in (0.0, -6.0, 6.0, -12.0, 12.0))
             for yc in y_corridors:
-                for off in (0.0, -6.0, 6.0):
-                    candidates.append([p_start, s1, (s1[0], yc + off), (e1[0], yc + off), e1, p_end])
+                for o in (0.0, -6.0, 6.0):
+                    yt = yc + o; candidates.append([p_start, s1, (s1[0], yt), (e1[0], yt), e1, p_end])
+                    if (ds == "top" and p_end[1]-yt >= 11.5) or (ds == "bottom" and yt-p_end[1] >= 11.5): candidates.append([p_start, s1, (s1[0], yt), (p_end[0], yt), p_end])
             for xc in x_corridors:
-                for off in (0.0, -6.0, 6.0):
-                    candidates.append([p_start, s1, (xc + off, s1[1]), (xc + off, e1[1]), e1, p_end])
+                candidates.extend([p_start, s1, (xc+o, s1[1]), (xc+o, e1[1]), e1, p_end] for o in (0.0, -6.0, 6.0))
         else:
-            # Mixed perpendicular faces: L-path, corridor, and clean workflow row-wrap variants (P5)
-            candidates.append([p_start, s1, (e1[0], s1[1]), e1, p_end])
-            candidates.append([p_start, s1, (s1[0], e1[1]), e1, p_end])
+            candidates.extend([[p_start, s1, (e1[0], s1[1]), e1, p_end], [p_start, s1, (s1[0], e1[1]), e1, p_end]])
             for yc in y_corridors:
                 candidates.append([p_start, s1, (s1[0], yc), (e1[0], yc), e1, p_end])
-                if ds == "left":
-                    for shift in (16.0, 23.0):
-                        lx = min(min_nx - shift, e1[0] - 8.0)
-                        candidates.append([p_start, s1, (s1[0], yc), (lx, yc), (lx, e1[1]), e1, p_end])
-                elif ds == "right":
-                    for shift in (16.0, 23.0):
-                        rx = max(max_nx + shift, e1[0] + 8.0)
-                        candidates.append([p_start, s1, (s1[0], yc), (rx, yc), (rx, e1[1]), e1, p_end])
+                if (ds == "top" and p_end[1]-yc >= 11.5) or (ds == "bottom" and yc-p_end[1] >= 11.5): candidates.append([p_start, s1, (s1[0], yc), (p_end[0], yc), p_end])
+                if ds in ("left", "right"):
+                    for sh_ in (16.0, 23.0):
+                        ex_ = min(min_nx-sh_, e1[0]-8.0) if ds == "left" else max(max_nx+sh_, e1[0]+8.0)
+                        candidates.append([p_start, s1, (s1[0], yc), (ex_, yc), (ex_, e1[1]), e1, p_end])
             for xc in x_corridors:
                 candidates.append([p_start, s1, (xc, s1[1]), (xc, e1[1]), e1, p_end])
-
-        # Guaranteed outer-lane fallback channels (clear of all nodes AND groups)
+                if (ds == "left" and p_end[0]-xc >= 11.5) or (ds == "right" and xc-p_end[0] >= 11.5): candidates.append([p_start, s1, (xc, s1[1]), (xc, p_end[1]), p_end])
         for k_lane in range(4):
-            shift = 16.0 + k_lane * 7.0
-            candidates.append([p_start, s1, (min_nx - shift, s1[1]), (min_nx - shift, e1[1]), e1, p_end])
-            candidates.append([p_start, s1, (max_nx + shift, s1[1]), (max_nx + shift, e1[1]), e1, p_end])
-            candidates.append([p_start, s1, (s1[0], min_ny - shift), (e1[0], min_ny - shift), e1, p_end])
-            candidates.append([p_start, s1, (s1[0], max_ny + shift), (e1[0], max_ny + shift), e1, p_end])
-            candidates.append([p_start, s1, (max_nx + shift, s1[1]), (max_nx + shift, max_ny + shift), (e1[0], max_ny + shift), e1, p_end])
-            candidates.append([p_start, s1, (min_nx - shift, s1[1]), (min_nx - shift, max_ny + shift), (e1[0], max_ny + shift), e1, p_end])
+            sh_ = 16.0 + k_lane * 7.0
+            candidates.extend([
+                [p_start, s1, (min_nx-sh_, s1[1]), (min_nx-sh_, e1[1]), e1, p_end],
+                [p_start, s1, (max_nx+sh_, s1[1]), (max_nx+sh_, e1[1]), e1, p_end],
+                [p_start, s1, (s1[0], min_ny-sh_), (e1[0], min_ny-sh_), e1, p_end],
+                [p_start, s1, (s1[0], max_ny+sh_), (e1[0], max_ny+sh_), e1, p_end],
+                [p_start, s1, (max_nx+sh_, s1[1]), (max_nx+sh_, max_ny+sh_), (e1[0], max_ny+sh_), e1, p_end],
+                [p_start, s1, (min_nx-sh_, s1[1]), (min_nx-sh_, max_ny+sh_), (e1[0], max_ny+sh_), e1, p_end],
+            ])
 
         def _score_cand(raw_cand: list[tuple[float, float]]) -> tuple[float, list[tuple[float, float]]]:
             pts = _clean_polyline(raw_cand)
@@ -2142,48 +2219,53 @@ def _route_edges(
             segs = list(zip(pts[:-1], pts[1:]))
             obs_hits = 0
             for a, b in segs:
-                for orect in obs_rects:
-                    if _seg_intersects_rect(a, b, orect):
+                for orect, osh in obs_nodes:
+                    if _seg_intersects_shape_interior(a, b, orect, osh, 2.5):
                         obs_hits += 1
-                if _seg_intersects_rect(a, b, src_inner):
+                if _seg_intersects_shape_interior(a, b, sr, s_sh, -1.5):
                     obs_hits += 1
-                if _seg_intersects_rect(a, b, dst_inner):
+                if _seg_intersects_shape_interior(a, b, dr, d_sh, -1.5):
                     obs_hits += 1
             crossings = 0
             collinear = 0
             border_overlap = 0
             header_hits = 0
+            mid_cross = 0
             for a, b in segs:
                 for ra, rb in routed_segments:
                     if _segs_properly_cross(a, b, ra, rb):
                         crossings += 1
+                        if abs(a[0] - b[0]) < 1.0 and abs(ra[1] - rb[1]) < 1.0:
+                            r0x, r1x = min(ra[0], rb[0]), max(ra[0], rb[0])
+                            if 18.0 <= (r1x - r0x) <= 130.0 and (r0x + (r1x - r0x) * 0.26) <= a[0] <= (r1x - (r1x - r0x) * 0.26):
+                                mid_cross += 1
                     elif _segs_collinear_overlap(a, b, ra, rb):
                         collinear += 1
                 for ga, gb in group_border_segments:
                     if _segs_collinear_overlap(a, b, ga, gb, tol=6.0):
                         border_overlap += 1
                 for g in placed_groups:
-                    tw = max((measure_text_pt(ln, g.font_size, bold=True) for ln in g.label_lines), default=40.0)
-                    hw = min(g.header_rect.w - 12.0, tw + 6.0)
-                    if g.header_align == "end":
-                        hx0 = g.header_rect.x2 - 6.0 - hw
-                    elif g.header_align == "middle":
-                        hx0 = g.header_rect.cx - hw * 0.5
-                    else:
-                        hx0 = g.header_rect.x + 6.0
-                    ht_rect = Rect(hx0, g.header_rect.y, hw, g.header_rect.h)
-                    if _seg_intersects_rect(a, b, ht_rect):
+                    if _seg_intersects_rect(a, b, _group_header_text_rect(g)):
                         header_hits += 1
             bends = max(0, len(pts) - 2)
             length = _polyline_length(pts)
+            detour_pen = max(0.0, length - manhattan_d * 1.35) * 0.45
+            outer_wrap_pen = 70.0 if ((not on_left_edge and any(px < min_nx - 1.0 for px, _ in pts[1:-1])) or (not on_right_edge and any(px > max_nx + 1.0 for px, _ in pts[1:-1])) or (not on_top_edge and any(py < min_ny - 1.0 for _, py in pts[1:-1])) or (not on_bot_edge and any(py > max_ny + 1.0 for _, py in pts[1:-1]))) else 0.0
+            hairpin_pen = 5000.0 if _has_hairpin_fold(pts) else 0.0
+            short_lead_pen = (6000.0 if (len(pts) >= 3 and math.hypot(pts[-1][0]-pts[-2][0], pts[-1][1]-pts[-2][1]) < 11.5) else 0.0) + (6000.0 if (len(pts) >= 3 and e.op == "<->" and math.hypot(pts[1][0]-pts[0][0], pts[1][1]-pts[0][1]) < 11.5) else 0.0)
             return (
                 obs_hits * 10000.0
+                + short_lead_pen
+                + hairpin_pen
                 + header_hits * 4000.0
                 + border_overlap * 700.0
                 + collinear * 120.0
                 + crossings * 55.0
-                + bends * 14.0
-                + length * 0.08
+                + mid_cross * 45.0
+                + outer_wrap_pen
+                + detour_pen
+                + bends * 22.0
+                + length * 0.18
             ), pts
 
         best_pts: Optional[list[tuple[float, float]]] = None
@@ -2218,21 +2300,21 @@ def _route_edges(
             dash = "4,3"
 
         lbl_text = _format_edge_label(e)
-        placed_edges.append(
-            PlacedEdge(
-                spec=e,
-                points=chosen,
-                src_side=ss,
-                dst_side=ds,
-                label_text=lbl_text,
-                label_lines=[],
-                label_rect=None,
-                label_font_size=edge_font,
-                stroke=estyle["stroke"],
-                stroke_width=float(estyle["width"]),
-                dash=dash,
-            )
+        placed_by_idx[idx] = PlacedEdge(
+            spec=e,
+            points=chosen,
+            src_side=ss,
+            dst_side=ds,
+            label_text=lbl_text,
+            label_lines=[],
+            label_rect=None,
+            label_font_size=edge_font,
+            stroke=estyle["stroke"],
+            stroke_width=float(estyle["width"]),
+            dash=dash,
         )
+
+    placed_edges = [placed_by_idx[i] for i in sorted(placed_by_idx)]
 
     _align_group_headers(placed_groups, placed_edges)
     _place_edge_labels(placed_edges, placed_nodes, placed_groups)
@@ -2290,169 +2372,61 @@ def _format_edge_label(e: EdgeSpec) -> str:
     return base
 
 
-def _place_edge_labels(
-    placed_edges: list[PlacedEdge],
-    placed_nodes: list[PlacedNode],
-    placed_groups: list[PlacedGroup],
-) -> None:
+def _place_edge_labels(placed_edges: list[PlacedEdge], placed_nodes: list[PlacedNode], placed_groups: list[PlacedGroup]) -> None:
     """Place each edge label cleanly without colliding with nodes, headers, arrowheads, or other labels (P9/P12)."""
-    raw_node_rects: list[Rect] = [n.rect for n in placed_nodes]
-    pad_node_rects: list[Rect] = [n.rect.inflated(2.0) for n in placed_nodes]
-    header_blockers: list[Rect] = [g.header_rect.inflated(1.5) for g in placed_groups]
-    # Soft arrowhead clearance
-    head_blockers: list[Rect] = []
+    raw_nr, pad_nr, hdr_b = [n.rect for n in placed_nodes], [n.rect.inflated(2.0) for n in placed_nodes], [_group_header_text_rect(g).inflated(2.0) for g in placed_groups]
+    motif_b = [Rect(g.rect.x+2.0, g.bilayer_cy-10.5, max(0.0, g.rect.w-4.0), 21.0) for g in placed_groups if g.style in ("bilayer", "membrane") and g.bilayer_cy is not None] + [Rect(g.rect.x+2.0, g.rect.y2-11.0, max(0.0, g.rect.w-4.0), 11.0) for g in placed_groups if g.style == "slab"]
+    head_b = []
     for pe in placed_edges:
         if pe.points:
-            ex, ey = pe.points[-1]
-            sx, sy = pe.points[-2] if len(pe.points) >= 2 else (ex - 1.0, ey)
-            if abs(ey - sy) <= abs(ex - sx):
-                head_blockers.append(Rect(ex - 6.5, ey - 3.3, 13.0, 6.6))
-            else:
-                head_blockers.append(Rect(ex - 3.3, ey - 6.5, 6.6, 13.0))
-
-    placed_label_rects: list[Rect] = []
-    edge_seg_lists = [list(zip(pe.points[:-1], pe.points[1:])) for pe in placed_edges]
-    group_border_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for g in placed_groups:
-        gr = g.rect
-        group_border_segs.extend([
-            ((gr.x, gr.y), (gr.x2, gr.y)),
-            ((gr.x, gr.y2), (gr.x2, gr.y2)),
-            ((gr.x, gr.y), (gr.x, gr.y2)),
-            ((gr.x2, gr.y), (gr.x2, gr.y2)),
-        ])
-
-    node_group_map = {n.spec.id: (n.spec.group or "") for n in placed_nodes}
-    group_rect_map = {g.spec.id: g.rect for g in placed_groups}
-
+            ex, ey = pe.points[-1]; sx, sy = pe.points[-2] if len(pe.points) >= 2 else (ex-1.0, ey)
+            head_b.append(Rect(ex-6.5, ey-3.3, 13.0, 6.6) if abs(ey-sy) <= abs(ex-sx) else Rect(ex-3.3, ey-6.5, 6.6, 13.0))
+    placed_lr, esegs = [], [list(zip(pe.points[:-1], pe.points[1:])) for pe in placed_edges]
+    gb_segs = [seg for g in placed_groups for seg in (((g.rect.x, g.rect.y), (g.rect.x2, g.rect.y)), ((g.rect.x, g.rect.y2), (g.rect.x2, g.rect.y2)), ((g.rect.x, g.rect.y), (g.rect.x, g.rect.y2)), ((g.rect.x2, g.rect.y), (g.rect.x2, g.rect.y2)))]
+    ng_m, gr_m = {n.spec.id: (n.spec.group or "") for n in placed_nodes}, {g.spec.id: g.rect for g in placed_groups}
     for pe_idx, pe in enumerate(placed_edges):
-        if not pe.label_text:
-            continue
-        src_g = node_group_map.get(pe.spec.src, "")
-        dst_g = node_group_map.get(pe.spec.dst, "")
-        owner_gr = group_rect_map.get(src_g) if (src_g and src_g == dst_g) else None
-        # Candidate wrappings without mid-word ASCII splits
-        wrap_variants: list[list[str]] = []
-        seen_variants: set[tuple[str, ...]] = set()
-        for max_wrap_w in (78.0, 52.0, 38.0):
-            cand_lines = wrap_plain_text(pe.label_text, pe.label_font_size, max_wrap_w, bold=False, allow_midword=False)
-            if cand_lines:
-                key = tuple(cand_lines)
-                if key not in seen_variants:
-                    seen_variants.add(key)
-                    wrap_variants.append(cand_lines)
-        if not wrap_variants:
-            continue
-
-        # Longest segments first (rounded 1e-3 pt for stable locked-layout order)
-        segs = edge_seg_lists[pe_idx]
-        segs_sorted = sorted(
-            segs,
-            key=lambda s: -round(math.hypot(s[1][0] - s[0][0], s[1][1] - s[0][1]), 3),
-        )
-
-        best_rect: Optional[Rect] = None
-        best_lines: list[str] = wrap_variants[0]
-        best_score = float("inf")
-
-        for lines in wrap_variants:
-            lw = max(measure_text_pt(ln, pe.label_font_size) for ln in lines) + 6.0
-            lh = len(lines) * (pe.label_font_size * 1.22) + 3.0
-            wrap_pen = max(0, len(lines) - len(wrap_variants[0])) * 2.5
-
-            for seg_idx, (a, b) in enumerate(segs_sorted):
-                seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-                if seg_len < 6.0 and len(segs_sorted) > 1:
-                    continue
-                is_horiz = abs(b[1] - a[1]) <= abs(b[0] - a[0])
-                for t in (0.5, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86):
-                    mx = a[0] + (b[0] - a[0]) * t
-                    my = a[1] + (b[1] - a[1]) * t
-                    shifts = (
-                        (0.0, -lh * 0.5 - 3.5),
-                        (0.0, lh * 0.5 + 3.5),
-                        (0.0, -lh - 7.5),
-                        (0.0, lh + 7.5),
-                        (0.0, -lh - 12.5),
-                        (0.0, lh + 12.5),
-                        (0.0, -lh - 18.0),
-                        (0.0, lh + 18.0),
-                        (0.0, -lh - 24.5),
-                        (0.0, lh + 24.5),
-                        (0.0, -lh - 31.0),
-                        (0.0, lh + 31.0),
-                        (0.0, 0.0),
-                    ) if is_horiz else (
-                        (lw * 0.5 + 4.5, 0.0),
-                        (-lw * 0.5 - 4.5, 0.0),
-                        (lw * 0.5 + 10.5, 0.0),
-                        (-lw * 0.5 - 10.5, 0.0),
-                        (lw * 0.5 + 16.0, 0.0),
-                        (-lw * 0.5 - 16.0, 0.0),
-                        (lw * 0.5 + 4.5, -lh - 6.0),
-                        (lw * 0.5 + 4.5, lh + 6.0),
-                        (-lw * 0.5 - 4.5, -lh - 6.0),
-                        (-lw * 0.5 - 4.5, lh + 6.0),
-                        (0.0, 0.0),
-                    )
+        if not pe.label_text: continue
+        sg, dg = ng_m.get(pe.spec.src, ""), ng_m.get(pe.spec.dst, "")
+        owner_gr = gr_m.get(sg) if (sg and sg == dg) else None
+        wvars, seen_v = [], set()
+        for mw in (78.0, 52.0, 38.0):
+            cl = wrap_plain_text(pe.label_text, pe.label_font_size, mw, bold=False, allow_midword=False)
+            if cl and tuple(cl) not in seen_v: seen_v.add(tuple(cl)); wvars.append(cl)
+        if not wvars: continue
+        segs = esegs[pe_idx]; segs_s = sorted(segs, key=lambda s: -round(math.hypot(s[1][0]-s[0][0], s[1][1]-s[0][1]), 3))
+        best_rect, best_lines, best_score = None, wvars[0], float("inf")
+        for lines in wvars:
+            lw, lh = max(measure_text_pt(ln, pe.label_font_size) for ln in lines) + 6.0, len(lines)*(pe.label_font_size*1.22) + 3.0
+            wp = max(0, len(lines) - len(wvars[0])) * 2.5
+            for si, (a, b) in enumerate(segs_s):
+                slen = math.hypot(b[0]-a[0], b[1]-a[1])
+                if slen < 6.0 and len(segs_s) > 1: continue
+                ish = abs(b[1]-a[1]) <= abs(b[0]-a[0])
+                shifts = ((0.0, -lh*.5-3.5), (0.0, lh*.5+3.5), (0.0, -lh*.5-8.5), (0.0, lh*.5+8.5), (0.0, -lh*.5-14.0), (0.0, lh*.5+14.0), (0.0, -lh*.5-17.5), (0.0, lh*.5+17.5), (0.0, -lh-24.5), (0.0, lh+24.5), (0.0, -lh-31.0), (0.0, lh+31.0), (0.0, 0.0)) if ish else ((lw*.5+4.5, 0.0), (-lw*.5-4.5, 0.0), (lw*.5+1.5, 0.0), (-lw*.5-1.5, 0.0), (lw*.5+10.5, 0.0), (-lw*.5-10.5, 0.0), (lw*.5+16.0, 0.0), (-lw*.5-16.0, 0.0), (lw*.5+4.5, -lh-6.0), (lw*.5+4.5, lh+6.0), (-lw*.5-4.5, -lh-6.0), (-lw*.5-4.5, lh+6.0), (0.0, 0.0))
+                cstr = slen >= ((lw if ish else lh) + 14.0)
+                for t in (0.5, 0.42, 0.58, 0.35, 0.65, 0.22, 0.78, 0.14, 0.86):
+                    mx, my = a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t
                     for sx, sy in shifts:
-                        cand = Rect(mx + sx - lw * 0.5, my + sy - lh * 0.5, lw, lh)
-                        hits_raw_node = sum(1 for nr in raw_node_rects if cand.intersects(nr))
-                        hits_pad_node = sum(1 for nr in pad_node_rects if cand.intersects(nr))
-                        hits_hdr = sum(1 for hr in header_blockers if cand.intersects(hr))
-                        hits_head = sum(1 for hb in head_blockers if cand.intersects(hb))
-                        hits_lbl = sum(1 for lr in placed_label_rects if cand.intersects(lr))
-                        hits_other_edge = sum(
-                            1
-                            for oidx, osegs in enumerate(edge_seg_lists)
-                            if oidx != pe_idx
-                            and any(_seg_intersects_rect(oa, ob, cand) for oa, ob in osegs)
-                        )
-                        hits_self = 1 if any(_seg_intersects_rect(sa, sb, cand) for sa, sb in segs) else 0
-                        hits_gborder = sum(1 for ga, gb in group_border_segs if _seg_intersects_rect(ga, gb, cand.inflated(2.5)))
-                        out_owner = 1 if (owner_gr is not None and (cand.y < owner_gr.y - 1.0 or cand.y2 > owner_gr.y2 + 1.0)) else 0
-                        score = (
-                            hits_raw_node * 8000.0
-                            + hits_lbl * 5000.0
-                            + hits_pad_node * 1800.0
-                            + hits_hdr * 1500.0
-                            + hits_head * 650.0
-                            + hits_other_edge * 350.0
-                            + out_owner * 180.0
-                            + hits_gborder * 90.0
-                            + hits_self * 18.0
-                            + wrap_pen
-                            + seg_idx * 5.0
-                            + abs(t - 0.5) * 4.0
-                            + (abs(sx) + abs(sy)) * 0.22
-                        )
-                        if score < best_score:
-                            best_score = score
-                            best_rect = cand
-                            best_lines = lines
-                        if (
-                            hits_raw_node == 0
-                            and hits_pad_node == 0
-                            and hits_hdr == 0
-                            and hits_head == 0
-                            and hits_lbl == 0
-                            and hits_other_edge == 0
-                            and hits_gborder == 0
-                            and hits_self == 0
-                            and score < 3.5
-                        ):
-                            break
-                    if best_score < 3.5:
-                        break
-                if best_score < 3.5:
-                    break
-            if best_score < 3.5:
-                break
-
+                        cd = Rect(mx+sx-lw*.5, my+sy-lh*.5, lw, lh)
+                        hrn, hpn, hhd, hmt, hhb, hlb = sum(1 for r_ in raw_nr if cd.intersects(r_)), sum(1 for r_ in pad_nr if cd.intersects(r_)), sum(1 for r_ in hdr_b if cd.intersects(r_)), sum(1 for r_ in motif_b if cd.intersects(r_)), sum(1 for r_ in head_b if cd.intersects(r_)), sum(1 for r_ in placed_lr if cd.intersects(r_))
+                        hoe = sum(1 for oi, os_ in enumerate(esegs) if oi != pe_idx and any(_seg_intersects_rect(oa, ob, cd) for oa, ob in os_))
+                        hsf = 1 if any(_seg_intersects_rect(sa, sb, cd) for sa, sb in segs) else 0
+                        hsb = 1 if any(cd.x-2.0 <= bx <= cd.x2+2.0 and cd.y-2.0 <= by <= cd.y2+2.0 for bx, by in pe.points[1:-1]) else 0
+                        hgb = sum(1 for ga, gb in gb_segs if _seg_intersects_rect(ga, gb, cd.inflated(2.5)))
+                        oow = 1 if (owner_gr is not None and (cd.y < owner_gr.y-1.0 or cd.y2 > owner_gr.y2+1.0)) else 0
+                        d_own = _rect_to_seg_dist(cd, a, b)
+                        mod = min((_rect_to_seg_dist(cd, oa, ob) for oi, os_ in enumerate(esegs) if oi != pe_idx for oa, ob in os_), default=float("inf"))
+                        amb = (1200.0 + ((d_own+2.5)-mod)*45.0) if mod < d_own+2.5 else 0.0
+                        drf = d_own*10.0 + max(0.0, d_own-7.5)*75.0
+                        sfp = (4.0 if (sx==0.0 and sy==0.0 and cstr and not hsb) else 18.0) if hsf else 0.0
+                        sc = hrn*8000.0 + hlb*5000.0 + hpn*1800.0 + hhd*1500.0 + hoe*1400.0 + hhb*650.0 + hmt*600.0 + hgb*450.0 + oow*350.0 + amb + hsb*120.0 + sfp + drf + wp + si*5.0 + abs(t-0.5)*4.0
+                        if sc < best_score: best_score, best_rect, best_lines = sc, cd, lines
+                        if hrn==0 and hpn==0 and hhd==0 and hmt==0 and hhb==0 and hlb==0 and hoe==0 and hgb==0 and hsf==0 and amb==0.0 and sc < 38.0: break
+                    if best_score < 38.0: break
+                if best_score < 38.0: break
+            if best_score < 38.0: break
         pe.label_lines = best_lines
-        if best_rect is not None:
-            pe.label_rect = best_rect
-            placed_label_rects.append(best_rect)
+        if best_rect is not None: pe.label_rect = best_rect; placed_lr.append(best_rect)
 
 
 _HEDGED_LEGEND_LABELS = {
@@ -2676,13 +2650,13 @@ def _compute_metrics(
         if max_w > n.rect.w - 2.0 or total_h > n.rect.h - 2.0:
             m.text_overflows += 1
 
-    # LY3: edges through node interiors
+    # LY3: edges through node interiors (shape-aware for diamond/ellipse/hexagon/pill)
     for pe in edges:
         segs = list(zip(pe.points[:-1], pe.points[1:]))
         for n in nodes:
             pad = -2.0 if n.spec.id in (pe.spec.src, pe.spec.dst) else -1.0
-            inner = n.rect.inflated(pad)
-            if inner.w > 0 and inner.h > 0 and any(_seg_intersects_rect(a, b, inner) for a, b in segs):
+            sh_n = getattr(n, "shape", "rect") or "rect"
+            if any(_seg_intersects_shape_interior(a, b, n.rect, sh_n, pad) for a, b in segs):
                 m.edges_through_nodes += 1
                 break
 

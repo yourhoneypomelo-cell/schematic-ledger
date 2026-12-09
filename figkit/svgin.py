@@ -55,7 +55,7 @@ def _parse_style(style_str: str) -> dict[str, str]:
     return out
 
 
-_CSS_SIMPLE_CLASS_RE = re.compile(r"^\.([A-Za-z_][\w-]*)$")
+_CSS_SIMPLE_CLASS_RE = re.compile(r"^\.([^\s.,#:>+~\[\\()\"']+)$")
 _STYLE_PRESENTATION_KEYS = (
     "fill", "stroke", "stroke-width", "stroke-dasharray", "marker-end", "marker-start",
     "opacity", "fill-opacity", "stroke-opacity", "font-size", "font-weight", "font-family",
@@ -67,33 +67,36 @@ _DEFS_CONTAINERS = {
 }
 
 
-def _strip_css_at_rules(css_text: str) -> str:
+def _strip_css_at_rules(css_text: str, collect: Optional[list[str]] = None) -> str:
     """Strip top-level `@charset`/`@import` statements and nested `@media`/`@keyframes`/`@supports` blocks."""
-    s = re.sub(r"@(?:charset|import|namespace)\b[^;]*;", "", css_text, flags=re.I)
-    out: list[str] = []
-    i, n = 0, len(s)
+    s, out, i, n = css_text, [], 0, len(css_text)
     while i < n:
+        if s[i] in ("'", '"'):
+            q, j = s[i], i + 1
+            while j < n and s[j] != q: j += 2 if s[j] == "\\" else 1
+            j = min(n, j + 1); out.append(s[i:j]); i = j; continue
         if s[i] == "@":
-            # Skip @rule until matching nested '}' or ';'
             j = i + 1
             while j < n and s[j] not in "{;":
+                if s[j] in ("'", '"'):
+                    q = s[j]; j += 1
+                    while j < n and s[j] != q: j += 2 if s[j] == "\\" else 1
                 j += 1
             if j < n and s[j] == ";":
-                i = j + 1
-                continue
+                if collect is not None: collect.append(s[i:j+1].strip())
+                i = j + 1; continue
             if j < n and s[j] == "{":
-                depth = 1
-                j += 1
+                depth, j = 1, j + 1
                 while j < n and depth > 0:
-                    if s[j] == "{":
-                        depth += 1
-                    elif s[j] == "}":
-                        depth -= 1
+                    if s[j] in ("'", '"'):
+                        q = s[j]; j += 1
+                        while j < n and s[j] != q: j += 2 if s[j] == "\\" else 1
+                    elif s[j] == "{": depth += 1
+                    elif s[j] == "}": depth -= 1
                     j += 1
-                i = j
-                continue
-        out.append(s[i])
-        i += 1
+                if collect is not None: collect.append(s[i:j].strip())
+                i = j; continue
+        out.append(s[i]); i += 1
     return "".join(out)
 
 
@@ -548,6 +551,33 @@ def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
 # 2. Geometry-based Read-back Safeguard for generated SVGs (DF8, RL3-RL5)
 # ---------------------------------------------------------------------------
 
+def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    vx, vy = x2 - x1, y2 - y1; l2 = vx * vx + vy * vy
+    t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2)) if l2 > 1e-9 else 0.0
+    return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+def _point_to_shape_perimeter_dist(px: float, py: float, geom: Optional[dict[str, Any]], box: tuple[float, float, float, float]) -> float:
+    rx, ry, rw, rh = box
+    kind = geom.get("kind") if geom else "rect"
+    if kind == "rounded_rect":
+        r = min(float(geom.get("rx", 0.0) or 0.0), rw * 0.5, rh * 0.5)
+        if r <= 1.0: return _point_to_rect_perimeter_dist(px, py, rx, ry, rw, rh)
+        x2, y2 = rx + rw, ry + rh
+        best = min(_point_to_segment_dist(px, py, rx+r, ry, x2-r, ry), _point_to_segment_dist(px, py, rx+r, y2, x2-r, y2), _point_to_segment_dist(px, py, rx, ry+r, rx, y2-r), _point_to_segment_dist(px, py, x2, ry+r, x2, y2-r))
+        for cx, cy, a0, a1 in ((rx+r, ry+r, math.pi, 1.5*math.pi), (x2-r, ry+r, 1.5*math.pi, 2.0*math.pi), (x2-r, y2-r, 0.0, 0.5*math.pi), (rx+r, y2-r, 0.5*math.pi, math.pi)):
+            ang = math.atan2(py - cy, px - cx); ang += 2.0*math.pi if ang < 0.0 else 0.0
+            for a in (max(a0, min(a1, ang)), a0, a1): best = min(best, math.hypot(px-(cx+r*math.cos(a)), py-(cy+r*math.sin(a))))
+        return best
+    if kind == "ellipse":
+        cx, cy = float(geom.get("cx", rx+rw*0.5)), float(geom.get("cy", ry+rh*0.5))
+        erx, ery = max(1e-3, float(geom.get("rx", rw*0.5))), max(1e-3, float(geom.get("ry", rh*0.5)))
+        ep = [(cx+erx*math.cos(2.0*math.pi*k/64.0), cy+ery*math.sin(2.0*math.pi*k/64.0)) for k in range(64)]
+        return min(_point_to_segment_dist(px, py, a[0], a[1], b[0], b[1]) for a, b in zip(ep, ep[1:]+ep[:1]))
+    if kind == "polygon" and len(pts := (geom.get("pts") or [])) >= 3:
+        return min(_point_to_segment_dist(px, py, float(a[0]), float(a[1]), float(b[0]), float(b[1])) for a, b in zip(pts, pts[1:]+pts[:1]))
+    return _point_to_rect_perimeter_dist(px, py, rx, ry, rw, rh)
+
+
 def _point_to_rect_perimeter_dist(px: float, py: float, rx: float, ry: float, rw: float, rh: float) -> float:
     """Minimum Euclidean distance from point (px, py) to the perimeter of rectangle (rx, ry, rw, rh)."""
     x2, y2 = rx + rw, ry + rh
@@ -616,6 +646,7 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
     # Read group outer rects & node box rects strictly from SVG XML
     group_rects: dict[str, tuple[float, float, float, float]] = {}
     node_rects: dict[str, tuple[float, float, float, float]] = {}
+    shape_geoms: dict[str, dict[str, Any]] = {}
     node_texts: dict[str, str] = {}
     rel_groups: dict[str, ET.Element] = {}
 
@@ -638,19 +669,21 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
                         )
                         break
         elif eid.startswith("node-"):
-            nid = eid[len("node-") :]
-            rects = [ch for ch in list(el) if _ltag(ch.tag) == "rect"]
-            if rects:
-                # Choose largest rect in node group (main card box, not narrow accent bar)
-                main_r = max(rects, key=lambda r: _parse_float(r.attrib.get("width")) * _parse_float(r.attrib.get("height")))
-                node_rects[nid] = (
-                    _parse_float(main_r.attrib.get("x")),
-                    _parse_float(main_r.attrib.get("y")),
-                    _parse_float(main_r.attrib.get("width")),
-                    _parse_float(main_r.attrib.get("height")),
-                )
-            txts = ["".join(ch.itertext()).strip() for ch in list(el) if _ltag(ch.tag) == "text"]
-            node_texts[nid] = " ".join(txts).strip()
+            nid = eid[5:]; cands = []
+            for ch in list(el):
+                if ch.attrib.get("id", "").startswith(("accent-", "ptm-")): continue
+                ct = _ltag(ch.tag)
+                if ct == "rect":
+                    x, y, w, h = _parse_float(ch.attrib.get("x")), _parse_float(ch.attrib.get("y")), _parse_float(ch.attrib.get("width")), _parse_float(ch.attrib.get("height"))
+                    if w > 0 and h > 0: rr = _parse_float(ch.attrib.get("rx")); cands.append((w*h, (x, y, w, h), {"kind": "rounded_rect", "rx": rr} if rr >= 4.0 else {"kind": "rect"}))
+                elif ct == "ellipse":
+                    cx, cy, ex, ey = _parse_float(ch.attrib.get("cx")), _parse_float(ch.attrib.get("cy")), _parse_float(ch.attrib.get("rx")), _parse_float(ch.attrib.get("ry"))
+                    if ex > 0 and ey > 0: cands.append((4.0*ex*ey, (cx-ex, cy-ey, 2.0*ex, 2.0*ey), {"kind": "ellipse", "cx": cx, "cy": cy, "rx": ex, "ry": ey}))
+                elif ct == "polygon" and len(ppts := _parse_polyline_points(ch.attrib.get("points", ""))) >= 3:
+                    xs, ys = [p[0] for p in ppts], [p[1] for p in ppts]; w, h = max(xs)-min(xs), max(ys)-min(ys)
+                    if w > 0 and h > 0: cands.append((w*h, (min(xs), min(ys), w, h), {"kind": "polygon", "pts": ppts}))
+            if cands: _, node_rects[nid], shape_geoms[nid] = max(cands, key=lambda t: t[0])
+            node_texts[nid] = " ".join("".join(ch.itertext()).strip() for ch in list(el) if _ltag(ch.tag) == "text").strip()
         elif eid.startswith("rel-"):
             rid = eid[len("rel-") :]
             rel_groups[rid] = el
@@ -683,9 +716,11 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
         start_pt, end_pt = pts[0], pts[-1]
         src_box = all_boxes.get(edge.src)
         dst_box = all_boxes.get(edge.dst)
+        src_geom = shape_geoms.get(edge.src)
+        dst_geom = shape_geoms.get(edge.dst)
         # Account for explicit head trim (polyline shortened by <=5.5pt so arrow tip sits flush on perimeter)
-        d_src = _point_to_rect_perimeter_dist(start_pt[0], start_pt[1], *src_box) if src_box else 999.0
-        d_dst = _point_to_rect_perimeter_dist(end_pt[0], end_pt[1], *dst_box) if dst_box else 999.0
+        d_src = _point_to_shape_perimeter_dist(start_pt[0], start_pt[1], src_geom, src_box) if src_box else 999.0
+        d_dst = _point_to_shape_perimeter_dist(end_pt[0], end_pt[1], dst_geom, dst_box) if dst_box else 999.0
 
         # Check explicit head geometry anchor against dst_box when present
         polys = [ch for ch in list(rg) if _ltag(ch.tag) == "polygon"]
@@ -694,8 +729,8 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
             pcoords = _parse_polyline_points(polys[0].attrib.get("points", ""))
             if pcoords:
                 tip = pcoords[0]
-                tip_to_dst = _point_to_rect_perimeter_dist(tip[0], tip[1], *dst_box)
-                tip_to_src = _point_to_rect_perimeter_dist(tip[0], tip[1], *src_box)
+                tip_to_dst = _point_to_shape_perimeter_dist(tip[0], tip[1], dst_geom, dst_box)
+                tip_to_src = _point_to_shape_perimeter_dist(tip[0], tip[1], src_geom, src_box)
                 if tip_to_dst > 6.5 and tip_to_src < tip_to_dst:
                     rl3_fails.append(f"{edge.id}: arrowhead tip sits on source '{edge.src}' instead of target '{edge.dst}' (reversed)")
                 elif tip_to_dst <= 4.0 and d_dst <= 8.0:
@@ -703,7 +738,7 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
         elif len(head_lines) == 1 and dst_box:
             mx = (_parse_float(head_lines[0].attrib.get("x1")) + _parse_float(head_lines[0].attrib.get("x2"))) * 0.5
             my = (_parse_float(head_lines[0].attrib.get("y1")) + _parse_float(head_lines[0].attrib.get("y2"))) * 0.5
-            d_bar = _point_to_rect_perimeter_dist(mx, my, *dst_box)
+            d_bar = _point_to_shape_perimeter_dist(mx, my, dst_geom, dst_box)
             if d_bar <= 4.5 and d_dst <= 8.0:
                 d_dst = d_bar
 
@@ -804,7 +839,21 @@ def audit_protected_c14n(orig_svg: Any, patched_svg: Any, protected_ids: list[st
     def _mp(src: Any) -> dict[str, tuple[ET.Element, str]]:
         rt = ET.parse(src).getroot() if isinstance(src, Path) else ET.fromstring(str(src))
         pm, css = {c: pr for pr in rt.iter() for c in pr}, parse_svg_css_classes(rt)
-        sb = "|".join("".join(s.itertext()).strip() for s in rt.iter() if _ltag(s.tag) == "style")
+        rules, at_blobs = [], []
+        for s in rt.iter():
+            if _ltag(s.tag) != "style": continue
+            rc = re.sub(r"/\*.*?\*/", "", "".join(s.itertext()), flags=re.S).strip()
+            if not rc: continue
+            for rm in re.finditer(r"([^{}]+)\{([^{}]*)\}", _strip_css_at_rules(rc, at_blobs), flags=re.S):
+                bd = ";".join(f"{k}:{v}" for k, v in sorted(_parse_style(rm.group(2)).items()))
+                if bd: rules.extend((x.strip(), bd) for x in rm.group(1).split(",") if x.strip())
+        def _sel_applies(sel: str, cls_s: set[str], id_s: set[str], tg_s: set[str]) -> bool:
+            if any(ch in sel for ch in "*[:+~\\|"): return True
+            cl, ids = set(re.findall(r"\.([^\s.,#:>+~\[\\()\"']+)", sel)), set(re.findall(r"#([^\s.,#:>+~\[\\()\"']+)", sel))
+            if (cl and not (cl & cls_s)) or (ids and not (ids & id_s)): return False
+            if cl or ids: return True
+            tgs = {t.lower() for t in re.findall(r"\b([A-Za-z][\w-]*)\b", re.sub(r"[.#][^\s.,#:>+~\[\\()\"']+", "", sel))}
+            return not tgs or bool(tgs & tg_s)
         out: dict[str, tuple[ET.Element, str]] = {}
         for el in rt.iter():
             eid = el.attrib.get("id", "")
@@ -814,14 +863,20 @@ def audit_protected_c14n(orig_svg: Any, patched_svg: Any, protected_ids: list[st
             ow = set(own_s) | {k.lower() for k in el.attrib}
             if _ltag(el.tag) == "g" and leaves:
                 ow |= {k for k in _INH if all(k in _resolve_el_style(d, css) or k in {a.lower() for a in d.attrib} for d in leaves)}
-            ap, cur = [], pm.get(el)
+            ap, rel_nodes, cur = [], list(el.iter()), pm.get(el)
             while cur is not None:
+                rel_nodes.append(cur)
                 ps = [f"{k}={cur.attrib[k]}" for k in _NA if k in cur.attrib]
                 cs = _resolve_el_style(cur, css)
                 ea = ";".join(f"{k}:{v}" for k, v in sorted(cs.items()) if k in _NA or (k in _INH and k not in ow))
                 if ea: ps.append("st=" + ea)
                 if ps: ap.append(";".join(ps))
                 cur = pm.get(cur)
+            cls_s = {c for nd in rel_nodes for c in (nd.attrib.get("class") or "").split() if c}
+            id_s = {nd.attrib["id"] for nd in rel_nodes if nd.attrib.get("id")}
+            tg_s = {_ltag(nd.tag).lower() for nd in rel_nodes}
+            rel_css = "|".join(f"{st}{{{bd}}}" for st, bd in rules if _sel_applies(st, cls_s, id_s, tg_s))
+            sb = "|".join([rel_css] + at_blobs) if at_blobs else rel_css
             out[eid] = (el, "|".join(ap) + "||" + sb)
         return out
     try: mo, mp = _mp(orig_svg), _mp(patched_svg)

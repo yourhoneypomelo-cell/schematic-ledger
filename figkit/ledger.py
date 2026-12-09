@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import BASIS_VALUES, CHART_KINDS, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS
+from . import BASIS_VALUES, CHART_KINDS, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS, GROUP_STYLES, NODE_SHAPES
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _AT_RE = re.compile(r"^r?(\d+)(?:-r?(\d+))?,c?(\d+)(?:-c?(\d+))?$", re.IGNORECASE)
@@ -79,6 +79,7 @@ class GroupSpec:
     parent: Optional[str] = None
     at: Optional[GridHint] = None
     gtype: str = "compartment"
+    style: str = ""
     color: Optional[str] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -99,6 +100,8 @@ class NodeSpec:
     aka: str = ""
     color: Optional[str] = None
     subtitle: str = ""
+    shape: str = ""
+    ptm: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
     source_file: str = "ledger.txt"
@@ -543,7 +546,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"at", "in", "type", "color"}
+            gtype_raw, gstyle_raw = kv.get("type", "compartment").lower(), kv.get("style", "").lower()
+            if not gstyle_raw and gtype_raw in ("bilayer", "membrane", "nucleus", "slab"): gstyle_raw = gtype_raw
+            if gstyle_raw and gstyle_raw not in GROUP_STYLES:
+                ledger.errors.append(LedgerError(line_no, "INVALID_STYLE", f"Unknown group style={gstyle_raw!r}; expected {GROUP_STYLES}", source_name, raw))
+                gstyle_raw = ""
+            known = {"at", "in", "type", "style", "color"}
             seen_groups.add(gid)
             ledger.groups.append(
                 GroupSpec(
@@ -551,7 +559,8 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     label=label,
                     parent=kv.get("in") or None,
                     at=at_hint,
-                    gtype=kv.get("type", "compartment"),
+                    gtype=gtype_raw,
+                    style=gstyle_raw,
                     color=kv.get("color") or None,
                     sources=sources,
                     line_no=line_no,
@@ -624,7 +633,12 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle"}
+            raw_sh = kv.get("shape", "").strip().lower()
+            shape_val = {"oval": "ellipse", "circle": "ellipse", "box": "rect", "rhombus": "diamond", "hex": "hexagon"}.get(raw_sh, raw_sh)
+            if shape_val and shape_val not in NODE_SHAPES:
+                ledger.errors.append(LedgerError(line_no, "INVALID_SHAPE", f"Unknown shape={raw_sh!r}; expected {NODE_SHAPES}", source_name, raw))
+                shape_val = ""
+            known = {"type", "in", "at", "qty", "unit", "aka", "color", "subtitle", "shape", "ptm"}
             seen_nodes.add(nid)
             ledger.nodes.append(
                 NodeSpec(
@@ -638,6 +652,8 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     aka=kv.get("aka", ""),
                     color=kv.get("color") or None,
                     subtitle=kv.get("subtitle", ""),
+                    shape=shape_val,
+                    ptm=kv.get("ptm", "").strip(),
                     sources=sources,
                     line_no=line_no,
                     source_file=source_name,

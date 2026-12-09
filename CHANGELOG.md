@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 - Semantic Shapes, Parametric Compartments, Routing Craft & Patch Synthesis
+
+- Semantic node shapes (`shape=pill|ellipse|diamond|hexagon`) with exact perimeter anchoring (`LY3`/`RL3`/`VE6`), PTM corner badges (`ptm="P,Ub"`), opt-in compartments (`style=bilayer|nucleus|slab`), 2-pass barycenter crossing reduction, detour-aware routing + attribution-safe pills + `r=6 pt` elbows, and 3-route parity.
+- Patch upgrades: `add-box`, `add-arrow`, Inkscape lowercase `m/l/h/v/c/s/q/t` `reattach=true`, protected-safe `style-rule` (rule-scoped `VE2b`), and `swap-marker` `stroke=`/`sync-color=true`.
+
 ## 0.7.0 - Publication Charts, 2D Multi-Panel Layout & Visual/Evidence Craft
 
 - Added `hbar`, `scatter` (`fit=ols`, `color_by`), `box` (IQR + dots), `stacked_bar`, `scale=log` (`_f_exact` read-back + minor ticks), `hline`/`vline` halos, `sig` brackets, 2D `panels="a/(b|c)"` + auto-pairing + locked `v2`, explicit `map=fill` legend, 4-shape markers, `—●—` swatches, thinned X-ticks, flat bars, and 3-route Chromium/PyMuPDF/Matplotlib parity.

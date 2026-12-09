@@ -829,8 +829,19 @@ def load_table(
         raw = raw_bytes.decode("utf-8-sig", errors="replace")
     if suffix == ".json":
         obj = json.loads(raw)
-        if isinstance(obj, dict) and "rows" in obj and isinstance(obj["rows"], list):
-            obj = obj["rows"]
+        if isinstance(obj, dict):
+            for k_arr in ("rows", "data", "records", "items"):
+                if isinstance(obj.get(k_arr), list):
+                    obj = obj[k_arr]
+                    break
+            else:
+                if isinstance(obj.get("columns"), list) and isinstance(obj.get("values"), list):
+                    cnames = [str(c).strip() for c in obj["columns"]]
+                    obj = [{cnames[i]: (r[i] if i < len(r) else "") for i in range(len(cnames))} for r in obj["values"] if isinstance(r, list)]
+                elif obj and all(isinstance(v, list) for v in obj.values()):
+                    ks_d = list(obj.keys())
+                    n_d = max((len(obj[k]) for k in ks_d), default=0)
+                    obj = [{k: (obj[k][i] if i < len(obj[k]) else "") for k in ks_d} for i in range(n_d)]
         if not isinstance(obj, list):
             raise ValueError(f"JSON table {path} must be a list of objects")
         cols = []
@@ -1037,9 +1048,24 @@ def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, l
     exps = list(range(e0, e1 + 1))
     if len(exps) > 7:
         step = max(2, math.ceil((e1 - e0) / 6.0))
+        while (e1 - e0) % step != 0:
+            e1 += 1
         exps = list(range(e0, e1 + 1, step))
-        if exps[-1] != e1: exps.append(e1)
     return 10.0 ** e0, 10.0 ** e1, [10.0 ** e for e in exps]
+
+def _series_bar_dp(vals: list[float]) -> Optional[int]:
+    nz = [v for v in vals if abs(v) >= 1e-12]
+    if not nz or any(abs(v) < 0.1 or abs(v) >= 100.0 for v in nz):
+        return None
+    dps = [0 if abs(v - round(v)) < 1e-6 else (1 if abs(v * 10 - round(v * 10)) < 1e-5 else 2) for v in nz]
+    mx = max(dps, default=0)
+    return mx if mx > 0 else None
+
+def _format_bar_val(v: float, dp: Optional[int] = None) -> str:
+    if dp is not None and abs(v) >= 1e-12:
+        s = f"{v:.{dp}f}"
+        return ("−" + s[1:]) if s.startswith("-") else s
+    return _format_tick_val(v, False)
 
 
 def _format_tick_val(v: float, is_log: bool = False) -> str:
@@ -1198,7 +1224,7 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
     err_cols = [_resolve_col_selector(c.strip(), table) for c in err_spec.split(",") if c.strip()] if err_spec else []
     cb_raw = (getattr(pspec, "color_by", "") or pspec.extra.get("color_by") or "").strip()
     cb_col = _resolve_col_selector(cb_raw, table) if cb_raw else ""
-    sc_raw = (getattr(pspec, "scale", "") or pspec.extra.get("scale") or "linear").strip().lower()
+    sc_raw = (getattr(pspec, "scale", "") or pspec.extra.get("scale") or "").strip().lower()
     y_scale = "log" if (sc_raw in ("log", "logy", "log10", "loglog") and chart not in ("hbar", "stacked_bar")) else "linear"
     x_scale = "log" if (sc_raw in ("logx", "loglog") or (sc_raw in ("log", "log10") and chart == "hbar")) else "linear"
     fit_mode = (getattr(pspec, "fit", "") or pspec.extra.get("fit") or "").strip().lower()
@@ -1248,12 +1274,14 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
         if (x_scale if chart == "hbar" else y_scale) != "log" or rv > 0: all_hi.append(rv); all_lo.append(rv)
     if not all_vals: all_lo, all_hi = [0.0], [1.0]
     lo_b, hi_b = min(all_lo), max(all_hi)
+    if not sc_raw and chart in ("line", "scatter") and all_vals and min(all_vals) > 0.0 and (max(all_vals) / min(all_vals)) >= 1000.0:
+        y_scale = "log"
     if y_scale == "log" and min(all_vals, default=1.0) <= 0.0: y_scale = "linear"
     if chart == "hbar" and x_scale == "log" and min(all_vals, default=1.0) <= 0.0: x_scale = "linear"
     if chart in ("bar", "hbar", "stacked_bar") and lo_b < 0 and (x_scale if chart == "hbar" else y_scale) == "linear": lo_b -= max((0.28 if chart == "hbar" else 0.16) * max(abs(lo_b), hi_b - lo_b), 0.25)
     if sig_specs and chart in ("bar", "box", "stacked_bar") and y_scale == "linear":
         sp_s = max(hi_b - (min(lo_b, 0.0) if chart in ("bar", "stacked_bar") else lo_b), abs(hi_b), 1e-6)
-        hi_b += (0.42 * min(len(sig_specs), 4) + 0.20) * sp_s
+        hi_b += (0.16 * min(len(sig_specs), 4) + 0.12) * sp_s
 
     val_log = (x_scale == "log") if chart == "hbar" else (y_scale == "log")
     if val_log:
@@ -1322,7 +1350,7 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
             for vv, _ in vlines:
                 if x_scale != "log" or vv > 0: x0v, x1v = min(x0v, vv), max(x1v, vv)
             if x_scale == "log" and x0v <= 0.0: x_scale = "linear"
-            if x_scale == "linear" and chart == "line" and x0v > 0.0 and (x1v / x0v) >= 100.0 and sc_raw == "linear": x_scale = "log"
+            if x_scale == "linear" and chart == "line" and x0v > 0.0 and (x1v / x0v) >= 100.0 and not sc_raw: x_scale = "log"
             if x_scale == "log":
                 x_min_o, x_max_o, x_tks_o = _nice_log_axis_bounds(x0v, x1v)
                 lx_min = math.log10(max(x_min_o, 1e-12)); lx_sp = (math.log10(max(x_max_o, 1e-11)) - lx_min) or 1.0; x_pad = plot_w * 0.04
@@ -1379,6 +1407,8 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
         for ti, tv in enumerate(ticks):
             ty = y_to_pt(tv)
             if plot_y1 - 0.5 <= ty <= plot_y2 + 0.5:
+                if abs(ty - plot_y2) > 1.5:
+                    out.append(f'      <line id="grid-y-{_esc(letter)}-{ti}" x1="{_f(plot_x1)}" y1="{_f(ty)}" x2="{_f(plot_x2)}" y2="{_f(ty)}" stroke="#EEF2F6" stroke-width="0.45"/>')
                 out.append(f'      <line id="tick-y-{_esc(letter)}-{ti}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>')
                 out.append("      " + _render_multiline_text(f"ytick-lbl-{letter}-{ti}", [_format_tick_val(tv, y_scale == "log")], plot_x1 - 5.5, ty + tick_font * 0.34, 8.0, fs, tick_font, "#334155", anchor="end"))
         if y_scale == "log": _svg_minor_log_ticks(out, letter, "y", y_min, y_max, plot_x1, y_to_pt)
@@ -1386,9 +1416,14 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
         for ti, tv in enumerate(ticks):
             tx = hx_to_pt(tv)
             if plot_x1 - 0.5 <= tx <= plot_x2 + 0.5:
+                if abs(tx - plot_x1) > 1.5:
+                    out.append(f'      <line id="grid-x-{_esc(letter)}-{ti}" x1="{_f(tx)}" y1="{_f(plot_y1)}" x2="{_f(tx)}" y2="{_f(plot_y2)}" stroke="#EEF2F6" stroke-width="0.45"/>')
                 out.append(f'      <line id="tick-x-{_esc(letter)}-{ti}" x1="{_f(tx)}" y1="{_f(plot_y2)}" x2="{_f(tx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.70"/>')
                 out.append("      " + _render_multiline_text(f"xtick-lbl-{letter}-{ti}", [_format_tick_val(tv, x_scale == "log")], tx, plot_y2 + 10.5, 8.0, fs, tick_font, "#334155", anchor="middle"))
         if x_scale == "log": _svg_minor_log_ticks(out, letter, "x", y_min, y_max, plot_y2, hx_to_pt)
+
+    rl_lns, rl_lbs = _render_ref_lines_svg(letter, hlines, vlines, plot_x1, plot_x2, plot_y1, plot_y2, None if chart == "hbar" else y_to_pt, hx_to_pt if chart == "hbar" else (nx_pt if (num_x and x_min_o is not None) else None), None if chart == "hbar" else (y_min, y_max), (y_min, y_max) if chart == "hbar" else ((x_min_o, x_max_o) if (x_min_o is not None and x_max_o is not None) else None), fs)
+    out.extend(rl_lns)
 
     out.append(f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>')
     out.append(f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>')
@@ -1407,12 +1442,13 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
     def _emit_val(vid: str, txt: str, vx: float, vy: float, vfs: float, anc: str, cls: str = "") -> None:
         el = "      " + _render_multiline_text(vid, [txt], vx, vy, 7.5, fs, vfs, "#0F172A", anchor=anc, all_bold=True, css_class=cls)
         if not has_ref: out.append(el); return
-        vw = measure_text_pt(txt, vfs, bold=True) * 1.08 + 1.6
-        hx = (vx - vw * 0.5) if anc == "middle" else ((vx - 1.0) if anc == "start" else (vx - vw + 1.0))
-        val_out.append(f'      <rect id="bg-{_esc(vid)}" x="{_f(hx)}" y="{_f(vy - 6.0)}" width="{_f(vw)}" height="7.80" rx="1.20" fill="#FFFFFF" fill-opacity="0.90" stroke="none"/>')
+        vw = measure_text_pt(txt, vfs, bold=True) * 1.15 + 3.0
+        hx = (vx - vw * 0.5) if anc == "middle" else ((vx - 1.5) if anc == "start" else (vx - vw + 1.5))
+        val_out.append(f'      <rect id="bg-{_esc(vid)}" x="{_f(hx)}" y="{_f(vy - 6.6)}" width="{_f(vw)}" height="8.40" rx="1.20" fill="#FFFFFF" fill-opacity="0.96" stroke="none"/>')
         val_out.append(el)
     if chart == "bar" and n_rows > 0:
         ns = max(1, len(y_cols)); sw = plot_w / n_rows; bw = min(42.0, (sw * 0.62) / ns); zy = y_to_pt(z_val)
+        bar_dp = [_series_bar_dp([fv for rw in table.rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in y_cols]
         for ri, rw in enumerate(table.rows):
             ridx, kv, scx = rw.get("_row_idx", str(ri + 1)), rw.get(x_col, f"r{ri + 1}"), plot_x1 + (ri + 0.5) * sw
             cat_cx[kv], cat_top[kv] = scx, plot_y2
@@ -1436,12 +1472,13 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
                 if n_rows * ns <= 14:
                     vly = min(plot_y2 - 2.0, bly + 7.5) if fv < 0 else max(plot_y1 + 6.0, tly - 3.5)
                     cat_top[kv] = min(cat_top[kv], vly - 6.0)
-                    _emit_val(f"val-{mid}", _format_tick_val(fv, False), bx + bw * 0.5, vly, 6.1, "middle", "bar-value-label")
+                    _emit_val(f"val-{mid}", _format_bar_val(fv, bar_dp[si]), bx + bw * 0.5, vly, 6.1, "middle", "bar-value-label")
 
     elif chart == "hbar" and n_rows > 0:
         ns = max(1, len(y_cols)); n_vl = sum(1 for _, l in vlines if l)
         hbt = min(plot_h * 0.30, 13.0 if n_vl == 1 else 21.5) if n_vl else 0.0
         sh = (plot_h - hbt) / n_rows; bh = min(22.0, (sh * 0.64) / ns)
+        hbar_dp = [_series_bar_dp([fv for rw in table.rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in y_cols]
         for ri, rw in enumerate(table.rows):
             ridx, kv, scy = rw.get("_row_idx", str(ri + 1)), rw.get(x_col, f"r{ri + 1}"), plot_y1 + hbt + (ri + 0.5) * sh
             out.append(f'      <line id="tick-y-{_esc(letter)}-{ri}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(scy)}" x2="{_f(plot_x1)}" y2="{_f(scy)}" stroke="#334155" stroke-width="0.80"/>')
@@ -1462,7 +1499,7 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
                     _svg_errbar(out, mid, letter, kv, yc, err_cols[si] if si < len(err_cols) else "", ev, by + bh * 0.5, e1, e2, min(3.5, bh * 0.28), "#1E293B", horiz=True, ridx=ridx)
                     ex, ex_lo = max(ex, e2), min(ex_lo, e1)
                 if n_rows * ns <= 14:
-                    _emit_val(f"val-{mid}", _format_tick_val(fv, False), min(r.x2 - 4.0, ex + 3.5) if fv >= 0 else max(plot_x1 + 3.0, ex_lo - 3.5), by + bh * 0.5 + 2.0, 5.9, "start" if fv >= 0 else "end")
+                    _emit_val(f"val-{mid}", _format_bar_val(fv, hbar_dp[si]), min(r.x2 - 4.0, ex + 3.5) if fv >= 0 else max(plot_x1 + 3.0, ex_lo - 3.5), by + bh * 0.5 + 2.0, 5.9, "start" if fv >= 0 else "end")
 
     elif chart == "stacked_bar" and n_rows > 0:
         sw = plot_w / n_rows; bw = min(40.0, sw * 0.58)
@@ -1571,8 +1608,7 @@ def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table:
             for ck in list(cat_top):
                 if lx - 1 <= cat_cx.get(ck, -1e9) <= hx + 1: cat_top[ck] = min(cat_top[ck], bys - 8.5)
 
-    rl_lns, rl_lbs = _render_ref_lines_svg(letter, hlines, vlines, plot_x1, plot_x2, plot_y1, plot_y2, None if chart == "hbar" else y_to_pt, hx_to_pt if chart == "hbar" else (nx_pt if (num_x and x_min_o is not None) else None), None if chart == "hbar" else (y_min, y_max), (y_min, y_max) if chart == "hbar" else ((x_min_o, x_max_o) if (x_min_o is not None and x_max_o is not None) else None), fs)
-    out.extend(rl_lns); out.extend(val_out); out.extend(rl_lbs)
+    out.extend(val_out); out.extend(rl_lbs)
     out.append("    </g>")
     return BoundPanel(placed_panel, data_spec, table, cmap, "\n".join(out), y_min, y_max, plot_rect, list(ticks), x_min_o, x_max_o, y_scale, x_scale, x_tks_o, hlines, vlines, ols_out, sig_specs, hide_legend)
 
@@ -1625,7 +1661,9 @@ def apply_data_node_fills(layout: FigureLayout, input_dir: Optional[Path] = None
             if hit is not None:
                 cn, sh = hit; pn.stroke, pn.fill = sh, _tint_hex(sh, 0.84); matched[pn.spec.id] = sh
                 if cn not in sc: sc.add(cn); mc.append((cn, sh, pn.fill))
-        if getattr(ds, "explicit_map", False) and mc: fgs.append(((ds.legend or _format_sci_label(xc) or "Data fill").strip(), mc))
+        panel_dids = {ps.data_id for ps in layout.ledger.panels}
+        if mc and (getattr(ds, "explicit_map", False) or (len(mc) >= 2 and ds.id not in panel_dids)):
+            fgs.append(((ds.legend or _format_sci_label(xc) or "Data fill").strip(), mc))
     if fgs: attach_fill_legend(layout, fgs)
     return cache, matched, errors
 
@@ -2855,15 +2893,17 @@ def run_propagation_proof(
         une = abs(float(ene)) if (ene is not None and uec) else None
         prev = targets_by_cell.get((tri, uc))
         if prev is not None:
-            if env is not None: prev["after_value"] = float(env); mut_table.rows[tri][uc] = str(float(env))
+            if env is not None: prev["after_value"] = float(env); prev["explicit_val"] = True; mut_table.rows[tri][uc] = str(float(env))
             if une is not None and uec:
-                prev.update({"error_column": uec, "before_error": oe if prev["before_error"] is None else prev["before_error"], "after_error": une, "err_mutated": True})
+                poe = oe if prev["before_error"] is None else prev["before_error"]
+                prev.update({"error_column": uec, "before_error": poe, "after_error": une, "err_mutated": bool(poe is None or abs(une - poe) > 1e-12), "explicit_err": True})
                 mut_table.rows[tri][uec] = str(une)
             continue
         un = float(env) if env is not None else (ov if (ene is not None and uec) else round(ov * 1.15 + 0.25, 2))
         mut_table.rows[tri][uc] = str(un)
         if une is not None and uec: mut_table.rows[tri][uec] = str(une)
-        rt = {"row_idx": tri, "row_key": uk, "column": uc, "error_column": uec, "before_value": ov, "after_value": un, "before_error": oe, "after_error": une if une is not None else oe, "err_mutated": une is not None}
+        err_ch = bool(une is not None and (oe is None or abs(une - oe) > 1e-12))
+        rt = {"row_idx": tri, "row_key": uk, "column": uc, "error_column": uec, "before_value": ov, "after_value": un, "before_error": oe, "after_error": une if une is not None else oe, "err_mutated": err_ch, "explicit_val": env is not None, "explicit_err": une is not None}
         resolved_targets.append(rt); targets_by_cell[(tri, uc)] = rt
 
     svg_b = render_svg(layout_base, extra_panel_svgs=base_svgs)
@@ -2892,6 +2932,8 @@ def run_propagation_proof(
         elif rt["err_mutated"]:
             epb, epa = ebr.get(trk, eb.get(tk)), ear.get(trk, ea.get(tk)); ed = abs(float(rt["after_error"]) - float(rt["before_error"])) if (rt.get("before_error") is not None and rt.get("after_error") is not None) else 0.0
             if epb and epa and ed > 1e-12 and abs(epa[0] - epb[0]) < min(1e-3, 0.1 * ed) and abs(epa[1] - epb[1]) < min(1e-3, 0.1 * ed): probs.append(f"target error bar {tk} did not move ({epb} -> {epa})")
+        elif rt.get("explicit_val") or rt.get("explicit_err"):
+            probs.append(f"target {tk} no-op: base table already has val={ov}/err={rt.get('before_error')} == requested val={un}/err={rt.get('after_error')} (bind untouched /input table, never pre-edit)")
         if uec and tch in ("bar", "hbar", "line"):
             evr = _parse_float(mut_table.rows[rt["row_idx"]].get(uec, ""))
             if evr is not None and abs(evr) > 0:

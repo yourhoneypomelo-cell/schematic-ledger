@@ -1188,7 +1188,7 @@ def write_starter(
         "",
         "# Groups (compartments / stages): group <id> \"<label>\" at=r1-r2,c1-c2 @<id>",
         "# Nodes: node <id> \"<label>\" type=<kind> [in=<group>] at=r,c @<id>",
-        "# Edges: edge <src> ->|-||--|=|..>|<-> <dst> verb=\"<word>\" basis=direct|perturbation|hedged|figure|workorder cond=\"...\" why=\"...\" @<id>",
+        "# Edges: edge <src> ->|-||--|=>|..>|<-> <dst> verb=\"<word>\" basis=direct|perturbation|hedged|figure|workorder cond=\"...\" why=\"...\" @<id>",
         "# Gaps:  gap missing|conflict|undecidable about=<id> note=\"...\" @<id>",
         "",
     ]

@@ -512,18 +512,24 @@ def _swap_marker_open_tag(ot: str, svg_t: str, css_c: dict[str, dict[str, str]],
     st_col = (prm.get("stroke") or prm.get("color") or "").strip()
     _cln_c = lambda v: re.sub(r"\s*!important\s*$", "", (v or "").strip(), flags=re.I).strip()
     _ok_c = lambda v: bool(v and re.sub(r"\s+", "", v.lower()) not in ("none", "transparent", "#fff", "#ffffff", "white", "rgb(255,255,255)", "currentcolor", "inherit"))
-    if not st_col and str(prm.get("sync-color") or prm.get("sync_color") or prm.get("sync") or "").strip().lower() in ("1", "true", "yes", "on") and tgt_mid:
+    sync_raw = str(prm.get("sync-color") or prm.get("sync_color") or prm.get("sync") or "").strip().lower()
+    want_sync = sync_raw in ("1", "true", "yes", "on")
+    auto_sync = (not sync_raw) and (not st_col) and bool(tgt_mid)
+    _blk_c = ("#000", "#000000", "black", "rgb(0,0,0)")
+    if not st_col and (want_sync or auto_sync) and tgt_mid:
         msp = find_element_span(svg_nc, tgt_mid)
         if msp is not None:
             mf = svg_nc[msp[0]:msp[2]]
-            st_col = next((v for m_ in re.finditer(r"""(?<![\w:-])(?:fill|stroke)\s*(?:=\s*["']([^"']+)["']|:\s*([^"';]+))""", mf, re.I) if _ok_c(v := _cln_c(m_.group(1) or m_.group(2)))), "")
-            if not st_col:
+            cand_c = next((v for m_ in re.finditer(r"""(?<![\w:-])(?:fill|stroke)\s*(?:=\s*["']([^"']+)["']|:\s*([^"';]+))""", mf, re.I) if _ok_c(v := _cln_c(m_.group(1) or m_.group(2)))), "")
+            if not cand_c:
                 for cm_ in re.finditer(r"""(?<![\w:-])class\s*=\s*["']([^"']+)["']""", mf, re.I):
                     for cn_ in cm_.group(1).split():
                         cd_ = css_c.get(cn_) or {}
-                        st_col = next((v for k in ("fill", "stroke") if _ok_c(v := _cln_c(cd_.get(k, "")))), "")
-                        if st_col: break
-                    if st_col: break
+                        cand_c = next((v for k in ("fill", "stroke") if _ok_c(v := _cln_c(cd_.get(k, "")))), "")
+                        if cand_c: break
+                    if cand_c: break
+            if cand_c and (want_sync or re.sub(r"\s+", "", cand_c.lower()) not in _blk_c):
+                st_col = cand_c
     if st_col:
         if ms or mc or mx["marker-start"] or mx["marker-end"]: no = _update_style_in_open_tag(no, "stroke", st_col)
         if re.search(r"""(?<![\w:-])stroke\s*=""", ns, re.I) or (not ms and not mc): no = _update_attr_in_open_tag(no, "stroke", st_col)
@@ -837,11 +843,17 @@ def apply_svg_patch(
                 cs_b = [_pt_m(pctm, bx, by), _pt_m(pctm, bx+bw, by), _pt_m(pctm, bx, by+bh), _pt_m(pctm, bx+bw, by+bh)]
                 ctm_shapes[eid_n] = {"id": eid_n, "b": [min(p[0] for p in cs_b), min(p[1] for p in cs_b), max(p[0] for p in cs_b), max(p[1] for p in cs_b)], "sh": sh_b, "ctm": pctm, "pctm": pctm}
                 applied.append({"line_no": op.line_no, "op": "add-box", "id": eid_n, "unwrapped_text_id": f"{eid_n}-label", "before": "", "after": tb, "reason": pm.get("reason", ""), "sources": op.sources}); continue
-            fa, ta = (pm.get("from") or "").strip(), (pm.get("to") or "").strip()
+            fa, ta = (pm.get("from") or "").strip().lstrip("#"), (pm.get("to") or "").strip().lstrip("#")
             try:
                 if fa and ta:
                     fp, tp = _xy_p(fa), _xy_p(ta)
-                    fsd, tsd = (None if fp else ctm_shapes.get(fa)), (None if tp else ctm_shapes.get(ta))
+                    def _ep_box(eid_e: str) -> Optional[dict[str, Any]]:
+                        if eid_e in ctm_shapes: return ctm_shapes[eid_e]
+                        if eid_e in text_pos_before:
+                            tx_, ty_ = text_pos_before[eid_e]
+                            return {"id": eid_e, "b": [tx_ - 22.0, ty_ - 8.0, tx_ + 22.0, ty_ + 4.0], "sh": "rect"}
+                        return None
+                    fsd, tsd = (None if fp else _ep_box(fa)), (None if tp else _ep_box(ta))
                     if (fp is None and fsd is None) or (tp is None and tsd is None): _ref(op, f"add-arrow endpoint not found: from={fa!r} to={ta!r}", False); continue
                     fc = fp or (.5*(fsd["b"][0]+fsd["b"][2]), .5*(fsd["b"][1]+fsd["b"][3]))
                     tc = tp or (.5*(tsd["b"][0]+tsd["b"][2]), .5*(tsd["b"][1]+tsd["b"][3]))
@@ -1004,7 +1016,14 @@ def apply_svg_patch(
             dx, dy = float(op.params.get("dx", "0")), float(op.params.get("dy", "0"))
             did_xy = _tname.split(":")[-1].lower() != "g" and bool(re.search(r'\b[xy]="[-+]?[0-9.]+"', frag)) and not bool(re.search(r"<\s*(?:[A-Za-z0-9_-]+:)?(?:circle|ellipse|path|polygon|polyline|line)\b", frag, re.I))
             nf = _shift_xy_in_fragment(frag, dx, dy); current = prefix + nf + suffix
-            reattach = str(op.params.get("reattach", "")).strip().lower() in ("1", "true", "yes", "on")
+            _ra_v = str(op.params.get("reattach", "")).strip().lower()
+            ra_exp = bool(_ra_v) and (_ra_v not in ("0", "false", "no", "off"))
+            reattach = ra_exp if _ra_v else (op.target_id in ctm_shapes and bool(ctm_conns))
+            exp_moved = {o.target_id for o in ops if o.op == "move"} if (reattach and not ra_exp) else set()
+            if exp_moved:
+                em_sp = [sp for mid in exp_moved if mid != op.target_id and (sp := find_element_span(current, mid)) is not None]
+                if em_sp:
+                    exp_moved |= {cid for cid in ctm_conns if (spc := find_element_span(current, cid)) is not None and any(sp[0] <= spc[0] and spc[2] <= sp[2] for sp in em_sp)}
             sh_i = ctm_shapes.get(op.target_id)
             mc_u = (sh_i.get("ctm") if did_xy else sh_i.get("pctm")) if isinstance(sh_i, dict) else None
             re_ids = []
@@ -1017,9 +1036,10 @@ def apply_svg_patch(
             if ob is not None and math.hypot(rdx, rdy) >= 0.5:
                 me = start + len(nf)
                 nest = {cid for cid in ctm_conns if cid != op.target_id and (spc := find_element_span(current, cid)) is not None and start <= spc[0] and spc[2] <= me} if _tname.lower() == "g" else set()
-                rth = 14.0 if (ob[2]-ob[0] > 1.0 or ob[3]-ob[1] > 1.0) else 24.0
+                rth = (14.0 if ra_exp else 8.0) if (ob[2]-ob[0] > 1.0 or ob[3]-ob[1] > 1.0) else 24.0
                 for cid, cn in list(ctm_conns.items()):
                     if cid == op.target_id or cid in nest: continue
+                    if exp_moved and (cid in exp_moved or (cn.get("added_arr") and cn["added_arr"][0] in exp_moved)): continue
                     for epn, pk in (("start", "p0"), ("end", "p1")):
                         ex, ey = cn[pk][0], cn[pk][1]
                         do, dn = _bbox_perim_dist(ex, ey, ob), _bbox_perim_dist(ex, ey, [ob[0]+rdx, ob[1]+rdy, ob[2]+rdx, ob[3]+rdy])
@@ -1236,12 +1256,14 @@ def verify_workorder_edits_on_svg(
 
     el_by_id, all_texts, parent_map, css_c = {}, [], {c: p for p in root.iter() for c in p}, parse_svg_css_classes(root)
     for el in root.iter():
-        if (eid := el.attrib.get("id", "")): el_by_id[eid] = el
+        if (eid := el.attrib.get("id", "")): el_by_id.setdefault(eid, el)
         if el.tag.split("}", 1)[-1] == "text" and (ts := extract_svg_element_text(el)): all_texts.append(ts)
     orig_by_id: dict[str, Any] = {}
     oc = original_svg_path or (versions_dir / "original.svg" if (versions_dir and (versions_dir / "original.svg").is_file()) else None)
     if oc is not None and oc.is_file():
-        try: orig_by_id = {el.attrib["id"]: el for el in ET.parse(oc).getroot().iter() if el.attrib.get("id")}
+        try:
+            for oel in ET.parse(oc).getroot().iter():
+                if (oeid := oel.attrib.get("id", "")): orig_by_id.setdefault(oeid, oel)
         except Exception: pass
 
     unmet, total_req = [], 0

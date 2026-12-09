@@ -155,13 +155,14 @@ def compute_status(
     compliance_checks: list[dict[str, Any]],
     missing_deliverables: Optional[list[str]] = None,
     stage: str = "build",
+    missing_material: Optional[list[Any]] = None,
 ) -> str:
     """Compute honest run status strictly from deliverables and check verdicts."""
     if stage == "scan":
         return "partial"
     if not has_figure:
         return "failed"
-    if missing_deliverables:
+    if missing_deliverables or missing_material:
         return "partial"
     if any(c.get("verdict") == "fail" for c in compliance_checks):
         return "partial"
@@ -414,10 +415,19 @@ def mirror_contract_deliverables(
     if aux_paths:
         src_map.update({k: v for k, v in aux_paths.items() if v is not None})
 
+    tgts = resolve_contract_file_targets(contract, out_dir)
+    kind_dests: dict[str, set[Path]] = {}
+    for _, kind, dest in tgts:
+        kind_dests.setdefault(kind, set()).add(dest.resolve())
     mirrored: dict[str, str] = {}
-    for key, kind, dest in resolve_contract_file_targets(contract, out_dir):
+    for key, kind, dest in tgts:
         src = src_map.get(kind)
         if src is None or not src.is_file():
+            continue
+        # P1-5: Do not overwrite multiple distinct multi-figure deliverables with identical copies of figure.svg
+        if kind in ("svg", "png", "pdf", "tiff", "eps") and len(kind_dests.get(kind, ())) > 1 and dest.stem != src.stem:
+            if dest.is_file() and (key in contract.required_fields or key in contract.field_specs):
+                mirrored[key] = str(dest)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.resolve() != dest.resolve():
@@ -489,16 +499,21 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         return trimmed
 
     def _stratified_cm_slice(rows: list[Any], limit: int) -> list[Any]:
-        """Keep edges, groups, and nodes balanced when trimming content_map so edges are NEVER wiped to 0."""
+        """Keep v2-patched rows first, then balanced edges/groups/nodes so patched elements & edges are NEVER wiped."""
         if len(rows) <= limit:
             return rows
-        edges = [r for r in rows if isinstance(r, dict) and r.get("kind") == "edge"]
-        others = [r for r in rows if not (isinstance(r, dict) and r.get("kind") == "edge")]
+        patched = [r for r in rows if isinstance(r, dict) and ("patched" in str(r.get("status", "")).lower() or "changed" in str(r.get("status", "")).lower() or str(r.get("version", "")).lower().startswith("v2"))]
+        rest = [r for r in rows if r not in patched]
+        if len(patched) >= limit:
+            return patched[:limit]
+        rem = limit - len(patched)
+        edges = [r for r in rest if isinstance(r, dict) and r.get("kind") == "edge"]
+        others = [r for r in rest if not (isinstance(r, dict) and r.get("kind") == "edge")]
         if not edges:
-            return rows[:limit]
-        keep_e = min(len(edges), max(4 if limit >= 8 else 2, limit // 2))
-        keep_o = max(0, limit - keep_e)
-        return others[:keep_o] + edges[:keep_e]
+            return patched + rest[:rem]
+        keep_e = min(len(edges), max(4 if rem >= 8 else 2, rem // 2))
+        keep_o = max(0, rem - keep_e)
+        return patched + others[:keep_o] + edges[:keep_e]
 
     # 1. Trim bulky list fields progressively (24 -> 12) while preserving 100% full-schema compliance_checks (D62) & compact sources
     cm_v = trimmed.get("content_map")

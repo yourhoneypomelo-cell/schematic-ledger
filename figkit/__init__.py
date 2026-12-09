@@ -5,13 +5,13 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
 
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
-FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
+FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept", "chart")
 CHART_KINDS = ("bar", "hbar", "line", "scatter", "box", "stacked_bar")
 NODE_SHAPES = ("rect", "pill", "capsule", "ellipse", "diamond", "hexagon")
 GROUP_STYLES = ("compartment", "bilayer", "membrane", "nucleus", "slab")
@@ -30,79 +30,79 @@ SIZE_WIDTH_MM = {
     "wide": 180.0,
 }
 
-# Colorblind-aware publication palette (soft fills, legible dark strokes, high-contrast ink).
+# Colorblind-aware curated CNS publication palette (restrained desaturated fills, crisp dark strokes).
 NODE_STYLES = {
     # Molecules / drugs / ligands / modifiers
-    "drug":         {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 10.0, "text": "#1F2937"},
-    "ligand":       {"fill": "#FFEDD5", "stroke": "#C2410C", "accent": "#EA580C", "rx": 10.0, "text": "#1F2937"},
-    "molecule":     {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 10.0, "text": "#1F2937"},
-    "metabolite":   {"fill": "#FEF9C3", "stroke": "#A16207", "accent": "#CA8A04", "rx": 10.0, "text": "#1F2937"},
-    "modifier":     {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 8.0,  "text": "#1F2937"},
-    "checkpoint":   {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 6.0,  "text": "#111827"},
-    "decision":     {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706", "rx": 6.0,  "text": "#111827"},
-    "complex":      {"fill": "#EDE9FE", "stroke": "#6D28D9", "accent": "#7C3AED", "rx": 6.0,  "text": "#111827"},
+    "drug":         {"fill": "#FCF5E5", "stroke": "#9A6324", "accent": "#B87A2E", "rx": 10.0, "text": "#1C2430"},
+    "ligand":       {"fill": "#FDF0E4", "stroke": "#A65628", "accent": "#C26D3A", "rx": 10.0, "text": "#1C2430"},
+    "molecule":     {"fill": "#FBF7E6", "stroke": "#8F7028", "accent": "#AD8A34", "rx": 10.0, "text": "#1C2430"},
+    "metabolite":   {"fill": "#FBF7E6", "stroke": "#8F7028", "accent": "#AD8A34", "rx": 10.0, "text": "#1C2430"},
+    "modifier":     {"fill": "#FCF5E5", "stroke": "#9A6324", "accent": "#B87A2E", "rx": 8.0,  "text": "#1C2430"},
+    "checkpoint":   {"fill": "#FCF4E3", "stroke": "#9A6324", "accent": "#B87A2E", "rx": 6.0,  "text": "#111827"},
+    "decision":     {"fill": "#FCF4E3", "stroke": "#9A6324", "accent": "#B87A2E", "rx": 6.0,  "text": "#111827"},
+    "complex":      {"fill": "#F2EEF9", "stroke": "#5E4B8B", "accent": "#735FA3", "rx": 6.0,  "text": "#111827"},
     # Proteins / kinases / enzymes / catalysts / receptors
-    "protein":      {"fill": "#EBF4FF", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},
-    "kinase":       {"fill": "#DBEAFE", "stroke": "#1D4ED8", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},
-    "enzyme":       {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 6.0,  "text": "#111827"},
-    "phosphatase":  {"fill": "#E0E7FF", "stroke": "#4338CA", "accent": "#4F46E5", "rx": 6.0,  "text": "#111827"},
-    "receptor":     {"fill": "#DBEAFE", "stroke": "#1E40AF", "accent": "#2563EB", "rx": 6.0,  "text": "#111827"},
-    "catalyst":     {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 6.0,  "text": "#111827"},
+    "protein":      {"fill": "#EDF4FA", "stroke": "#2C5E8F", "accent": "#3B73A8", "rx": 6.0,  "text": "#111827"},
+    "kinase":       {"fill": "#E6F0F8", "stroke": "#275482", "accent": "#356A9E", "rx": 6.0,  "text": "#111827"},
+    "enzyme":       {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B", "rx": 6.0,  "text": "#111827"},
+    "phosphatase":  {"fill": "#ECEEF9", "stroke": "#444E91", "accent": "#5762A8", "rx": 6.0,  "text": "#111827"},
+    "receptor":     {"fill": "#E7F0F9", "stroke": "#28507D", "accent": "#366598", "rx": 6.0,  "text": "#111827"},
+    "catalyst":     {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B", "rx": 6.0,  "text": "#111827"},
     # Genes / TFs / pathways
-    "gene":         {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 5.0,  "text": "#111827"},
-    "tf":           {"fill": "#D1FAE5", "stroke": "#065F46", "accent": "#10B981", "rx": 6.0,  "text": "#111827"},
-    "pathway":      {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 5.0,  "text": "#111827"},
+    "gene":         {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 5.0,  "text": "#111827"},
+    "tf":           {"fill": "#E4F4EB", "stroke": "#24664D", "accent": "#317D60", "rx": 6.0,  "text": "#111827"},
+    "pathway":      {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 5.0,  "text": "#111827"},
     # Modifications / intermediates
-    "modification": {"fill": "#F3E8FF", "stroke": "#7E22CE", "accent": "#9333EA", "rx": 9.0,  "text": "#1F2937"},
-    "intermediate": {"fill": "#F3E8FF", "stroke": "#7E22CE", "accent": "#9333EA", "rx": 9.0,  "text": "#1F2937"},
+    "modification": {"fill": "#F4EFF9", "stroke": "#6B4E8E", "accent": "#8162A6", "rx": 9.0,  "text": "#1C2430"},
+    "intermediate": {"fill": "#F4EFF9", "stroke": "#6B4E8E", "accent": "#8162A6", "rx": 9.0,  "text": "#1C2430"},
     # Phenotypes / clinical / outputs / products / metrics
-    "phenotype":    {"fill": "#FFE4E6", "stroke": "#BE123C", "accent": "#E11D48", "rx": 6.0,  "text": "#111827"},
-    "clinical":     {"fill": "#FDF2F8", "stroke": "#9D174D", "accent": "#DB2777", "rx": 6.0,  "text": "#111827"},
-    "output":       {"fill": "#CCFBF1", "stroke": "#0F766E", "accent": "#0D9488", "rx": 5.0,  "text": "#111827"},
-    "product":      {"fill": "#CCFBF1", "stroke": "#0F766E", "accent": "#0D9488", "rx": 6.0,  "text": "#111827"},
-    "metric":       {"fill": "#ECFDF5", "stroke": "#047857", "accent": "#059669", "rx": 6.0,  "text": "#111827"},
+    "phenotype":    {"fill": "#FBECEE", "stroke": "#9E3645", "accent": "#B54656", "rx": 6.0,  "text": "#111827"},
+    "clinical":     {"fill": "#FAF0F5", "stroke": "#8A3B62", "accent": "#A34B77", "rx": 6.0,  "text": "#111827"},
+    "output":       {"fill": "#E7F5F2", "stroke": "#256F67", "accent": "#31857C", "rx": 5.0,  "text": "#111827"},
+    "product":      {"fill": "#E7F5F2", "stroke": "#256F67", "accent": "#31857C", "rx": 6.0,  "text": "#111827"},
+    "metric":       {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 6.0,  "text": "#111827"},
     # Workflow steps & conditions
-    "process":      {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
-    "condition":    {"fill": "#F1F5F9", "stroke": "#475569", "accent": "#64748B", "rx": 5.0,  "text": "#1F2937"},
+    "process":      {"fill": "#EFF5FA", "stroke": "#2C6382", "accent": "#3A799C", "rx": 4.0,  "text": "#111827"},
+    "condition":    {"fill": "#F3F5F8", "stroke": "#526072", "accent": "#69778A", "rx": 5.0,  "text": "#1C2430"},
     # Device / material layers
-    "layer":        {"fill": "#FEF3C7", "stroke": "#92400E", "accent": "#D97706", "rx": 2.0,  "text": "#111827"},
-    "electrode":    {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 2.0,  "text": "#111827"},
+    "layer":        {"fill": "#FBF4E4", "stroke": "#8F6124", "accent": "#AD7832", "rx": 2.0,  "text": "#111827"},
+    "electrode":    {"fill": "#E8EDF3", "stroke": "#3B4A5E", "accent": "#516278", "rx": 2.0,  "text": "#111827"},
     # Discipline-neutral entities / sites / materials / methods / cells / states / steps / modules
-    "entity":       {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 6.0,  "text": "#111827"},
-    "site":         {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7", "rx": 6.0,  "text": "#111827"},
-    "surface":      {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569", "rx": 3.0,  "text": "#111827"},
-    "material":     {"fill": "#F1F5F9", "stroke": "#475569", "accent": "#64748B", "rx": 4.0,  "text": "#111827"},
-    "method":       {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
-    "cell":         {"fill": "#FFF7ED", "stroke": "#C2410C", "accent": "#EA580C", "rx": 9.0,  "text": "#111827"},
-    "state":        {"fill": "#F5F3FF", "stroke": "#6D28D9", "accent": "#7C3AED", "rx": 8.0,  "text": "#111827"},
-    "step":         {"fill": "#F0F9FF", "stroke": "#0369A1", "accent": "#0284C7", "rx": 4.0,  "text": "#111827"},
-    "module":       {"fill": "#F1F5F9", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
+    "entity":       {"fill": "#F7F9FB", "stroke": "#445368", "accent": "#5B6B82", "rx": 6.0,  "text": "#111827"},
+    "site":         {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B", "rx": 6.0,  "text": "#111827"},
+    "surface":      {"fill": "#E8EDF3", "stroke": "#3B4A5E", "accent": "#516278", "rx": 3.0,  "text": "#111827"},
+    "material":     {"fill": "#F2F4F7", "stroke": "#526072", "accent": "#69778A", "rx": 4.0,  "text": "#111827"},
+    "method":       {"fill": "#EFF5FA", "stroke": "#2C6382", "accent": "#3A799C", "rx": 4.0,  "text": "#111827"},
+    "cell":         {"fill": "#FCF4EC", "stroke": "#9E5A2E", "accent": "#B56D3E", "rx": 9.0,  "text": "#111827"},
+    "state":        {"fill": "#F4F1FA", "stroke": "#624E8C", "accent": "#7762A3", "rx": 8.0,  "text": "#111827"},
+    "step":         {"fill": "#EFF5FA", "stroke": "#2C6382", "accent": "#3A799C", "rx": 4.0,  "text": "#111827"},
+    "module":       {"fill": "#F2F4F7", "stroke": "#445368", "accent": "#5B6B82", "rx": 5.0,  "text": "#111827"},
     # Default
-    "default":      {"fill": "#F8FAFC", "stroke": "#334155", "accent": "#475569", "rx": 5.0,  "text": "#111827"},
+    "default":      {"fill": "#F7F9FB", "stroke": "#445368", "accent": "#5B6B82", "rx": 5.0,  "text": "#111827"},
 }
 
 # Distinct slab tints for multi-layer device stacks so adjacent layers read clearly.
 STRUCTURE_LAYER_CYCLE = (
-    {"fill": "#E2E8F0", "stroke": "#334155", "accent": "#475569"},  # metal/electrode
-    {"fill": "#EDE9FE", "stroke": "#6D28D9", "accent": "#7C3AED"},  # HTL
-    {"fill": "#FEF3C7", "stroke": "#B45309", "accent": "#D97706"},  # absorber
-    {"fill": "#DBEAFE", "stroke": "#1D4ED8", "accent": "#2563EB"},  # ETL
-    {"fill": "#E0F2FE", "stroke": "#0369A1", "accent": "#0284C7"},  # ITO/substrate
-    {"fill": "#CCFBF1", "stroke": "#0F766E", "accent": "#0D9488"},
+    {"fill": "#E8EDF3", "stroke": "#3B4A5E", "accent": "#516278"},  # metal/electrode
+    {"fill": "#F2EEF9", "stroke": "#5E4B8B", "accent": "#735FA3"},  # HTL
+    {"fill": "#FCF5E5", "stroke": "#9A6324", "accent": "#B87A2E"},  # absorber
+    {"fill": "#E6F0F8", "stroke": "#275482", "accent": "#356A9E"},  # ETL
+    {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B"},  # ITO/substrate
+    {"fill": "#E7F5F2", "stroke": "#256F67", "accent": "#31857C"},
 )
 
 GROUP_PALETTE = (
-    {"fill": "#F5F3FF", "stroke": "#7C3AED", "header_bg": "#EDE9FE", "header_text": "#4C1D95"},
-    {"fill": "#F0F9FF", "stroke": "#0284C7", "header_bg": "#E0F2FE", "header_text": "#0C4A6E"},
-    {"fill": "#F0FDF4", "stroke": "#059669", "header_bg": "#DCFCE7", "header_text": "#065F46"},
-    {"fill": "#FFFBEB", "stroke": "#D97706", "header_bg": "#FEF3C7", "header_text": "#78350F"},
+    {"fill": "#F7F6FB", "stroke": "#7C6FA6", "header_bg": "#ECE9F5", "header_text": "#3E3266"},
+    {"fill": "#F4F8FB", "stroke": "#5B87AD", "header_bg": "#E5EFF7", "header_text": "#23496B"},
+    {"fill": "#F4F9F6", "stroke": "#578F78", "header_bg": "#E5F2EC", "header_text": "#215440"},
+    {"fill": "#FBF8F2", "stroke": "#B08A56", "header_bg": "#F4ECE0", "header_text": "#694B20"},
 )
 
 EDGE_STYLES = {
-    "->":  {"stroke": "#0F766E", "width": 1.35, "dash": "",    "legend": "Activation / promotion", "legend_cn": "激活 / 促进"},
+    "->":  {"stroke": "#1C6E63", "width": 1.35, "dash": "",    "legend": "Activation / promotion", "legend_cn": "激活 / 促进"},
     "-|":  {"stroke": "#B91C1C", "width": 1.40, "dash": "",    "legend": "Inhibition / repression", "legend_cn": "抑制 / 阻遏"},
-    "--":  {"stroke": "#475569", "width": 1.30, "dash": "",    "legend": "Binding / association", "legend_cn": "结合 / 相互作用"},
-    "=>":  {"stroke": "#1D4ED8", "width": 1.45, "dash": "",    "legend": "Conversion / next step", "legend_cn": "转化 / 下一步"},
+    "--":  {"stroke": "#4D5D73", "width": 1.30, "dash": "",    "legend": "Binding / association", "legend_cn": "结合 / 相互作用"},
+    "=>":  {"stroke": "#265999", "width": 1.45, "dash": "",    "legend": "Conversion / next step", "legend_cn": "转化 / 下一步"},
     "..>": {"stroke": "#64748B", "width": 1.25, "dash": "4,3", "legend": "Proposed / hedged", "legend_cn": "推测 / 待验证"},
     "<->": {"stroke": "#6D28D9", "width": 1.35, "dash": "",    "legend": "Mutual interaction", "legend_cn": "双向作用"},
 }

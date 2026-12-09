@@ -509,41 +509,64 @@ _PTM_BADGE_STYLES = {
 }
 _PTM_BADGE_STYLES.update({"phos": _PTM_BADGE_STYLES["p"], "s-palm": _PTM_BADGE_STYLES["palm"], "glcnac": _PTM_BADGE_STYLES["oh"]})
 
-def _render_group(g: PlacedGroup, font_stack: str) -> list[str]:
+def _ptm_rim_y(r: Rect, sh: str, bcx: float, bh: float) -> float:
+    if sh == "ellipse":
+        u = min(0.92, abs(bcx - r.cx) / max(1.0, r.w * 0.5))
+        return (r.cy - r.h * 0.5 * math.sqrt(max(0.0, 1.0 - u * u))) - bh * 0.45
+    if sh == "diamond":
+        u = min(0.88, abs(bcx - r.cx) / max(1.0, r.w * 0.5))
+        return (r.y + u * r.h * 0.5) - bh * 0.45
+    if sh == "hexagon":
+        ch = min(9.0, r.w * 0.16, r.h * 0.46)
+        dc = min(bcx - r.x, r.x2 - bcx)
+        dy = ((ch - dc) / max(1e-3, ch)) * r.h * 0.5 if dc < ch else 0.0
+        return (r.y + dy) - bh * 0.45
+    return r.y - 3.6
+
+def _render_group(g: PlacedGroup, font_stack: str, member_rects: Optional[list[Rect]] = None) -> list[str]:
     eg, r, hr, ins = _esc(g.spec.id), g.rect, g.header_rect, 0.55
     gs = (getattr(g, "style", "") or "").strip().lower(); is_b = gs in ("bilayer", "membrane")
     st_a = f' data-style="{_esc("bilayer" if is_b else gs)}"' if gs in ("bilayer", "membrane", "nucleus", "slab") else ""
-    rx, hrx = (10.0, 9.2) if gs == "nucleus" else ((5.0, 4.5) if gs == "slab" else (7.0, 6.5))
+    rx, hrx = (10.0, 6.0) if gs == "nucleus" else ((5.0, 4.5) if gs == "slab" else (7.0, 6.5))
     fl, fo, hbg, htc = ("#FCFBF7", "0.45", "#F3ECE0", "#5C4930") if is_b else (g.fill, "0.68" if gs == "slab" else "0.72", g.header_bg, g.header_text)
-    bs, bw, bd = ("#B59E82", "0.75", ' stroke-dasharray="4,3"') if is_b else ((g.stroke, "1.00", ' stroke-dasharray="8,4"') if gs == "nucleus" else ((g.stroke, "1.05", "") if gs == "slab" else (g.stroke, "1.00", ' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else "")))
-    hp = _top_rounded_rect_path(hr.x+ins, hr.y+ins, max(2.0, hr.w-2*ins), max(2.0, hr.h-ins), hrx)
+    bs, bw, bd = ("#B59E82", "0.75", ' stroke-dasharray="4,3"') if is_b else ((g.stroke, "1.00", ' stroke-dasharray="9,4"') if gs == "nucleus" else ((g.stroke, "1.05", "") if gs == "slab" else (g.stroke, "1.00", ' stroke-dasharray="5,3"' if g.spec.gtype == "compartment" else "")))
+    if gs == "nucleus":
+        hp = _top_rounded_rect_path(hr.x + 4.2, hr.y + 4.2, max(2.0, hr.w - 8.4), max(2.0, hr.h - 4.2), hrx)
+    else:
+        hp = _top_rounded_rect_path(hr.x+ins, hr.y+ins, max(2.0, hr.w-2*ins), max(2.0, hr.h-ins), hrx)
     out = [
         f'    <g id="group-{eg}" class="group" data-kind="group"{st_a} data-group-id="{eg}" data-parent="{_esc(g.spec.parent or "")}" data-label="{_esc(g.spec.label)}" data-sources="{_esc(",".join(g.spec.sources))}">',
         f'      <rect id="fill-group-{eg}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rx)}" ry="{_f(rx)}" fill="{_esc(fl)}" fill-opacity="{fo}" stroke="none"/>',
     ]
     if gs == "nucleus":
-        out.append(f'      <rect id="motif-inner-{eg}" x="{_f(r.x+3.0)}" y="{_f(r.y+3.0)}" width="{_f(max(2.0, r.w-6.0))}" height="{_f(max(2.0, r.h-6.0))}" rx="7.50" ry="7.50" fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.70" stroke-opacity="0.65" stroke-dasharray="8,4"/>')
+        out.append(f'      <rect id="motif-inner-{eg}" x="{_f(r.x+3.0)}" y="{_f(r.y+3.0)}" width="{_f(max(2.0, r.w-6.0))}" height="{_f(max(2.0, r.h-6.0))}" rx="7.50" ry="7.50" fill="none" stroke="{_esc(g.stroke)}" stroke-width="0.72" stroke-opacity="0.70" stroke-dasharray="9,4"/>')
     out.append(f'      <path id="header-group-{eg}" d="{hp}" fill="{_esc(hbg)}" stroke="none"/>')
     if is_b:
         bcy = g.bilayer_cy if g.bilayer_cy is not None else (hr.y2 + (r.y2 - hr.y2)*0.5)
+        m_obs = [nr for nr in (member_rects or ()) if nr.y - 3.0 <= bcy + 8.5 and nr.y2 + 3.0 >= bcy - 8.5]
         out.extend([f'      <g id="motif-group-{eg}" class="compartment-bilayer">', f'        <rect id="motif-ribbon-{eg}" x="{_f(r.x+2.5)}" y="{_f(bcy-6.5)}" width="{_f(max(4.0, r.w-5.0))}" height="13.00" rx="3.00" ry="3.00" fill="#EFE6D5" fill-opacity="0.72" stroke="none"/>', f'        <line id="motif-mid-{eg}" x1="{_f(r.x+4.0)}" y1="{_f(bcy)}" x2="{_f(r.x2-4.0)}" y2="{_f(bcy)}" stroke="#A68B6B" stroke-width="0.60" stroke-dasharray="3,2.5"/>'])
         td, hds, lx = [], [], r.x + 6.0
         while lx <= r.x2 - 6.0:
-            for sg in (-1.0, 1.0):
-                td.append(f"M {_f(lx-0.8)},{_f(bcy+sg*4.8)} Q {_f(lx-1.5)},{_f(bcy+sg*2.6)} {_f(lx-0.7)},{_f(bcy+sg*0.8)} M {_f(lx+0.8)},{_f(bcy+sg*4.8)} Q {_f(lx+1.5)},{_f(bcy+sg*2.6)} {_f(lx+0.7)},{_f(bcy+sg*0.8)}")
-                hds.append(f'        <circle cx="{_f(lx)}" cy="{_f(bcy+sg*6.8)}" r="1.95" fill="#E6D6BC" stroke="#8C7355" stroke-width="0.60"/>')
+            if not any(nr.x - 3.5 <= lx <= nr.x2 + 3.5 for nr in m_obs):
+                for sg in (-1.0, 1.0):
+                    td.append(f"M {_f(lx-0.8)},{_f(bcy+sg*4.8)} Q {_f(lx-1.5)},{_f(bcy+sg*2.6)} {_f(lx-0.7)},{_f(bcy+sg*0.8)} M {_f(lx+0.8)},{_f(bcy+sg*4.8)} Q {_f(lx+1.5)},{_f(bcy+sg*2.6)} {_f(lx+0.7)},{_f(bcy+sg*0.8)}")
+                    hds.append(f'        <circle cx="{_f(lx)}" cy="{_f(bcy+sg*6.8)}" r="1.95" fill="#E6D6BC" stroke="#8C7355" stroke-width="0.60"/>')
             lx += 6.2
         if td: out.append(f'        <path id="motif-tails-{eg}" d="{" ".join(td)}" fill="none" stroke="#9C8468" stroke-width="0.60"/>')
         out.extend(hds + ["      </g>"])
     elif gs == "slab":
-        sy = r.y2 - 9.0
-        out.extend([f'      <g id="motif-group-{eg}" class="compartment-slab">', f'        <path id="motif-slab-{eg}" d="{_bot_rounded_rect_path(r.x+ins, sy, max(2.0, r.w-2*ins), max(2.0, 9.0-ins), 4.5)}" fill="{_esc(g.header_bg)}" stroke="none"/>', f'        <line id="motif-surf-{eg}" x1="{_f(r.x+ins)}" y1="{_f(sy)}" x2="{_f(r.x2-ins)}" y2="{_f(sy)}" stroke="{_esc(g.stroke)}" stroke-width="0.85"/>'])
+        sy = r.y2 - 9.5
+        out.extend([f'      <g id="motif-group-{eg}" class="compartment-slab">', f'        <path id="motif-slab-{eg}" d="{_bot_rounded_rect_path(r.x+ins, sy, max(2.0, r.w-2*ins), max(2.0, 9.5-ins), 4.5)}" fill="{_esc(g.header_bg)}" stroke="none"/>', f'        <line id="motif-surf-{eg}" x1="{_f(r.x+ins)}" y1="{_f(sy)}" x2="{_f(r.x2-ins)}" y2="{_f(sy)}" stroke="{_esc(g.stroke)}" stroke-width="0.85"/>'])
         sx = r.x + 7.0
-        while sx <= r.x2 - 7.0: out.append(f'        <circle cx="{_f(sx)}" cy="{_f(sy+4.5)}" r="1.35" fill="{_esc(g.stroke)}" fill-opacity="0.40" stroke="none"/>'); sx += 8.0
+        while sx <= r.x2 - 7.0:
+            out.append(f'        <circle cx="{_f(sx)}" cy="{_f(sy+3.0)}" r="1.25" fill="{_esc(g.stroke)}" fill-opacity="0.45" stroke="none"/>')
+            if sx + 4.0 <= r.x2 - 7.0:
+                out.append(f'        <circle cx="{_f(sx+4.0)}" cy="{_f(sy+6.5)}" r="1.25" fill="{_esc(g.stroke)}" fill-opacity="0.28" stroke="none"/>')
+            sx += 8.0
         out.append("      </g>")
     out.append(f'      <rect id="box-group-{eg}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rx)}" ry="{_f(rx)}" fill="none" stroke="{_esc(bs)}" stroke-width="{bw}"{bd}/>')
-    lh = g.font_size * 1.25; y0 = hr.y + (hr.h - len(g.label_lines)*lh)*0.5 + g.font_size*0.85
-    hx, ha = (hr.x2-8.0, "end") if g.header_align == "end" else ((hr.cx, "middle") if g.header_align == "middle" else (hr.x+8.0, "start"))
+    lh = g.font_size * 1.25; y0 = (hr.y + 1.5 if gs == "nucleus" else hr.y) + (hr.h - len(g.label_lines)*lh)*0.5 + g.font_size*0.85
+    hx, ha = (hr.x2-8.5, "end") if g.header_align == "end" else ((hr.cx, "middle") if g.header_align == "middle" else (hr.x+8.5, "start"))
     out.extend(["      " + _render_multiline_text(f"label-group-{g.spec.id}", g.label_lines, hx, y0, lh, font_stack, g.font_size, htc, anchor=ha, all_bold=True, css_class="group-label"), "    </g>"])
     return out
 
@@ -563,18 +586,22 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
         se = f'      <rect id="shape-node-{en}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="{_f(rr)}" ry="{_f(rr)}" {fls}/>'
     out = [f'    <g id="node-{en}" class="node" data-kind="node" data-node-id="{en}" data-type="{_esc(n.spec.ntype)}" data-in="{_esc(n.spec.group or "")}" data-label="{_esc(n.spec.label)}" data-sources="{_esc(",".join(n.spec.sources))}"{qa}{sa}>', se]
     ab = n.show_accent_bar and sh == "rect"
-    if ab: out.append(f'      <rect id="accent-node-{en}" x="{_f(r.x+1.2)}" y="{_f(r.y+2.5)}" width="2.80" height="{_f(max(4.0, r.h-5.0))}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>')
+    if ab: out.append(f'      <rect id="accent-node-{en}" x="{_f(r.x+0.8)}" y="{_f(r.y+2.6)}" width="2.80" height="{_f(max(2.0, r.h-5.2))}" rx="1.20" ry="1.20" fill="{_esc(n.accent)}" stroke="none"/>')
     y0 = r.y + (r.h - len(n.lines)*n.line_height)*0.5 + n.font_size*0.85
     out.append("      " + _render_multiline_text(f"label-node-{n.spec.id}", n.lines, r.cx+(1.4 if ab else 0.0), y0, n.line_height, font_stack, n.font_size, n.text_color, anchor="middle", first_bold=True, bold_lines=getattr(n, "title_line_count", 1), detail_font_size=n.detail_font_size, css_class="node-label"))
     if pr:
-        bh = 9.4; bxr = (r.cx+r.w*0.34) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5)); byt = (r.y+r.h*0.14-bh*0.5) if sh == "diamond" else (r.y-3.6)
+        bh = 9.4; bxr = (r.cx+r.w*0.30) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5))
         tgs = [t.strip() for t in re.split(r"[,;|]+", pr) if t.strip()][:4]
         raw_w = [max(10.5, len(tg)*3.8+5.2) for tg in tgs]
-        sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, sum(raw_w) + 2.5*max(0, len(tgs)-1)))
+        gap_p = 2.5
+        tot_raw = sum(raw_w) + gap_p * max(0, len(tgs) - 1)
+        sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, tot_raw))
+        bx = bxr - tot_raw * sc_p
         for bi, (tg, rw_) in enumerate(zip(tgs, raw_w)):
-            bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p; bx = bxr - bw
+            bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p
+            byt = _ptm_rim_y(r, sh, bx + bw * 0.5, bh)
             out.append(f'      <g id="ptm-badge-{en}-{bi}" class="ptm-badge"><rect id="ptm-bg-{en}-{bi}" x="{_f(bx)}" y="{_f(byt)}" width="{_f(bw)}" height="{_f(bh)}" rx="{_f(bh*0.5)}" ry="{_f(bh*0.5)}" fill="{bf}" stroke="{bs}" stroke-width="0.65"/><text id="ptm-lbl-{en}-{bi}" x="{_f(bx+bw*0.5)}" y="{_f(byt+bh*0.72)}" font-family="{_esc(font_stack)}" font-size="{_f(max(4.6, 5.8*sc_p))}" font-weight="700" fill="{bt}" text-anchor="middle">{_esc(tg)}</text></g>')
-            bxr = bx - 2.5*sc_p
+            bx += bw + gap_p * sc_p
     out.append("    </g>")
     return out
 
@@ -658,13 +685,13 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
             f'data-head="mutual" points="{poly_e}" fill="{_esc(e.stroke)}" stroke="none"/>'
         )
 
-    # Edge label inside the SAME relation group
+    # Edge label inside the SAME relation group (borderless CNS white halo)
     if e.label_lines and e.label_rect is not None:
         lr = e.label_rect
         out.append(
             f'      <rect id="labelbg-rel-{_esc(eid)}" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.50" ry="2.50" '
-            f'fill="#FFFFFF" fill-opacity="0.94" stroke="#E2E8F0" stroke-width="0.55"/>'
+            f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.00" ry="2.00" '
+            f'fill="#FFFFFF" fill-opacity="0.92" stroke="none"/>'
         )
         lh = e.label_font_size * 1.22
         y0 = lr.y + (lr.h - len(e.label_lines) * lh) * 0.5 + e.label_font_size * 0.85
@@ -696,8 +723,10 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
     out = [
         '    <g id="legend-grammar" class="legend" data-kind="legend">',
         f'      <rect id="box-legend-grammar" x="{_f(lr.x)}" y="{_f(lr.y)}" '
-        f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="3.00" ry="3.00" '
-        f'fill="#FFFFFF" stroke="#E2E8F0" stroke-width="0.60"/>',
+        f'width="{_f(lr.w)}" height="{_f(lr.h)}" rx="2.00" ry="2.00" '
+        f'fill="#FFFFFF" fill-opacity="0.0" stroke="none"/>',
+        f'      <line id="rule-legend-grammar" x1="{_f(lr.x + 2.0)}" y1="{_f(lr.y + 0.5)}" '
+        f'x2="{_f(lr.x2 - 2.0)}" y2="{_f(lr.y + 0.5)}" stroke="#E2E8F0" stroke-width="0.60"/>',
     ]
     for idx, item in enumerate(layout.legend_items):
         r = item.rect
@@ -762,9 +791,14 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
             tx = r.x + 12.5
         else:
             out.append(
-                f'      <circle id="legend-dot-{idx}" cx="{_f(r.x + 4.0)}" cy="{_f(ym)}" r="2.20" fill="{_esc(item.stroke)}"/>'
+                f'      <rect id="legend-badge-{idx}" x="{_f(r.x + 0.5)}" y="{_f(ym - 4.4)}" '
+                f'width="19.50" height="8.80" rx="2.20" fill="#F1F5F9" stroke="#94A3B8" stroke-width="0.55"/>'
             )
-            tx = r.x + 10.0
+            out.append(
+                f'      <text id="legend-badge-lbl-{idx}" x="{_f(r.x + 10.25)}" y="{_f(ym + 2.0)}" '
+                f'font-family="{_esc(font_stack)}" font-size="5.20" font-weight="700" fill="#334155" text-anchor="middle">LOF</text>'
+            )
+            tx = r.x + 23.0
 
         out.append(
             "      "
@@ -861,7 +895,8 @@ def render_svg(
     # Layer 2: Groups (compartments / stages)
     lines.append('  <g id="layer-groups">')
     for g in layout.groups:
-        lines.extend(_render_group(g, font_stack))
+        m_rects = [n.rect for n in layout.nodes if n.spec.group == g.spec.id]
+        lines.extend(_render_group(g, font_stack, m_rects))
     lines.append("  </g>")
 
     # Layer 3: Nodes (drawn before edges so arrowheads and edge labels stay crisp on top)

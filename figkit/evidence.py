@@ -260,9 +260,12 @@ def _expand_source_ids(sources: list[str], unit_map: dict[str, EvidenceUnit]) ->
     found: list[str] = []
     missing: list[str] = []
     for src in sources:
-        m = re.match(r"^([A-Za-z0-9]+):r(\d+)-r(\d+)$", src)
+        m = re.match(r"^([A-Za-z0-9_-]+):r(\d+)-r(\d+)$", src)
         if m:
             pref, r1, r2 = m.group(1), int(m.group(2)), int(m.group(3))
+            if r1 > r2:
+                missing.append(src)
+                continue
             for r in range(r1, r2 + 1):
                 uid = f"{pref}:r{r}"
                 if uid in unit_map:
@@ -478,21 +481,23 @@ def verb_matches_sentence(verb: str, sentence: str, lexicon: dict[str, Any]) -> 
     if vn in sn:
         return True, vn
 
-    # 2. Stem / morphological root match on each word of verb phrase (e.g. "activates" <-> "activation")
-    v_words = [w for w in re.findall(r"[a-z0-9\u4e00-\u9fff]+", vn) if len(w) >= 3 and w not in ("the", "and", "may", "can")]
+    # 2. Stem / morphological root match on each word of verb phrase (e.g. "activates" <-> "activation", CJK "磷酸化修饰" <-> "磷酸化")
+    v_words = [w for w in re.findall(r"[a-z0-9\u4e00-\u9fff]+", vn) if (len(w) >= 3 or (len(w) >= 2 and re.search(r"[\u4e00-\u9fff]", w))) and w not in ("the", "and", "may", "can")]
     if v_words:
         all_hit = True
         matched_parts: list[str] = []
         for vw in v_words:
             root = _stem_root(vw)
-            if vw in sn or (len(root) >= 4 and root in sn):
+            is_cjk = bool(re.search(r"[\u4e00-\u9fff]", vw))
+            if vw in sn or (len(root) >= 4 and root in sn) or (is_cjk and len(vw) >= 3 and any(vw[:k] in sn for k in range(min(4, len(vw)), 1, -1))):
                 matched_parts.append(root)
             else:
                 # Check if verb & sentence share a polarity stem family (e.g. "inhibits" vs "inhibited")
                 found_stem = False
                 for stems in lexicon.get("polarity_stems", {}).values():
                     for st in stems:
-                        if len(st) >= 4 and vw.startswith(st) and st in sn:
+                        min_l = 2 if re.search(r"[\u4e00-\u9fff]", st) else 4
+                        if len(st) >= min_l and (vw.startswith(st) or (is_cjk and st in vw)) and st in sn:
                             matched_parts.append(st)
                             found_stem = True
                             break
@@ -970,7 +975,7 @@ def _detect_direction_conflict(
     if s_pos < 0 or d_pos < 0 or s_pos == d_pos:
         return None
 
-    clause_break = re.compile(r"(?:;|\.\s|\bwhile\b|\bwhereas\b|\balthough\b|\bhowever\b)")
+    clause_break = re.compile(r"(?:;|\.\s|[，；：。]|\bwhile\b|\bwhereas\b|\balthough\b|\bhowever\b|而|但|然而)")
 
     # 1. Explicit passive construction ("X is inhibited/activated/phosphorylated by Y"):
     #    SUBJECT (before cue) is TARGET and AGENT (shortly after 'by') is SOURCE within the same clause.
@@ -996,9 +1001,12 @@ def _detect_direction_conflict(
 
     # 3. Simple active-voice subject-verb-object reversal ("<dst> <verb> <src>" without passive auxiliary, 'by', or 'from'):
     if edge.verb.strip() and edge.basis not in ("perturbation", "figure", "workorder"):
-        v_root = _stem_root(edge.verb.strip().split()[0])
-        if len(v_root) >= 4:
-            for vm in re.finditer(rf"(?<![a-z]){re.escape(v_root)}[a-z]{{0,7}}(?![a-z])", sentence_norm):
+        v_raw0 = edge.verb.strip().split()[0]
+        v_root = _stem_root(v_raw0)
+        is_cjk_v = bool(re.search(r"[\u4e00-\u9fff]", v_root))
+        if (is_cjk_v and len(v_root) >= 2) or len(v_root) >= 4:
+            v_pat = re.escape(v_root[:4] if (is_cjk_v and len(v_root) > 4) else v_root) if is_cjk_v else rf"(?<![a-z]){re.escape(v_root)}[a-z]{{0,7}}(?![a-z])"
+            for vm in re.finditer(v_pat, sentence_norm):
                 v_pos = vm.start()
                 if d_pos < v_pos < s_pos and (s_pos - d_pos) <= 95:
                     between_ds = sentence_norm[d_pos:s_pos]
@@ -1006,10 +1014,10 @@ def _detect_direction_conflict(
                         continue
                     before_v = sentence_norm[d_pos:v_pos]
                     after_v = sentence_norm[vm.end() : s_pos]
-                    # Skip passive voice ("<dst> is <verb> by <src>") or extraction/flow ("<dst> extracts/receives X from <src>")
-                    if re.search(r"\b(?:is|are|was|were|be|been|being)\b", before_v):
+                    # Skip passive voice ("<dst> is <verb> by <src>" / "<dst>被<src>抑制") or extraction/flow ("<dst> receives X from <src>")
+                    if re.search(r"\b(?:is|are|was|were|be|been|being)\b|被|由", before_v):
                         continue
-                    if re.search(r"\b(?:by|from)\b", after_v):
+                    if re.search(r"\b(?:by|from)\b|由", after_v):
                         continue
                     # Ensure active verb form (not nominalization or past participle preceded by preposition)
                     v_word = vm.group(0)
@@ -1018,9 +1026,9 @@ def _detect_direction_conflict(
                         "advance", "balance", "supplement", "supplements", "partition", "partitions",
                         "position", "positions", "condition", "conditions",
                     }
-                    if v_word not in _active_nom_stems and v_word.endswith(("tion", "tions", "sion", "sions", "ment", "ments", "sis", "ity", "ance", "ence")):
+                    if not is_cjk_v and v_word not in _active_nom_stems and v_word.endswith(("tion", "tions", "sion", "sions", "ment", "ments", "sis", "ity", "ance", "ence")):
                         continue
-                    if not re.search(r"(?:of|for|in|at|with)\s+$", before_v):
+                    if is_cjk_v or not re.search(r"(?:of|for|in|at|with)\s+$", before_v):
                         return (
                             f"active voice '{v_word}' places '{edge.dst}' as subject acting on '{edge.src}' (reversed direction)"
                         )
@@ -1360,7 +1368,7 @@ def audit_ledger_evidence(
             verb_nb_ok, _ = verb_matches_sentence(e.verb, exp_text, lex)
             if not verb_nb_ok:
                 _wf = {"builds", "selects", "ranks", "predicts", "sorts", "trains", "evaluates", "filters", "initializes", "feeds", "maps", "outputs", "generates", "produces", "screens", "validates", "synthesizes", "pretrains", "finetunes", "fine-tunes"}
-                if ((pols & classify_verb_polarity(exp_text, lex)) & {"positive", "negative", "conversion", "binding"}) or (ledger.figure.kind == "workflow" and e.op == "=>" and (any(w in _wf for w in normalize_text(e.verb).split()) or "conversion" in pols)):
+                if ((pols & classify_verb_polarity(exp_text, lex)) & {"positive", "negative", "conversion", "binding", "neutral"}) or (ledger.figure.kind == "workflow" and e.op == "=>" and (any(w in _wf for w in normalize_text(e.verb).split()) or "conversion" in pols)):
                     audit.attention.append(AttentionItem("JD1", e.line_no, e.id, "warn", f"Edge {e.src} {e.op} {e.dst}: verb {e.verb!r} matched by polarity/workflow synonym", sentence=cited_raw, resolution="Optionally copy exact verb from cited sentence"))
                     jd_warns["JD1"].append(f"L{e.line_no} {e.id}: verb={e.verb!r}")
                 else:
@@ -1694,6 +1702,45 @@ def audit_ledger_evidence(
                 "reason": "weak_evidence: cited sentence window holds only one endpoint of the relation",
                 "sources": found_ids,
             })
+
+    # P1-6: Audit explicit @citations on caption, panel, gap, and edit directives too (never allow @FAKE:p99.s99)
+    tbl_file_prefs: dict[str, set[str]] = {}
+    tbl_sh_prefs: dict[tuple[str, str], set[str]] = {}
+    for uk, uu in unit_map.items():
+        if ":r" in uk:
+            sf = str(getattr(uu, "source_file", "") or "").replace("\\", "/").lower()
+            if sf:
+                up_, sfb = uk.split(":", 1)[0], sf.rsplit("/", 1)[-1]
+                tbl_file_prefs.setdefault(sf, set()).add(up_)
+                tbl_file_prefs.setdefault(sfb, set()).add(up_)
+                loc_u = str(getattr(uu, "locator", "") or "")
+                if "!" in loc_u:
+                    sh_u = loc_u.split("!", 1)[0].strip().lower()
+                    tbl_sh_prefs.setdefault((sf, sh_u), set()).add(up_)
+                    tbl_sh_prefs.setdefault((sfb, sh_u), set()).add(up_)
+    did_prefs: dict[str, set[str]] = {}
+    for ds in ledger.data:
+        if ds.id and ds.file:
+            raw_f, h_sh = (ds.file.split("#", 1) + [""])[:2]
+            df, sh_k = raw_f.replace("\\", "/").lower(), (ds.sheet or h_sh).strip().lower()
+            dfb = df.rsplit("/", 1)[-1]
+            ps = (tbl_sh_prefs.get((df, sh_k)) or tbl_sh_prefs.get((dfb, sh_k))) if sh_k else (tbl_file_prefs.get(df) or tbl_file_prefs.get(dfb))
+            if ps: did_prefs[ds.id] = ps
+    for kind_d, did, srcs_d, lno_d in (
+        [("caption", f"caption-L{c.line_no}", list(c.sources), c.line_no) for c in ledger.captions if c.sources]
+        + [("panel", f"panel-{p.id}", list(p.sources), p.line_no) for p in ledger.panels if p.sources]
+        + [("gap", g.about or f"gap-L{g.line_no}", list(g.sources), g.line_no) for g in ledger.gaps if g.sources]
+        + [("edit", ed.target or f"edit-L{ed.line_no}", list(ed.sources), ed.line_no) for ed in ledger.edits if ed.sources]
+    ):
+        _, miss_d = _expand_source_ids(srcs_d, unit_map)
+        if miss_d and did_prefs:
+            miss_d = [
+                m for m in miss_d
+                if not (":" in m and m.split(":", 1)[0] in did_prefs and re.fullmatch(r"r\d+", m.split(":", 1)[1]) and any(f"{rp}:{m.split(':', 1)[1]}" in unit_map for rp in did_prefs[m.split(":", 1)[0]]))
+            ]
+        if miss_d:
+            audit.attention.append(AttentionItem("PR1", lno_d, did, "fail", f"{kind_d} {did} cites nonexistent unit id(s): {', '.join(miss_d)}", resolution="Replace with valid unit id from brief.md"))
+            pr_fails["PR1"].append(f"L{lno_d} {did}: missing id {miss_d}")
 
     # Record ledger gaps in uncertainty too
     for gap in ledger.gaps:

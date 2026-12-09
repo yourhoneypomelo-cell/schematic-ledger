@@ -1183,26 +1183,36 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
             rad, hrad = (10.0, 5.0) if gs == "nucleus" else ((5.0, 3.5) if gs == "slab" else (7.0, 4.0))
             fl, al, hbg, htc = ("#FCFBF7", 0.45, "#F3ECE0", "#5C4930") if is_b else (g.fill, 0.68 if gs == "slab" else 0.72, g.header_bg, g.header_text)
             bs, blw, bls = ("#B59E82", 0.75, "--") if is_b else ((g.stroke, 1.0, "--") if gs == "nucleus" else ((g.stroke, 1.05, "-") if gs == "slab" else (g.stroke, 1.0, "--" if g.spec.gtype == "compartment" else "-")))
-            _fb(r.x, r.y, r.w, r.h, rad, fl, z=1, al=al); _fb(hr.x+0.6, hr.y+0.6, max(1.0, hr.w-1.2), max(1.0, hr.h-0.6), hrad, hbg, z=2)
+            _fb(r.x, r.y, r.w, r.h, rad, fl, z=1, al=al)
+            if gs == "nucleus":
+                _fb(hr.x+4.2, hr.y+4.2, max(1.0, hr.w-8.4), max(1.0, hr.h-4.2), hrad, hbg, z=2)
+                _fb(r.x+3.0, r.y+3.0, max(2.0, r.w-6.0), max(2.0, r.h-6.0), 7.5, "none", g.stroke, 0.72, 2.6, al=0.70, ls="--")
+            else:
+                _fb(hr.x+0.6, hr.y+0.6, max(1.0, hr.w-1.2), max(1.0, hr.h-0.6), hrad, hbg, z=2)
             if is_b:
                 bcy = g.bilayer_cy if g.bilayer_cy is not None else (hr.y2 + (r.y2 - hr.y2) * 0.5)
+                m_obs = [n.rect for n in layout.nodes if n.spec.group == g.spec.id and n.rect.y - 3.0 <= bcy + 8.5 and n.rect.y2 + 3.0 >= bcy - 8.5]
                 _fb(r.x+2.5, bcy-6.5, max(4.0, r.w-5.0), 13.0, 3.0, "#EFE6D5", z=1.4, al=0.72); _ln([r.x+4.0, r.x2-4.0], [bcy, bcy], "#A68B6B", 0.6, 1.5, "--")
                 lx = r.x + 6.0
                 while lx <= r.x2 - 6.0:
-                    for sg in (-1.0, 1.0):
-                        _ln([lx-0.8, lx-0.7], [bcy+sg*4.8, bcy+sg*0.8], "#9C8468", 0.6, 1.5); _ln([lx+0.8, lx+0.7], [bcy+sg*4.8, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
-                        ax.add_patch(Circle((lx, bcy+sg*6.8), radius=1.95, facecolor="#E6D6BC", edgecolor="#8C7355", linewidth=0.6*fs, zorder=1.6))
+                    if not any(nr.x - 3.5 <= lx <= nr.x2 + 3.5 for nr in m_obs):
+                        for sg in (-1.0, 1.0):
+                            _ln([lx-0.8, lx-1.3, lx-0.7], [bcy+sg*4.8, bcy+sg*2.6, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
+                            _ln([lx+0.8, lx+1.3, lx+0.7], [bcy+sg*4.8, bcy+sg*2.6, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
+                            ax.add_patch(Circle((lx, bcy+sg*6.8), radius=1.95, facecolor="#E6D6BC", edgecolor="#8C7355", linewidth=0.6*fs, zorder=1.6))
                     lx += 6.2
-            elif gs == "nucleus":
-                _fb(r.x+3.0, r.y+3.0, max(2.0, r.w-6.0), max(2.0, r.h-6.0), 7.5, "none", g.stroke, 0.7, 1.8, al=0.65, ls="--")
             elif gs == "slab":
-                sy = r.y2 - 9.0
-                _fb(r.x+0.6, sy, max(1.0, r.w-1.2), 8.4, 3.5, g.header_bg, z=1.7); _ln([r.x+0.6, r.x2-0.6], [sy, sy], g.stroke, 0.85, 1.8)
+                sy = r.y2 - 9.5
+                _fb(r.x+0.6, sy, max(1.0, r.w-1.2), 8.9, 3.5, g.header_bg, z=1.7); _ln([r.x+0.6, r.x2-0.6], [sy, sy], g.stroke, 0.85, 1.8)
                 sx = r.x + 7.0
-                while sx <= r.x2 - 7.0: ax.add_patch(Circle((sx, sy+4.5), radius=1.35, facecolor=g.stroke, edgecolor="none", alpha=0.4, zorder=1.9)); sx += 8.0
+                while sx <= r.x2 - 7.0:
+                    ax.add_patch(Circle((sx, sy+3.0), radius=1.25, facecolor=g.stroke, edgecolor="none", alpha=0.45, zorder=1.9))
+                    if sx + 4.0 <= r.x2 - 7.0:
+                        ax.add_patch(Circle((sx+4.0, sy+6.5), radius=1.25, facecolor=g.stroke, edgecolor="none", alpha=0.28, zorder=1.9))
+                    sx += 8.0
             _fb(r.x, r.y, r.w, r.h, rad, "none", bs, blw, 3, ls=bls)
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
-            _tx(hr.x+8.0 if ha=="left" else (hr.x2-8.0 if ha=="right" else hr.cx), hr.cy, _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size*0.94, htc, ha, "center", True, 4, 5.0)
+            _tx(hr.x+8.5 if ha=="left" else (hr.x2-8.5 if ha=="right" else hr.cx), hr.cy + (1.0 if gs == "nucleus" else 0.0), _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size*0.94, htc, ha, "center", True, 4, 5.0)
         for n in layout.nodes:
             r, sh = n.rect, (getattr(n, "shape", "rect") or "rect").lower()
             if sh == "ellipse": ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
@@ -1212,20 +1222,24 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 ax.add_patch(Polygon([(r.x+ch, r.y), (r.x2-ch, r.y), (r.x2, r.cy), (r.x2-ch, r.y2), (r.x+ch, r.y2), (r.x, r.cy)], closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
             else: _fb(r.x, r.y, r.w, r.h, min(r.h*0.5, r.w*0.45) if sh == "pill" else min(n.rx, r.h*0.45), n.fill, n.stroke, 1.05, 4)
             ab = n.show_accent_bar and sh == "rect"
-            if ab: _fb(r.x+1.2, r.y+2.5, 2.8, max(4.0, r.h-5.0), 1.2, n.accent, z=4.5)
+            if ab: ax.add_patch(FancyBboxPatch((r.x+0.8, r.y+2.6), 2.8, max(2.0, r.h-5.2), boxstyle="round,pad=0,rounding_size=1.2", facecolor=n.accent, edgecolor="none", zorder=4.5))
             nls = n.lines or [n.spec.label]; ys0 = r.y + (r.h - len(nls)*n.line_height)*0.5 + n.line_height*0.5
             cxt, aw, tlc = r.cx + (1.4 if ab else 0.0), max(16.0, r.w*(0.68 if sh == "diamond" else 1.0) - (10.0 if ab else 8.0)), getattr(n, "title_line_count", 1)
             for li, ln in enumerate(nls):
                 isf = li < tlc; bsz = n.font_size if isf else n.detail_font_size; ew = measure_text_pt(ln, bsz, bold=isf) * 1.14
                 _tx(cxt, ys0 + li*n.line_height, _to_mpl_mathtext(ln), bsz*0.94*(min(1.0, aw/ew) if ew > aw else 1.0), n.text_color if isf else "#374151", b=isf, z=5)
             if (pr_ := (getattr(n, "ptm", "") or "").strip()):
-                bh = 9.4; bxr = (r.cx+r.w*0.34) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5)); byt = (r.y+r.h*0.14-bh*0.5) if sh == "diamond" else (r.y-3.6)
+                from .svgout import _ptm_rim_y
+                bh = 9.4; bxr = (r.cx+r.w*0.30) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5))
                 tgs = [t.strip() for t in re.split(r"[,;|]+", pr_) if t.strip()][:4]
                 raw_w = [max(10.5, len(tg)*3.8+5.2) for tg in tgs]
-                sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, sum(raw_w) + 2.5*max(0, len(tgs)-1)))
+                tot_raw = sum(raw_w) + 2.5 * max(0, len(tgs) - 1)
+                sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, tot_raw))
+                bx = bxr - tot_raw * sc_p
                 for tg, rw_ in zip(tgs, raw_w):
-                    bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p; bx = bxr - bw
-                    _fb(bx, byt, bw, bh, bh*0.5, bf, bs, 0.65, 5.5); _tx(bx+bw*0.5, byt+bh*0.5, tg, max(4.4, 5.4*sc_p), bt, b=True, z=5.8, msz=4.0); bxr = bx - 2.5*sc_p
+                    bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p
+                    byt = _ptm_rim_y(r, sh, bx + bw * 0.5, bh)
+                    _fb(bx, byt, bw, bh, bh*0.5, bf, bs, 0.65, 5.5); _tx(bx+bw*0.5, byt+bh*0.5, tg, max(4.4, 5.4*sc_p), bt, b=True, z=5.8, msz=4.0); bx += bw + 2.5*sc_p
         for e in layout.edges:
             if len(e.points) < 2: continue
             pts_e = list(e.points)
@@ -1248,11 +1262,11 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 ax.add_patch(Circle((s0x + (s1x - s0x) / s0l * 2.0, s0y + (s1y - s0y) / s0l * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
                 ax.add_patch(Circle((x2 - ux * 2.0, y2 - uy * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
             if e.label_rect and e.label_text:
-                lr = e.label_rect; _fb(lr.x, lr.y, lr.w, lr.h, 2.5, "#FFFFFF", "#E2E8F0", 0.55, 8, 0.94)
+                lr = e.label_rect; _fb(lr.x, lr.y, lr.w, lr.h, 2.0, "#FFFFFF", "none", 0.0, 8, 0.92)
                 _tx(lr.cx, lr.cy, _to_mpl_mathtext("\n".join(e.label_lines)), e.label_font_size * 0.90, "#1F2937", z=9, msz=4.8)
 
         if bound_panels:
-            from .data import _clip_line_to_box, _format_sci_label, _format_tick_val, _nice_axis_bounds, _parse_float, _quantile, _resolve_col_selector
+            from .data import _clip_line_to_box, _format_bar_val, _format_sci_label, _format_tick_val, _nice_axis_bounds, _parse_float, _quantile, _resolve_col_selector, _series_bar_dp
             _MK = ("o", "s", "D", "^")
             def _xtk(cx: float, y1v: float, lbl: str, rot: bool) -> None:
                 _ln([cx, cx], [y1v, y1v + 3.0])
@@ -1320,10 +1334,16 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 vtks = [tv for tv in tks if ymn - 1e-6 <= tv <= ymx + 1e-6] or [ymn + i * ysp / 4.0 for i in range(5)]
                 mytw = max((measure_text_pt(_format_tick_val(tv, vlg), 6.2) for tv in vtks), default=12.0)
                 if ck != "hbar":
-                    for tv in vtks: ty = _ypt(tv); _ln([x0 - 3.0, x0], [ty, ty], "#334155", 0.7); _tx(x0 - 5.5, ty, _to_mpl_mathtext(_format_tick_val(tv, ylg)), 6.0, "#334155", "right")
+                    for tv in vtks:
+                        ty = _ypt(tv)
+                        if abs(ty - y1) > 1.5: _ln([x0, x1], [ty, ty], "#EEF2F6", 0.45, 3.2)
+                        _ln([x0 - 3.0, x0], [ty, ty], "#334155", 0.7); _tx(x0 - 5.5, ty, _to_mpl_mathtext(_format_tick_val(tv, ylg)), 6.0, "#334155", "right")
                     if ylg: _mtks(ymn, ymx, x0, _ypt, False)
                 else:
-                    for tv in vtks: tx = _hxpt(tv); _ln([tx, tx], [y1, y1 + 3.0], "#334155", 0.7); _tx(tx, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#334155", "center", "top")
+                    for tv in vtks:
+                        tx = _hxpt(tv)
+                        if abs(tx - x0) > 1.5: _ln([tx, tx], [y0, y1], "#EEF2F6", 0.45, 3.2)
+                        _ln([tx, tx], [y1, y1 + 3.0], "#334155", 0.7); _tx(tx, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#334155", "center", "top")
                     if xlg: _mtks(ymn, ymx, y1, _hxpt, True)
                 _ln([x0, x0, x1], [y0, y1, y1], "#334155", 0.75)
                 hlm, vlm = list(getattr(bp, "hlines_meta", None) or []), list(getattr(bp, "vlines_meta", None) or [])
@@ -1332,7 +1352,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 if yal: _tx(max(pr.x + 10.5, x0 - 5.5 - mytw - 9.0), 0.5 * (y0 + y1), yal, 7.0, "#1E293B", b=True, rotation=90)
                 if xal: _tx(0.5 * (x0 + x1), pr.y2 - 5.5, xal, 7.0, "#1E293B", b=True)
                 nm = max(1, len(rows)); sl = (x1 - x0) / nm; ccx: dict[str, float] = {}; ctp: dict[str, float] = {}
-                _vb = dict(facecolor="#FFFFFF", alpha=0.9, edgecolor="none", pad=0.5) if (hlm or vlm) else None
+                _vb = dict(facecolor="#FFFFFF", alpha=0.96, edgecolor="none", boxstyle="round,pad=0.18") if (hlm or vlm) else None
                 xml, xmh = getattr(bp, "x_min", None), getattr(bp, "x_max", None)
                 xpm = (x1 - x0) * (0.04 if xlg else 0.05) if ck in ("line", "scatter") else 0.0
                 lxm0 = math.log10(max(xml, 1e-12)) if (xlg and xml is not None) else 0.0
@@ -1379,6 +1399,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                     ns = max(1, len(ycs)); n_vl = sum(1 for _, l in vlm if l)
                     hbt = min((y1 - y0) * 0.30, 13.0 if n_vl == 1 else 21.5) if n_vl else 0.0
                     sh = (y1 - y0 - hbt) / nm; bh = min(22.0, (sh * 0.64) / ns); zx = _hxpt(ymn if xlg else min(max(ymn, 0.0), ymx))
+                    hdp = [_series_bar_dp([fv for rw in rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in ycs]
                     for im, rw in enumerate(rows):
                         kl, cy = str(rw.get(xc, "")), y0 + hbt + (im + 0.5) * sh; _ln([x0 - 3.0, x0], [cy, cy]); _tx(x0 - 5.5, cy, _to_mpl_mathtext(kl), 6.0, "#1E293B", "right", b=True)
                         for si, yc in enumerate(ycs):
@@ -1388,7 +1409,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                             ax.add_patch(Rectangle((bx, by), bw, bh, facecolor=bp.color_map.get(kl if ns == 1 else yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5))
                             ev = abs(_parse_float(rw.get(ecs[si], "")) or 0.0) if si < len(ecs) else 0.0; ex, exl = bx + bw, bx
                             if ev > 0: ex1, ex2 = _hxpt(max((ymn * 1.001) if xlg else ymn, yv - ev)), _hxpt(min(ymx, yv + ev)); _eb(by + bh * 0.5, ex1, ex2, "#1E293B", 3.0, True); ex, exl = max(ex, ex2), min(exl, ex1)
-                            if nm * ns <= 14: _tx((ex + 3.5) if yv >= 0 else max(x0 + 3.0, exl - 3.5), by + bh * 0.5, _format_tick_val(yv, False), 5.8, "#0F172A", "left" if yv >= 0 else "right", b=True, z=7, bbox=_vb)
+                            if nm * ns <= 14: _tx((ex + 3.5) if yv >= 0 else max(x0 + 3.0, exl - 3.5), by + bh * 0.5, _format_bar_val(yv, hdp[si]), 5.8, "#0F172A", "left" if yv >= 0 else "right", b=True, z=7, bbox=_vb)
                 elif ck == "stacked_bar":
                     bw = min(40.0, sl * 0.58)
                     has_ps = any(sum(1 for yc in ycs if (_parse_float(rw.get(yc, "")) or 0.0) > 1e-12) >= 2 for rw in rows)
@@ -1403,7 +1424,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                             if yv >= 0: yt, yb = _ypt(pa + yv), _ypt(pa); pa += yv; npc += (1 if abs(yv) > 1e-12 else 0); ctp[xl] = min(ctp[xl], yt)
                             else: yt, yb = _ypt(na), _ypt(na + yv); na += yv; nnc += 1
                             ax.add_patch(Rectangle((cx - bw * 0.5, yt), bw, max(0.0, yb - yt), facecolor=bp.color_map.get(yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5))
-                        if has_ps and npc >= 1: tp_y = max(y0 + 6.0, _ypt(pa) - 3.0); ctp[xl] = min(ctp[xl], tp_y - 6.0); _tx(cx, tp_y, _format_tick_val(pa, False), 5.8, "#0F172A", "center", "bottom", b=True, z=7, bbox=_vb)
+                        if has_ps and npc >= 1: tp_y = max(y0 + 6.0, _ypt(pa) - 3.5); ctp[xl] = min(ctp[xl], tp_y - 6.0); _tx(cx, tp_y, _format_tick_val(pa, False), 5.8, "#0F172A", "center", "baseline", b=True, z=7, bbox=_vb)
                         if has_ns and nnc >= 1: _tx(cx, min(y1 - 2.0, _ypt(na) + 3.0), _format_tick_val(na, False), 5.8, "#0F172A", "center", "top", b=True, z=7, bbox=_vb)
                 elif ck == "box":
                     glst = [(c, [v for rw in rows if rw.get(xc, "") == c for v in [_parse_float(rw.get(ycs[0], ""))] if v is not None]) for c in cats] if blg else [(yc, [v for rw in rows for v in [_parse_float(rw.get(yc, ""))] if v is not None]) for yc in ycs]
@@ -1422,6 +1443,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                             for pi, v in enumerate(vs): ax.plot([cx + (0.0 if len(vs) <= 1 else (((pi % 5) - 2.0) / 2.0) * (bw * 0.24))], [_ypt(v)], color=col, marker="o", markersize=3.4 * fs, markeredgewidth=0.0, linestyle="none", zorder=7)
                 else:
                     ns = max(1, len(ycs)); bw = min(42.0, (sl * 0.62) / ns); zy = _ypt(ymn if ylg else min(max(ymn, 0.0), ymx))
+                    bdp = [_series_bar_dp([fv for rw in rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in ycs]
                     rotm = bool(nm > 1 and max((measure_text_pt(str(rw.get(xc, "")), 6.4, bold=True) for rw in rows), default=0.0) > sl - 2.5)
                     for im, rw in enumerate(rows):
                         xl, cx = str(rw.get(xc, "")), x0 + (im + 0.5) * sl; ccx[xl], ctp[xl] = cx, y1; _xtk(cx, y1, xl, rotm)
@@ -1434,9 +1456,9 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                             if ev > 0: eh, el = _ypt(min(ymx, yv + ev)), _ypt(max((ymn * 1.001) if ylg else ymn, yv - ev)); _eb(ex, eh, el, "#1E293B", 3.8); vt, vb = min(eh, by), max(el, by + bh)
                             ctp[xl] = min(ctp[xl], vt)
                             if nm * ns <= 14:
-                                vly = (vb + 3.0) if yv < 0 else max(y0 + 6.0, vt - 3.0)
+                                vly = (vb + 3.0) if yv < 0 else max(y0 + 6.0, vt - 3.5)
                                 if yv >= 0: ctp[xl] = min(ctp[xl], vly - 6.0)
-                                _tx(ex, vly, _format_tick_val(yv, False), 5.9, "#0F172A", "center", "top" if yv < 0 else "bottom", b=True, z=7, bbox=_vb)
+                                _tx(ex, vly, _format_bar_val(yv, bdp[si]), 5.9, "#0F172A", "center", "top" if yv < 0 else "baseline", b=True, z=7, bbox=_vb)
                 for si, (ca, cb, slb) in enumerate(getattr(bp, "sig_meta", None) or []):
                     xa, xb = ccx.get(ca), ccx.get(cb)
                     if xa is None or xb is None or abs(xb - xa) < 1.0: continue
@@ -1447,13 +1469,13 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 _hb = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="none", pad=1.0)
                 for hv, hl in hlm:
                     if ck != "hbar" and ymn - 1e-9 <= hv <= ymx + 1e-9:
-                        hy = _ypt(hv); _ln([x0, x1], [hy, hy], "#64748B", 0.8, 5.5, "--")
+                        hy = _ypt(hv); _ln([x0, x1], [hy, hy], "#64748B", 0.8, 3.6, "--")
                         if hl: below = (hy - 4.0 < y0 + 6.0); _tx(x1 - 3.0, hy + 4.0 if below else hy - 3.0, _to_mpl_mathtext(hl), 5.6, "#334155", "right", "top" if below else "bottom", z=9, bbox=_hb)
                 vux: list[tuple[float, float, float]] = []
                 for vv, vl in vlm:
                     vx = (_hxpt(vv) if (ck == "hbar" and ymn - 1e-9 <= vv <= ymx + 1e-9) else (_nx(vv) if (ck in ("line", "scatter") and xml is not None and xmh is not None and xml - 1e-9 <= vv <= xmh + 1e-9) else None))
                     if vx is not None:
-                        _ln([vx, vx], [y0, y1], "#64748B", 0.8, 5.5, "--")
+                        _ln([vx, vx], [y0, y1], "#64748B", 0.8, 3.6, "--")
                         if vl:
                             tw = measure_text_pt(vl, 5.8) * 1.12 + 1.5; lx = min(x1 - tw - 3.0, max(x0 + 3.0, vx + 3.0)); ly = y0 + 6.5
                             while any(lx < ox2 + 2.0 and lx + tw > ox1 - 2.0 and abs(ly - oy) < 8.5 for ox1, ox2, oy in vux): ly += 9.5
@@ -1464,7 +1486,7 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
         if layout.schematic_letter:
             sr = layout.schematic_rect; _tx(sr.x + 8.0, sr.y + 11.5, layout.schematic_letter, 10.2, "#0F172A", "left", "center", True, 10, 6.0)
         if layout.legend_rect and layout.legend_items:
-            lr = layout.legend_rect; _fb(lr.x, lr.y, lr.w, lr.h, 4.0, "#FFFFFF", "#E2E8F0", 0.60, 8)
+            lr = layout.legend_rect; _ln([lr.x + 2.0, lr.x2 - 2.0], [lr.y + 0.5, lr.y + 0.5], "#E2E8F0", 0.60, 8)
             lfs = 6.5 if layout.width_mm <= 105.0 else 7.0
             for li in layout.legend_items:
                 ym = li.rect.cy
@@ -1486,7 +1508,9 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
                 elif li.kind == "swatch":
                     ax.add_patch(Rectangle((li.rect.x + 1.5, ym - 3.0), 8.0, 6.0, facecolor=(li.fill or li.stroke), edgecolor=li.stroke, linewidth=0.80 * fs, zorder=10)); tx = li.rect.x + 12.5
                 else:
-                    ax.add_patch(Circle((li.rect.x + 4.0, ym), radius=2.2, facecolor=li.stroke, edgecolor="none", zorder=10)); tx = li.rect.x + 10.0
+                    _fb(li.rect.x + 0.5, ym - 4.4, 19.5, 8.8, 2.2, "#F1F5F9", "#94A3B8", 0.55, 9.5)
+                    _tx(li.rect.x + 10.25, ym, "LOF", 5.0, "#334155", "center", "center", True, 10, 4.2)
+                    tx = li.rect.x + 23.0
                 _tx(tx, ym, _to_mpl_mathtext(li.label), lfs, "#334155", "left", "center", False, 9, 4.8)
         if layout.caption_rect and layout.caption_lines:
             _tx(layout.caption_rect.x, layout.caption_rect.y + 2.0, _to_mpl_mathtext("\n".join(layout.caption_lines)), layout.caption_font_size * 0.94, "#334155", "left", "top", False, 10, 4.8)
@@ -2013,15 +2037,27 @@ def make_before_after_png(before_png: Path, after_png: Path, out_png: Path, dpi:
             if a_rgb.width != target_w and a_rgb.width > 0:
                 sa = target_w / a_rgb.width
                 a_rgb = a_rgb.resize((target_w, max(1, int(round(a_rgb.height * sa)))), Image.LANCZOS)
-            header_h = 34
+            from PIL import ImageFont  # type: ignore
             gap = 16
             cw = b_rgb.width + gap + a_rgb.width + 20
+            hdr_sz = max(18, min(28, int(round(cw / 82.0))))
+            header_h = hdr_sz + 18
             ch = max(b_rgb.height, a_rgb.height) + header_h + 16
             canvas = Image.new("RGB", (cw, ch), (248, 250, 252))
             draw = ImageDraw.Draw(canvas)
+            hdr_font = None
+            for fp in (
+                "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ):
+                if Path(fp).is_file():
+                    try: hdr_font = ImageFont.truetype(fp, hdr_sz); break
+                    except Exception: pass
             draw.rectangle([0, 0, cw, header_h], fill=(15, 23, 42))
-            draw.text((14, 10), "BEFORE (original / v1)", fill=(255, 255, 255))
-            draw.text((10 + b_rgb.width + gap + 4, 10), "AFTER (edited / v2)", fill=(167, 243, 208))
+            draw.text((14, 9), "BEFORE (original / v1)", fill=(255, 255, 255), font=hdr_font)
+            draw.text((10 + b_rgb.width + gap + 4, 9), "AFTER (edited / v2)", fill=(167, 243, 208), font=hdr_font)
             canvas.paste(b_rgb, (10, header_h + 8))
             canvas.paste(a_rgb, (10 + b_rgb.width + gap, header_h + 8))
             draw.line([(10 + b_rgb.width + gap // 2, header_h), (10 + b_rgb.width + gap // 2, ch)], fill=(148, 163, 184), width=2)

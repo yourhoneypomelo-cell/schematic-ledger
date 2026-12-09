@@ -1,7 +1,7 @@
 # Starter template: Multi-Panel Data-Bound Schematic & Quantitative Charts
 # Cite real unit IDs from /app/work/brief.md after @. Replace file/sheet/cols/key/value/err with verified table metadata.
-figure  kind=mechanism size=double font=Arial title="Mechanism & Quantitative Performance" scale=none
-node    n_in "CO2 (g)" type=entity at=1,1 @A:p1.s1
+figure  kind=mechanism size=double panels="a/(b|c)" font=Arial title="Mechanism & Quantitative Performance" scale=none
+node    n_in "CO2 (g)" type=molecule at=1,1 @A:p1.s1
 node    n_cat "CuAg" type=catalyst at=1,2 @A:p1.s1
 node    n_out "C2H4 Product" type=output at=1,3 @A:p1.s2
 edge    n_in => n_cat verb="reaches" basis=direct @A:p1.s1

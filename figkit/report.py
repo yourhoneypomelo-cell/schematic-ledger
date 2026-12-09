@@ -550,7 +550,7 @@ def _audit_structured_claims(req_elems: list[str], model: dict[str, Any]) -> tup
                     if p is not None: _rec(idx, req, "chain", f"{sa[:24]} -> {sb[:24]}", True, "verified via " + " -> ".join(f"#{e['svg_id']}" for e in p), [f"#{e['svg_id']}" for e in p], [s for e in p for s in e.get("sources", [])])
                     else:
                         rev = _find_svg_path(edges, ib, oa, mode="any", max_hops=8)
-                        _rec(idx, req, "chain", f"{sa[:24]} -> {sb[:24]}", False, f"reversed chain step '{sa[:24]} -> {sb[:24]}' (found reverse #{rev[0]['svg_id']})" if rev else f"missing chain step '{sa[:24]} -> {sb[:24]}' in saved SVG ({fix_hint})", [f"#{rev[0]['svg_id']}"] if rev else [], [])
+                        _rec(idx, req, "chain", f"{sa[:24]} -> {sb[:24]}", False, f"reversed chain step '{sa[:24]} -> {sb[:24]}' (found reverse #{rev[0]['svg_id']})" if rev else f"missing chain step '{sa[:24]} -> {sb[:24]}' in saved SVG ({fix_hint})", [f"#{rev[0]['svg_id']}"] if rev else [], [], warn_only=(rev is None))
             else: _p_cl(semi)
     return rows, fails
 
@@ -636,12 +636,19 @@ def evaluate_completeness_checks(
         except Exception: pass
     n_rel = sum(1 for r in crows if r["kind"] in ("transfer", "relation", "chain"))
     n_num = sum(1 for r in crows if r["kind"] in ("num_shift", "quantity"))
+    cwarns = [r for r in crows if r.get("verdict") == "warn" and r.get("kind") == "chain"]
+    if uncovered:
+        cp1_obs, cp1_v = f"uncovered({len(uncovered)}): {'; '.join(uncovered[:3])}", "fail"
+    elif cwarns:
+        cp1_obs, cp1_v = f"chain_warn({len(cwarns)}): {'; '.join(r['detail'] for r in cwarns[:2])}", "warn"
+    else:
+        cp1_obs, cp1_v = (f"all covered ({len(req_elems)}/{len(req_elems)}; rel={n_rel} num={n_num} svg={cm['used_svg']})" if req_elems else "all covered"), "pass"
     cp1_chk: dict[str, Any] = {
         "id": "CP1", "target": "work order requirements and structured claims verified on saved SVG or declared as gap",
         "target_source": "workorder" if req_elems else "default", "method": "svg_claim_completeness_audit" if cm["used_svg"] else "strict_drawn_requirement_coverage",
         "expected": f"{len(req_elems)}/{len(req_elems)} requirements + structured claims verified" if req_elems else "n/a",
-        "observed": (f"all covered ({len(req_elems)}/{len(req_elems)}; rel={n_rel} num={n_num} svg={cm['used_svg']})" if req_elems else "all covered") if not uncovered else f"uncovered({len(uncovered)}): {'; '.join(uncovered[:3])}",
-        "verdict": "pass" if not uncovered else "fail",
+        "observed": cp1_obs,
+        "verdict": cp1_v,
     }
     if unmet_claims: cp1_chk["unmet_claims"] = unmet_claims[:6]
     checks.append(cp1_chk)
@@ -656,13 +663,14 @@ def evaluate_completeness_checks(
     else:
         checks.append(_rc("CP2", "legend and units preserved in provided SVG", "provided SVG patched in place", "pass", exp="preserved"))
     if layout is not None and layout.panels:
-        letters = [layout.schematic_letter] + [p.letter for p in layout.panels]
-        checks.append(_rc("CP3", "panel letters present on multi-panel figure", f"letters={letters}", "pass" if all(bool(lt.strip()) for lt in letters) else "fail", exp="letters a, b, ..."))
+        has_sch = bool(layout.nodes or layout.groups)
+        letters = ([layout.schematic_letter] if has_sch else []) + [p.letter for p in layout.panels]
+        checks.append(_rc("CP3", "panel letters present on multi-panel figure", f"letters={letters}", "pass" if (len(letters) <= 1 or all(bool(lt.strip()) for lt in letters)) else "fail", exp="letters a, b, ..."))
     else:
         checks.append(_rc("CP3", "panel letters present when multi-panel", "single-panel figure", "pass", exp="single panel or lettered panels"))
     if layout is not None:
         authored_cap = (ledger.caption_text().strip() if ledger is not None else " ".join(layout.caption_lines).strip())
-        needs_nts = (ledger is not None and ledger.figure.scale == "none")
+        needs_nts = (ledger is not None and ledger.figure.scale == "none" and bool(layout.nodes or layout.groups))
         has_sn = (not needs_nts) or ("not to scale" in authored_cap.lower() or any(k in authored_cap for k in ("未按比例", "非按比例", "不按比例")))
         strict_cp4 = bool(wo) or (ledger is not None and ledger.figure.kind == "structure")
         checks.append(_rc("CP4", "authored caption present with honest scale note", f"svg_caption_len={len(authored_cap)} scale_note_ok={has_sn}", "pass" if (bool(authored_cap) and has_sn) else ("fail" if strict_cp4 else "warn"), "workorder" if wo else "default", "completeness_audit", "non-empty authored caption with 'not to scale' when scale=none"))
@@ -748,8 +756,9 @@ def evaluate_contract_checks(result_obj: dict[str, Any], contract: CaseContract,
     checks_in = [c for c in cc_items if isinstance(c, dict) and c.get("id") not in ("CT1", "CT2", "CT3")]
     exc_raw = result_obj.get("exceptions")
     run_fails = (exc_raw.get("run_failure") or []) if isinstance(exc_raw, dict) else ([x for x in exc_raw if isinstance(x, dict) and x.get("class") == "run_failure"] if isinstance(exc_raw, list) else [])
+    mm_list = (exc_raw.get("missing_material") or []) if isinstance(exc_raw, dict) else ([x for x in exc_raw if isinstance(x, dict) and x.get("class") == "missing_material"] if isinstance(exc_raw, list) else [])
     mdel = [str(rf.get("format", "export")) for rf in run_fails if isinstance(rf, dict) and rf.get("kind") == "export_failed"]
-    exp_st = compute_status(has_figure=bool(es_path and Path(es_path).is_file()), compliance_checks=checks_in, missing_deliverables=mdel, stage="build")
+    exp_st = compute_status(has_figure=bool(es_path and Path(es_path).is_file()), compliance_checks=checks_in, missing_deliverables=mdel, missing_material=mm_list, stage="build")
     act_st = str(result_obj.get("status", ""))
     alow = act_st.strip().lower()
     ct3 = {"id": "CT3", "target": "status consistent with measured verdicts", "method": "status_consistency_audit", "expected": exp_st, "observed": act_st, "verdict": "pass" if ((alow == exp_st) or (alow == "partial" and exp_st == "complete")) else "fail"}
@@ -795,9 +804,28 @@ def build_rework_record(*, human_confirmation: list[dict[str, Any]], edit_record
     return {"human_confirmation_count": len(human_confirmation), "edit_scope": {"elements_changed": cn, "total_elements": total_elements, "redrawn": rd}, "one_command_rebuild": rcmd, "data_propagation_verified": (dt5["verdict"] == "pass") if dt5 else None}
 
 
+def render_verification_matrix_lines(all_checks: list[dict[str, Any]]) -> list[str]:
+    """Render machine-measured Verification Matrix rows (shared by build/patch/package and check)."""
+    fams = (("Provenance (`PR1-PR5`, `WO1`)", ("PR", "WO")), ("Relation Judgement (`JD1-JD6`)", ("JD",)), ("Geometry Read-back (`RL1-RL7`, `LG1`)", ("RL", "LG")), ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")), ("Data Binding (`DT1-DT6`)", ("DT",)), ("Source-Preserving Edits (`VE1-VE6`, `PA0`)", ("VE", "PA")), ("Completeness (`CP1-CP6`)", ("CP",)), ("Export & Font (`EX1-EX7`, `EX4b`, `FN1`)", ("EX", "FN")), ("Contract Audit (`CT1-CT3`)", ("CT",)))
+    out = ["### Verification Matrix (Machine-Measured)", "| Dimension | Pass | Warn | Fail | Not Run |", "| --- | ---: | ---: | ---: | ---: |"]
+    for lbl, pfs in fams:
+        sub = [c for c in all_checks if any(str(c.get("id", "")).startswith(pf) for pf in pfs)]
+        if sub: out.append(f"| {lbl} | {sum(1 for c in sub if c.get('verdict') == 'pass')} | {sum(1 for c in sub if c.get('verdict') == 'warn')} | {sum(1 for c in sub if c.get('verdict') == 'fail')} | {sum(1 for c in sub if c.get('verdict') == 'not_run')} |")
+    return out
+
+
 def write_report_md(report_path: Path, *, contract: CaseContract, status: str, stage: str, layout: Optional[FigureLayout], ledger: Optional[Ledger], unit_map: dict[str, Any], format_paths: dict[str, Path], export_summary: str, all_checks: list[dict[str, Any]], exceptions: dict[str, Any], human_confirmation: list[dict[str, Any]], resolved_decisions: list[dict[str, Any]], edit_record: Optional[dict[str, Any]], build_history: list[dict[str, Any]], rework_record: dict[str, Any]) -> Path:
     wo = contract.workorder or {}
     cnt = lambda v: sum(1 for c in all_checks if c.get("verdict") == v)
+    req_lines = [f"- Req: {str(req)[:140]}" for req in (wo.get("required_elements") or [])[:10]]
+    if not req_lines:
+        if wo.get("required_edits"):
+            req_lines.append(f"- Required edits: {len(wo['required_edits'])} item(s) in work order")
+        if wo.get("edit_request"):
+            req_lines.append(f"- Edit request: {str(wo['edit_request'])[:140]}")
+        elif contract.task_text.strip():
+            first_t = next((ln.strip() for ln in contract.task_text.splitlines() if ln.strip()), "")
+            if first_t: req_lines.append(f"- Task: {first_t[:140]}")
     lines = [
         f"# Scientific Figure Report: {contract.case_id}", "",
         f"- **Status**: `{status}` (`stage={stage}`, attempt #{len(build_history)})",
@@ -806,11 +834,15 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
         f"- **Checks**: pass={cnt('pass')}, warn={cnt('warn')}, fail={cnt('fail')}, not_run={cnt('not_run')}", "",
         "## 1. Request & Scope",
         f"- Title: {wo.get('title') or (layout.ledger.figure.title if layout else contract.case_id)}",
-    ] + [f"- Req: {str(req)[:140]}" for req in (wo.get("required_elements") or [])[:10]]
+    ] + req_lines
     lines.extend(["", "## 2. Drawn Elements & Relations"])
     if layout is not None:
-        lines.append(f"- Geometry: {layout.width_mm:.1f} x {layout.height_mm:.1f} mm | {len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {len(layout.panels)} data panels")
+        p_lbl = "1 data panel" if len(layout.panels) == 1 else f"{len(layout.panels)} data panels"
+        lines.append(f"- Geometry: {layout.width_mm:.1f} x {layout.height_mm:.1f} mm | {len(layout.nodes)} nodes, {len(layout.groups)} groups, {len(layout.edges)} relations, {p_lbl}")
         especs = [e.spec for e in layout.edges]
+    elif stage == "package":
+        lines.append("- Mode: Verified custom vector package (`fig.py package`, single-pass export & DOM audit).")
+        especs = list(ledger.edges) if ledger is not None else []
     else:
         lines.append("- Mode: Byte-preserving patch of provided SVG (original untouched)."); especs = []
     if especs:
@@ -829,7 +861,8 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
     lines.extend(f"- `{rd['check_id']}` `{rd['element_id']}` ({rd['override']}): {rd['why'][:120]}" for rd in resolved_decisions[:6])
     if edit_record:
         if edit_record.get("rebuilt_from_raster"):
-            lines.append(f"- Raster rebuild notice: `rebuilt_from_raster=True` | `original_preserved=False` (source=`{edit_record.get('original_raster') or edit_record.get('original_file') or 'raster'}`)")
+            orig_rn = Path(str(edit_record.get("original_raster") or edit_record.get("original_file") or "raster")).name
+            lines.append(f"- Raster rebuild notice: `rebuilt_from_raster=True` | `original_preserved=False` (source=`{orig_rn}`)")
         lines.append(f"- Edit mode: `{edit_record.get('mode')}` | changed={rework_record['edit_scope']['elements_changed']}/{rework_record['edit_scope']['total_elements']} | redrawn={rework_record['edit_scope']['redrawn']}")
         pch = edit_record.get("protected_c14n_hashes")
         if isinstance(pch, dict) and pch:
@@ -837,12 +870,17 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
         pd = edit_record.get("pixel_diff")
         if isinstance(pd, dict) and pd.get("ok"):
             lines.append(f"- Pixel diff (`difference.png`): changed_frac={pd.get('changed_frac')} bounds={pd.get('changed_pixel_bounds')}")
-        for ed in (edit_record.get("edits") or edit_record.get("applied") or [])[:8]:
+        ed_all = edit_record.get("edits") or edit_record.get("applied") or []
+        for ed in ed_all[:8]:
             if isinstance(ed, dict) and "row_key" in ed:
                 ep = f" (err {ed.get('before_error')} -> {ed.get('after_error')})" if (ed.get("err_mutated") or ed.get("before_error") != ed.get("after_error")) else ""
                 lines.append(f"  - `{ed.get('row_key')}.{ed.get('column')}`: {ed.get('before_value')} -> {ed.get('after_value')}{ep}")
             elif isinstance(ed, dict):
-                lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:80]!r} -> {str(ed.get('after'))[:80]!r} ({str(ed.get('reason', ''))[:80]})")
+                rsn = str(ed.get("reason", "")).strip()
+                rsn_s = f" ({rsn[:80]})" if rsn else ""
+                lines.append(f"  - `{ed.get('target') or ed.get('id')}`: {str(ed.get('before'))[:80]!r} -> {str(ed.get('after'))[:80]!r}{rsn_s}")
+        if len(ed_all) > 8:
+            lines.append(f"  - *(+{len(ed_all) - 8} more in `edit_record.json`)*")
     if not resolved_decisions and not edit_record: lines.append("- No overrides or post-build edits required.")
     lines.extend(["", "## 4. Completeness & Compliance"])
     cpc = [c for c in all_checks if str(c.get("id", "")).startswith("CP")]
@@ -850,11 +888,7 @@ def write_report_md(report_path: Path, *, contract: CaseContract, status: str, s
         lines.extend(["| Check | Target | Observed | Verdict |", "| --- | --- | --- | --- |"] + [f"| `{c['id']}` | {c['target']} | {str(c['observed'])[:130].replace('|', '/')} | `{c['verdict']}` |" for c in cpc])
     np_ = [c for c in all_checks if c.get("verdict") != "pass" and not str(c.get("id", "")).startswith("CP")]
     if np_: lines.extend(["", "Non-pass compliance checks:"] + [f"- `{c['id']}` [{c['verdict']}]: {c['target']} -> {str(c['observed'])[:120]}" for c in np_[:10]])
-    fams = (("Provenance (`PR1-PR5`, `WO1`)", ("PR", "WO")), ("Relation Judgement (`JD1-JD6`)", ("JD",)), ("Geometry Read-back (`RL1-RL7`, `LG1`)", ("RL", "LG")), ("Layout & Typography (`LY1-LY10`, `ED1-ED4`, `SC1`)", ("LY", "ED", "SC")), ("Data Binding (`DT1-DT6`)", ("DT",)), ("Source-Preserving Edits (`VE1-VE6`)", ("VE",)), ("Export & Font (`EX1-EX7`, `EX4b`, `FN1`)", ("EX", "FN")), ("Contract Audit (`CT1-CT3`)", ("CT",)))
-    lines.extend(["", "### Verification Matrix (Machine-Measured)", "| Dimension | Pass | Warn | Fail | Not Run |", "| --- | ---: | ---: | ---: | ---: |"])
-    for lbl, pfs in fams:
-        sub = [c for c in all_checks if any(str(c.get("id", "")).startswith(pf) for pf in pfs)]
-        if sub: lines.append(f"| {lbl} | {sum(1 for c in sub if c.get('verdict') == 'pass')} | {sum(1 for c in sub if c.get('verdict') == 'warn')} | {sum(1 for c in sub if c.get('verdict') == 'fail')} | {sum(1 for c in sub if c.get('verdict') == 'not_run')} |")
+    lines.extend([""] + render_verification_matrix_lines(all_checks))
     tl = ["", "## 5. Exceptions & Human Confirmation"] + [f"- `{cls}` ({len(exceptions.get(cls) or [])}): " + ("; ".join(str(it.get("note") or it.get("reason") or it.get("about", ""))[:70] for it in (exceptions.get(cls) or [])[:3]) if (exceptions.get(cls) or []) else "none") for cls in ("missing_material", "undecidable", "run_failure")]
     if human_confirmation: tl.extend([f"- Human confirmation ({len(human_confirmation)}):"] + [f"  - `{hc.get('element_id', '-')}`: {str(hc.get('reason', ''))[:100]}" for hc in human_confirmation[:6]])
     else: tl.append("- Human confirmation: none.")

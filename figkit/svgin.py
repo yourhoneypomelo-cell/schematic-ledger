@@ -140,14 +140,25 @@ def _resolve_el_style(el: ET.Element, css_classes: dict[str, dict[str, str]]) ->
 _INLINE_STYLE_ATTRS = {"dx", "font-weight", "font-style", "font-size", "fill", "class", "style", "letter-spacing", "text-decoration"}
 
 
-def _tspan_line_kind(el: ET.Element) -> str:
+def _tspan_line_kind(el: ET.Element, prev_y: Optional[float] = None, font_sz: float = 10.0) -> tuple[str, Optional[float]]:
     """Classify `<tspan>` as `'line'` (explicit new line), `'script'` (inline sub/sup), `'inline'` (inline span), or `'bare'`."""
     l_attrs = {ak.split("}", 1)[-1].lower(): av for ak, av in el.attrib.items()}
-    if "x" in l_attrs or "y" in l_attrs or l_attrs.get("role", "").lower() == "line":
-        return "line"
+    cur_y = _parse_float(l_attrs["y"]) if "y" in l_attrs else None
+    if l_attrs.get("role", "").lower() == "line":
+        return "line", cur_y if cur_y is not None else prev_y
+    if "y" in l_attrs and cur_y is not None:
+        # P1-1: Illustrator/PDF-to-SVG kerning runs share identical y; only treat as new line when y advances!
+        if prev_y is not None and abs(cur_y - prev_y) <= max(1.0, 0.35 * font_sz):
+            return "inline", cur_y
+        return "line", cur_y
+    if "x" in l_attrs:
+        # x-only <tspan> with no y/dy inside same baseline is kerning if prev_y exists and no role=line
+        if prev_y is not None and "dy" not in l_attrs:
+            return "inline", prev_y
+        return "line", prev_y
     st = _parse_style(el.attrib.get("style", ""))
     if "baseline-shift" in st or "baseline-shift" in l_attrs:
-        return "script"
+        return "script", prev_y
     dy_raw = (l_attrs.get("dy") or "").strip()
     if dy_raw:
         m = re.match(r"^([-+]?[0-9]*\.?[0-9]+)(em|ex|px|pt|%)?$", dy_raw, flags=re.I)
@@ -155,23 +166,26 @@ def _tspan_line_kind(el: ET.Element) -> str:
             v = abs(float(m.group(1)))
             u = (m.group(2) or "").lower()
             is_small = (v < 0.75) if u in ("em", "ex") else ((v < 75.0) if u == "%" else (v < 5.0))
-            return "script" if is_small else "line"
+            return ("script" if is_small else "line"), prev_y
     if any(k in _INLINE_STYLE_ATTRS for k in l_attrs):
-        return "inline"
-    return "bare"
+        return "inline", prev_y
+    return "bare", prev_y
 
 
 _NON_TEXT_CHILD_TAGS = {"title", "desc", "metadata", "script", "style"}
 
 
 def extract_svg_element_text(el: ET.Element) -> str:
-    """Extract visible text inserting spaces between multiline `<tspan>` siblings while preserving inline sub/sup/styled spans."""
+    """Extract visible text inserting spaces between multiline `<tspan>` siblings while preserving inline kerning & sub/sup."""
     parts: list[str] = []
+    fs_base = _parse_float(_parse_style(el.attrib.get("style", "")).get("font-size") or el.attrib.get("font-size"), 10.0)
+    init_y = _parse_float(el.attrib["y"]) if "y" in el.attrib else None
 
-    def _walk(node: ET.Element) -> None:
+    def _walk(node: ET.Element, py_ref: Optional[float]) -> Optional[float]:
         if node.text:
             parts.append(node.text)
         prev_kind = ""
+        cur_py = py_ref
         for ch in list(node):
             ctag = _ltag(ch.tag)
             if ctag.lower() in _NON_TEXT_CHILD_TAGS:
@@ -181,7 +195,7 @@ def extract_svg_element_text(el: ET.Element) -> str:
                         prev_kind = "text"
                 continue
             if ctag == "tspan":
-                cur_kind = _tspan_line_kind(ch)
+                cur_kind, nxt_py = _tspan_line_kind(ch, prev_y=cur_py, font_sz=fs_base)
                 prev_txt = "".join(parts)
                 has_prev_txt = bool(prev_txt.strip())
                 prev_ends_hyphen_or_ws = bool(prev_txt) and (prev_txt[-1].isspace() or prev_txt[-1] in "-/([")
@@ -193,17 +207,18 @@ def extract_svg_element_text(el: ET.Element) -> str:
                         need_space = True
                 if need_space:
                     parts.append(" ")
-                _walk(ch)
+                cur_py = _walk(ch, nxt_py)
                 prev_kind = cur_kind
             else:
-                _walk(ch)
+                cur_py = _walk(ch, cur_py)
                 prev_kind = ""
             if ch.tail:
                 parts.append(ch.tail)
                 if ch.tail.strip():
                     prev_kind = "text"
+        return cur_py
 
-    _walk(el)
+    _walk(el, init_y)
     return " ".join("".join(parts).split())
 
 
@@ -356,6 +371,20 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
             continue
         if _in_defs(el):
             continue
+        # P2-1: Skip inactive <switch> branches (e.g. non-English Wikimedia translations)
+        cur_sw = el
+        in_inactive_sw = False
+        while cur_sw is not None:
+            p_sw = parent_map.get(cur_sw)
+            if p_sw is not None and _ltag(p_sw.tag) == "switch":
+                kids_sw = [c for c in list(p_sw) if _ltag(c.tag) not in _DEFS_CONTAINERS]
+                act_sw = next((c for c in kids_sw if not c.attrib.get("requiredExtensions") and (not c.attrib.get("systemLanguage", "").strip() or any(t.strip().lower().split("-")[0] == "en" for t in c.attrib.get("systemLanguage", "").split(",")))), kids_sw[0] if kids_sw else None)
+                if act_sw is not None and cur_sw is not act_sw:
+                    in_inactive_sw = True
+                    break
+            cur_sw = p_sw
+        if in_inactive_sw:
+            continue
 
         resolved = _resolve_el_style(el, css_classes)
 
@@ -376,9 +405,31 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                         x = _parse_float(ts.attrib.get("x"), x)
                         y = _parse_float(ts.attrib.get("y"), y)
                         break
+            # P1-1: Apply ancestor matrix()/translate() transforms so positioned <text> doesn't report @(0, 0)
+            tx_acc, ty_acc = x, y
+            cur_tf: Optional[ET.Element] = el
+            tchain: list[str] = []
+            while cur_tf is not None:
+                tfs = cur_tf.attrib.get("transform", "")
+                if tfs: tchain.append(tfs)
+                cur_tf = parent_map.get(cur_tf)
+            for tfs in tchain:
+                for tk, tbd in reversed(re.findall(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)", tfs, re.I)):
+                    vs = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", tbd)]
+                    tkl = tk.lower()
+                    if tkl == "matrix" and len(vs) >= 6:
+                        tx_acc, ty_acc = vs[0]*tx_acc + vs[2]*ty_acc + vs[4], vs[1]*tx_acc + vs[3]*ty_acc + vs[5]
+                    elif tkl == "translate" and vs:
+                        tx_acc, ty_acc = tx_acc + vs[0], ty_acc + (vs[1] if len(vs) > 1 else 0.0)
+                    elif tkl == "scale" and vs:
+                        tx_acc, ty_acc = tx_acc * vs[0], ty_acc * (vs[1] if len(vs) > 1 else vs[0])
+                    elif tkl == "rotate" and vs:
+                        rad = math.radians(vs[0]); cx_r, cy_r = (vs[1], vs[2]) if len(vs) >= 3 else (0.0, 0.0)
+                        dx_r, dy_r = tx_acc - cx_r, ty_acc - cy_r
+                        tx_acc, ty_acc = cx_r + dx_r*math.cos(rad) - dy_r*math.sin(rad), cy_r + dx_r*math.sin(rad) + dy_r*math.cos(rad)
             fill = resolved.get("fill", "")
             texts.append({
-                "id": eid, "text": txt, "x": round(x, 2), "y": round(y, 2),
+                "id": eid, "text": txt, "x": round(tx_acc, 2), "y": round(ty_acc, 2),
                 "fill": fill, "group": _parent_group_id(el),
             })
         elif tag == "image":
@@ -478,12 +529,13 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
                 sh_rec["data-value"] = el.attrib["data-value"]
             shapes.append(sh_rec)
 
+    n_paths = sum(1 for el in root.iter() if _ltag(el.tag) == "path" and not _in_defs(el))
     return {
         "file": str(svg_path),
         "width": root.attrib.get("width", ""),
         "height": root.attrib.get("height", ""),
         "viewBox": root.attrib.get("viewBox", ""),
-        "is_raster_only": len(images) > 0 and len(texts) == 0,
+        "is_raster_only": (len(images) > 0 and len(texts) == 0),
         "counts": {
             "ids": len(all_ids),
             "texts": len(texts),
@@ -492,6 +544,8 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
             "shapes": len(shapes),
             "markers": len(markers),
             "images": len(images),
+            "paths": n_paths,
+            "outlined_text": bool(len(texts) == 0 and len(images) == 0 and n_paths > 10),
         },
         "groups": groups,
         "texts": texts,
@@ -512,6 +566,14 @@ def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
         m_ids = ", ".join(m["id"] for m in markers[:12])
         more = f", ... (+{len(markers) - 12})" if len(markers) > 12 else ""
         lines.append(f"Markers ({len(markers)}): {m_ids}{more}")
+    css_c: dict[str, dict[str, str]] = {}
+    if Path(inv["file"]).is_file():
+        try: css_c = parse_svg_css_classes(ET.parse(Path(inv["file"])).getroot())
+        except Exception: css_c = {}
+    if css_c:
+        c_s = ", ".join(f".{k}" for k in list(css_c.keys())[:10])
+        more = f", ... (+{len(css_c) - 10})" if len(css_c) > 10 else ""
+        lines.append(f"CSS classes ({len(css_c)}): {c_s}{more}")
     groups = inv.get("groups") or []
     if groups:
         g_ids = ", ".join(g["id"] for g in groups[:10])
@@ -631,8 +693,8 @@ def _infer_head_from_rel_group(rel_g: ET.Element) -> str:
         fill = (polygons[0].attrib.get("fill") or "").upper()
         if fill in ("#FFFFFF", "WHITE", "NONE"):
             return "..>"
-        # Distinguish conversion (=>, blue #1D4ED8 / #2563EB) vs activation (->, teal/green #0F766E)
-        if path_stroke in ("#1D4ED8", "#2563EB"):
+        # Distinguish conversion (=>, steel/blue) vs activation (->, teal/green)
+        if path_stroke in ("#1D4ED8", "#2563EB", "#265999"):
             return "=>"
         return "->"
     return "unknown"

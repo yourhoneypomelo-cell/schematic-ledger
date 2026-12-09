@@ -933,12 +933,13 @@ def build_compliance_checks(
         })
         miss_ink = png_info.get("missing_ink_ids") or []
         ex2_ok = (not png_info.get("blank")) and (len(miss_ink) == 0)
+        n_inked = len(png_info.get("label_ink") or {})
+        box_note = f"{n_inked} label box(es) inked" if (layout is not None or n_inked > 0) else "label boxes n/a (patch/custom mode)"
         checks.append({
             "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
             "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
             "observed": (
-                f"non-blank ({png_info.get('total_ink_samples', 0)} ink samples), "
-                f"{len(png_info.get('label_ink') or {})} label box(es) inked"
+                f"non-blank ({png_info.get('total_ink_samples', 0)} ink samples), {box_note}"
                 if ex2_ok
                 else ("blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}")
             ),
@@ -1008,11 +1009,16 @@ def build_compliance_checks(
                 "verdict": "pass" if mg == 0 else "warn",
             })
         ex5_ok = pdf_info.get("text_length", 0) > 0
+        lhits = pdf_info.get("label_hits") or {}
+        n_lh_tot = len(lhits)
+        n_lh_ok = sum(1 for v in lhits.values() if v)
+        lh_low = bool(ex5_ok and n_lh_tot >= 4 and (n_lh_ok / n_lh_tot) < 0.70)
+        lh_note = f", {n_lh_ok}/{n_lh_tot} labels found" if n_lh_tot else ""
         checks.append({
             "id": "EX5", "target": "PDF has selectable text layer", "target_source": target_source,
             "method": f"pdf_text_extract({pdf_info.get('inspector')})", "expected": "selectable text > 0 chars",
-            "observed": f"{pdf_info.get('text_length', 0)} chars extracted{' (degraded)' if pdf_degraded else ''}",
-            "verdict": ("warn" if pdf_degraded else "pass") if ex5_ok else "fail",
+            "observed": f"{pdf_info.get('text_length', 0)} chars extracted{lh_note}{' (degraded)' if pdf_degraded else ''}",
+            "verdict": ("warn" if (pdf_degraded or lh_low) else "pass") if ex5_ok else "fail",
         })
     else:
         for cid, tgt in (

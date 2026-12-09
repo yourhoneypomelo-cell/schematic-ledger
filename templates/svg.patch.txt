@@ -1,6 +1,9 @@
 # Starter template: Byte-Preserving Patch Operations for a Provided SVG
-# First run `python /skills/weekly-skill/fig.py svg <provided.svg>` to inspect exact element IDs and text.
-# Operations: protect, set, style, attr, move, add, remove. Always cite workorder/source IDs after @.
+# First run `python /skills/weekly-skill/fig.py svg <provided.svg>` to inspect exact element IDs, CSS classes, and text.
+# Ops: protect, set, style, style-rule, attr, move [reattach=true], swap-marker [sync-color=true], rebar, add, add-box, add-arrow, remove. Always cite @.
 protect id_keep_1 id_keep_2 @W:/protected_ids
 set     text_id_1 old="Exact Current Text" new="Updated Label" reason="Source justification" @W:/required_edits/0
-style   text_id_2 prop=fill value="#B91C1C" reason="Highlight target pathway" @W:/required_edits/1
+style   text_id_2 fill=#B91C1C reason="Highlight target pathway" @W:/required_edits/1
+# style-rule .cls-1 fill=#2563EB @W:/required_edits/2
+# add-box new_box text="New Node" x=40 y=40 w=96 h=34 shape=pill @W:/required_edits/3
+# add-arrow new_arr from=box_1 to=new_box op=-> @W:/required_edits/3

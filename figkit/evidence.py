@@ -86,6 +86,9 @@ _BENIGN_CJK_WORDS: frozenset[str] = frozenset({
     "清除", "损伤", "保护", "介导", "参与", "相关", "依赖", "主要", "核心", "关键", "潜在",
     "可能", "显著", "直接", "间接", "示意图", "总览", "概览", "图示",
     "分组", "对照", "处理", "通过", "驱动", "导致", "引起", "触发",
+    "过滤", "筛选", "剔除", "标签", "迁移", "插补", "降维", "聚类", "特征", "对齐", "整合",
+    "映射", "编码", "解码", "训练", "推理", "分类", "回归", "头基", "尾链", "试剂", "通道",
+    "权重", "排序", "融合", "重建", "拼接", "聚合",
 })
 _BENIGN_CJK_CONNECTORS: frozenset[str] = frozenset({"与", "及", "和", "或", "的", "由", "被", "对", "至"})
 _ALL_CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
@@ -904,6 +907,21 @@ def _detect_negation_near_verb(sentence_norm: str, verb_norm: str, lexicon: dict
     return None
 
 
+_EPISTEMIC_INFER_RE = re.compile(
+    r"(?:(?<![a-z])(?:we|authors?|this|these|results?|data|findings?|thus|hence|therefore|could|can|may|might)\s+(?:also\s+)?infer(?:s|red|ring)?(?![a-z])(?!\s+(?:the\s+|a\s+|an\s+)?(?:cell|cluster|trajector|network|grn|copy|cnv|expression|state|pseudotime|embedding|latent|model|parameter|branch|lineage|differentiation|subpopulation|score|count|matrix|feature|regulon))"
+    r"|(?<![a-z])infer(?:s|red|ring)?\s+(?:that|to)(?![a-z])"
+    r"|(?<![a-z])(?:is|are|was|were|be|been)\s+inferred(?![a-z])"
+    r"|(?<![a-z])inferred\s+(?:from|mechanism|pathway|relation|interaction|edge)(?![a-z])"
+    r"|\(\s*inferred\s*\))",
+    re.I,
+)
+_SINK_TARGET_RE = re.compile(
+    r"(?:degrad|proteasom|ubiquitin|lysosom|clear|apoptos|death|sink|product|output|catabol|eliminat|降解|清除|凋亡|产物)",
+    re.I,
+)
+_SINK_VERB_RE = re.compile(r"(?:degrad|clear|eliminat|catabol|ubiquitin|proteasom|lysosom|apoptos|降解|清除|凋亡)", re.I)
+
+
 def _detect_hedge(sentence_norm: str, lexicon: dict[str, Any], verb_norm: str = "") -> Optional[str]:
     """Detect epistemic hedge cues near the trigger verb (75-char window when verb located)."""
     pos = sentence_norm.find(_stem_root(verb_norm)) if verb_norm else -1
@@ -911,6 +929,10 @@ def _detect_hedge(sentence_norm: str, lexicon: dict[str, Any], verb_norm: str = 
     for cue in lexicon.get("hedge_cues", []):
         cn = normalize_text(cue)
         if not cn:
+            continue
+        if cn in ("infer", "inferred", "inferring"):
+            if _EPISTEMIC_INFER_RE.search(window):
+                return cue.strip()
             continue
         if cn.isascii():
             if re.search(rf"(?<!\w){re.escape(cn)}", window):
@@ -1419,7 +1441,9 @@ def audit_ledger_evidence(
                         elif "binding" in pols and "positive" not in pols and "negative" not in pols and "conversion" not in pols:
                             expected_op = "--"
                     elif e.op == "=>":
-                        if "negative" in pols and "conversion" not in pols and "positive" not in pols:
+                        dst_n = nmap.get(e.dst)
+                        dst_txt = f"{e.dst} {dst_n.label if dst_n else ''}"
+                        if "negative" in pols and "conversion" not in pols and "positive" not in pols and not (_SINK_TARGET_RE.search(dst_txt) and _SINK_VERB_RE.search(verb_l)):
                             expected_op = "-|"
                     elif e.op == "--":
                         if "binding" not in pols and "positive" in pols and "negative" not in pols:
@@ -1563,7 +1587,10 @@ def audit_ledger_evidence(
                         "rais", "increas", "elevat", "enhanc", "promot", "aggravat", "induc",
                         "reduc", "decreas", "suppress", "inhibit", "abolish", "lower", "block", "restrain",
                         "level", "express", "activit", "product", "format", "metast",
+                        "accumul", "stabiliz", "degrad", "protect", "surviv", "death", "apoptos",
+                        "proliferat", "tumor", "stem", "migrat", "invas", "ubiq", "rescu", "restor",
                         "升高", "提高", "增加", "增强", "降低", "减少", "抑制", "表达", "活性",
+                        "稳定", "积累", "降解", "增殖", "凋亡", "保护", "恢复",
                     )
                 )
             )

@@ -96,6 +96,7 @@ class PlacedNode:
     rx: float
     is_slab: bool = False
     show_accent_bar: bool = False
+    title_line_count: int = 1
 
 
 @dataclass
@@ -138,12 +139,13 @@ class PlacedPanel:
 
 @dataclass
 class LegendItem:
-    kind: str  # "edge" or "note"
+    kind: str  # "edge", "note", "swatch", or "swatch_title"
     op: str
     label: str
     stroke: str
     dash: str
     rect: Rect
+    fill: str = ""
 
 
 @dataclass
@@ -158,6 +160,7 @@ class LayoutMetrics:
     squished_arrowheads: int = 0
     orphan_nodes: int = 0
     orphan_node_ids: list[str] = field(default_factory=list)
+    grouped_orphan_ids: list[str] = field(default_factory=list)
     edge_crossings: int = 0
     bounds_violations: int = 0
     min_font_pt: float = 0.0
@@ -175,6 +178,7 @@ class LayoutMetrics:
             "squished_arrowheads": self.squished_arrowheads,
             "orphan_nodes": self.orphan_nodes,
             "orphan_node_ids": list(self.orphan_node_ids),
+            "grouped_orphan_ids": list(self.grouped_orphan_ids),
             "edge_crossings": self.edge_crossings,
             "bounds_violations": self.bounds_violations,
             "min_font_pt": round(self.min_font_pt, 2),
@@ -211,9 +215,14 @@ class FigureLayout:
     scale_true_ratio: float = 0.0
     scale_drawn_ratio: float = 0.0
     scale_distortion: float = 1.0
+    legend_font_size: float = 7.2
+    fill_legend_attached: bool = False
 
     def node_positions(self) -> dict[str, tuple[float, float, float, float]]:
         return {n.spec.id: (n.rect.x, n.rect.y, n.rect.w, n.rect.h) for n in self.nodes}
+
+    def node_line_specs(self) -> dict[str, tuple[str, list[str], float, float, float, int]]:
+        return {n.spec.id: (n.spec.label, list(n.lines), n.font_size, n.detail_font_size, n.line_height, n.title_line_count) for n in self.nodes}
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +306,37 @@ def _wrap_segment(text: str, font_size: float, max_w: float, bold: bool = False,
         cur = chunk
     if cur:
         lines.append(cur)
+    # Avoid stranding a trailing connector token ('&', '/', '=') at line end when moving it fits
+    for i in range(len(lines) - 1):
+        ps = lines[i].rsplit(" ", 1)
+        if len(ps) == 2 and ps[1] in ("&", "/", "=", "+", "and", "or"):
+            cand_n = f"{ps[1]} {lines[i + 1]}"
+            if measure_text_pt(cand_n, font_size, bold=bold) <= max_w:
+                lines[i], lines[i + 1] = ps[0], cand_n
     return lines
+
+
+def wrap_node_label_meta(label: str, title_font: float, detail_font: float, max_w: float) -> tuple[list[str], int]:
+    """Wrap node label cleanly, returning (lines, title_line_count) so wrapped plain titles stay uniformly bold."""
+    if "\n" in label:
+        raw_parts = [p for p in (" ".join(s.split()) for s in label.splitlines()) if p]
+        if raw_parts:
+            out_lns, tlc = [], 0
+            for idx_p, seg in enumerate(raw_parts):
+                pl = _wrap_segment(seg, title_font if idx_p == 0 else detail_font, max_w, bold=(idx_p == 0), allow_midword=False)
+                if idx_p == 0: tlc = len(pl)
+                out_lns.extend(pl)
+            return (out_lns or raw_parts), max(1, tlc)
+    clean = " ".join(label.split())
+    if not clean: return [""], 1
+    if measure_text_pt(clean, title_font, bold=True) <= max_w: return [clean], 1
+    pi = clean.find(" (")
+    if pi > 1 and clean.endswith(")"):
+        hl = _wrap_segment(clean[:pi].strip(), title_font, max_w, bold=True, allow_midword=False)
+        tl = _wrap_segment(clean[pi + 1:].strip(), detail_font, max_w, bold=False, allow_midword=False)
+        if hl and tl: return hl + tl, len(hl)
+    res = _wrap_segment(clean, title_font, max_w, bold=True, allow_midword=False) or [clean]
+    return res, len(res)
 
 
 def wrap_node_label(
@@ -306,34 +345,7 @@ def wrap_node_label(
     detail_font: float,
     max_w: float,
 ) -> list[str]:
-    """Wrap a node label cleanly, honoring explicit line breaks and preferring a split before parenthetical details."""
-    if "\n" in label:
-        raw_parts = [" ".join(seg.split()) for seg in label.splitlines()]
-        raw_parts = [p for p in raw_parts if p]
-        if raw_parts:
-            out_lns: list[str] = []
-            for idx_p, seg in enumerate(raw_parts):
-                f_use = title_font if idx_p == 0 else detail_font
-                out_lns.extend(_wrap_segment(seg, f_use, max_w, bold=(idx_p == 0)))
-            return out_lns or raw_parts
-    clean = " ".join(label.split())
-    if not clean:
-        return [""]
-    if measure_text_pt(clean, title_font, bold=True) <= max_w:
-        return [clean]
-
-    # Prefer breaking cleanly before '(' when both parts are meaningful
-    paren_idx = clean.find(" (")
-    if paren_idx > 1 and clean.endswith(")"):
-        head = clean[:paren_idx].strip()
-        tail = clean[paren_idx + 1:].strip()
-        head_lines = _wrap_segment(head, title_font, max_w, bold=True)
-        tail_lines = _wrap_segment(tail, detail_font, max_w, bold=False)
-        if head_lines and tail_lines:
-            return head_lines + tail_lines
-
-    all_lines = _wrap_segment(clean, title_font, max_w, bold=True)
-    return all_lines or [clean]
+    return wrap_node_label_meta(label, title_font, detail_font, max_w)[0]
 
 
 def wrap_plain_text(text: str, font_size: float, max_w: float, bold: bool = False, *, allow_midword: bool = True) -> list[str]:
@@ -954,11 +966,48 @@ def apply_ledger_edits(ledger: Ledger) -> tuple[Ledger, list[dict[str, Any]], se
     return v2, edit_log, allowed_ids
 
 
+def _parse_panel_layout_expr(expr: str) -> list[list[tuple[str, float]]]:
+    s = (expr or "").strip()
+    if not s: return []
+    raw_rows, buf, d = [], [], 0
+    for ch in s:
+        if ch == "(": d += 1; buf.append(ch)
+        elif ch == ")": d -= 1; buf.append(ch)
+        elif ch == "/" and d == 0: raw_rows.append("".join(buf).strip()); buf = []
+        else: buf.append(ch)
+    raw_rows.append("".join(buf).strip())
+    out: list[list[tuple[str, float]]] = []
+    for r in raw_rows:
+        rr = r.strip()
+        while rr.startswith("(") and rr.endswith(")"):
+            d2, w0 = 0, True
+            for ic, ch in enumerate(rr):
+                d2 += 1 if ch == "(" else (-1 if ch == ")" else 0)
+                if d2 == 0 and ic < len(rr) - 1: w0 = False; break
+            if w0: rr = rr[1:-1].strip()
+            else: break
+        items: list[tuple[str, float]] = []
+        for tok in rr.split("|"):
+            t = tok.strip()
+            if not t: continue
+            pid_s, w = (t.split(":", 1)[0].strip().lower(), 1.0)
+            if ":" in t:
+                try:
+                    wv = float(t.split(":", 1)[1].strip())
+                    if math.isfinite(wv) and wv > 0: w = wv
+                except ValueError: pass
+            if pid_s: items.append((pid_s, w))
+        if items: out.append(items)
+    return out
+
+
 def layout_figure(
     ledger: Ledger,
     locked_positions: Optional[dict[str, tuple[float, float, float, float]]] = None,
     locked_canvas_w: Optional[float] = None,
     locked_schematic_y2: Optional[float] = None,
+    locked_schematic_rect: Optional[Rect] = None,
+    locked_node_lines: Optional[dict[str, tuple[str, list[str], float, float, float, int]]] = None,
 ) -> FigureLayout:
     """Compute a complete, deterministic FigureLayout from a parsed Ledger."""
     fig = ledger.figure
@@ -975,8 +1024,7 @@ def layout_figure(
     p_style = str((j_preset or {}).get("panel_label_style") or "")
     panel_upper = ("uppercase" in p_style.lower()) or ("(A, B, C)" in p_style)
 
-    # Typography tuned to exact final print size (points). Sized with margin so <=1.18x fit stays >=6.0 pt printed,
-    # while sprawling 6-7+ column grids (>240 mm fit to 180 mm) still strictly fail printed LY6.
+    # Print-size typography (pt)
     title_font = 10.0 if is_narrow else 11.5
     node_title_font = 7.0 if is_narrow else 8.0
     node_detail_font = 6.4 if is_narrow else 7.2
@@ -992,8 +1040,7 @@ def layout_figure(
     grid_pos, n_rows, n_cols = _assign_grid(ledger)
     gmap = ledger.group_map()
 
-    # Canvas width in pt: keep 2-4 col layouts strictly inside target width_mm so PDF scaling stays ~1.0x
-    # (preserving true >=6.0 pt printed fonts); only widen if >=5 columns genuinely need extra room.
+    # Canvas width in pt (widen only when >=5 cols need room)
     target_w_pt = base_width_mm * MM_TO_PT
     if n_cols >= 5:
         min_col_w = 58.0 if is_narrow else 74.0
@@ -1021,9 +1068,23 @@ def layout_figure(
     if schematic_letter:
         cursor_y += 14.0
 
+    panels_rows = _parse_panel_layout_expr(getattr(fig, "panels", "") or "") if has_panels else []
+    dpids = {ps.id.lower() for ps in ledger.panels}
+    pgut = 8.0 if is_narrow else 10.0
+    row0_clean = [(p, w) for p, w in panels_rows[0] if p == "a" or p in dpids] if panels_rows else []
+    a_side_row0 = (not is_narrow) and len(row0_clean) > 1 and any(p == "a" for p, _ in row0_clean) and any(p != "a" for p, _ in row0_clean)
+    a_box_w = usable_w
+    if a_side_row0:
+        r0w = sum(w for _, w in row0_clean) or 1.0
+        a_box_w = max(145.0, (usable_w - (len(row0_clean) - 1) * pgut) * (next((w for p, w in row0_clean if p == "a"), 1.0) / r0w))
+    locked_shifted_a = bool(a_side_row0 and locked_schematic_rect is not None)
+    a_anchor_x = locked_schematic_rect.x if (locked_shifted_a and locked_schematic_rect is not None) else margin_x
+    if locked_shifted_a and locked_schematic_rect is not None: a_box_w = locked_schematic_rect.w
+    panel_gutter = pgut
+
     # Reserve horizontal gutter space on left & right of grid for bypass corridors
     corridor_pad_x = 12.0 if is_narrow else 14.0
-    grid_usable_w = max(120.0, usable_w - 2.0 * corridor_pad_x)
+    grid_usable_w = max(120.0, (a_box_w if a_side_row0 else usable_w) - 2.0 * corridor_pad_x)
 
     # 2. Compute column widths, node wrapping, and row heights
     placed_nodes: list[PlacedNode] = []
@@ -1042,26 +1103,30 @@ def layout_figure(
             n_detail_f = node_detail_font
             if node.id in locked_positions:
                 lx, ly, lw, lh = locked_positions[node.id]
-                pad_x = 9.0 if kind == "workflow" else 7.0
-                lines = wrap_node_label(node.label, n_title_f, n_detail_f, max(24.0, lw - 2.0 * pad_x))
-                line_h = n_title_f * 1.30
-                # Keep exact locked box height whenever tighter padding/leading fits cleanly at full font size first
-                if len(lines) * line_h + 2.0 > lh:
-                    for scale_f, px_try in ((1.0, 4.5), (0.96, 4.5), (0.92, 5.0), (0.86, 4.5), (0.80, 4.0), (0.74, 3.5)):
-                        tf_try = max(5.1, node_title_font * scale_f)
-                        df_try = max(5.0, node_detail_font * scale_f)
-                        l_try = wrap_node_label(node.label, tf_try, df_try, max(24.0, lw - 2.0 * px_try))
-                        lh_try = tf_try * 1.14
-                        if len(l_try) * lh_try + 2.0 <= lh:
-                            n_title_f, n_detail_f, lines, line_h = tf_try, df_try, l_try, lh_try
-                            break
-                req_h = lh if (len(lines) * line_h + 2.0 <= lh) else max(lh, len(lines) * line_h + 6.0)
+                ln_lock = locked_node_lines.get(node.id) if locked_node_lines else None
+                if ln_lock is not None and ln_lock[0] == node.label:
+                    lines, n_title_f, n_detail_f, line_h, tlc = list(ln_lock[1]), ln_lock[2], ln_lock[3], ln_lock[4], ln_lock[5]
+                    req_h = lh
+                else:
+                    pad_x = 9.0 if kind == "workflow" else 7.0
+                    lines, tlc = wrap_node_label_meta(node.label, n_title_f, n_detail_f, max(24.0, lw - 2.0 * pad_x))
+                    line_h = n_title_f * 1.30
+                    if len(lines) * line_h + 2.0 > lh:
+                        for scale_f, px_try in ((1.0, 4.5), (0.96, 4.5), (0.92, 5.0), (0.86, 4.5), (0.80, 4.0), (0.74, 3.5)):
+                            tf_try = max(5.1, node_title_font * scale_f)
+                            df_try = max(5.0, node_detail_font * scale_f)
+                            l_try, tlc_try = wrap_node_label_meta(node.label, tf_try, df_try, max(24.0, lw - 2.0 * px_try))
+                            lh_try = tf_try * 1.14
+                            if len(l_try) * lh_try + 2.0 <= lh:
+                                n_title_f, n_detail_f, lines, line_h, tlc = tf_try, df_try, l_try, lh_try, tlc_try
+                                break
+                    req_h = lh if (len(lines) * line_h + 2.0 <= lh) else max(lh, len(lines) * line_h + 6.0)
                 rect = Rect(lx, ly, lw, req_h)
             else:
                 # Newly added node in v2: place below existing nodes
                 max_y = max((v[1] + v[3] for v in locked_positions.values()), default=cursor_y)
                 lw = 120.0
-                lines = wrap_node_label(node.label, n_title_f, n_detail_f, lw - 16.0)
+                lines, tlc = wrap_node_label_meta(node.label, n_title_f, n_detail_f, lw - 16.0)
                 line_h = n_title_f * 1.28
                 rect = Rect(margin_x + corridor_pad_x, max_y + 24.0, lw, max(26.0, len(lines) * line_h + 12.0))
             pn = PlacedNode(
@@ -1080,6 +1145,7 @@ def layout_figure(
                 rx=rx,
                 is_slab=is_slab,
                 show_accent_bar=accent_bar,
+                title_line_count=tlc,
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
@@ -1118,8 +1184,7 @@ def layout_figure(
         total_col_gaps = sum(col_gaps)
         avail_for_cols = max(72.0 * n_cols, grid_usable_w - total_col_gaps)
 
-        # Estimate label width demand per column so wider columns get proportionally more space
-        # and no single scientific word (e.g. "Immunopurification") is awkwardly broken mid-word.
+        # Estimate label width demand per column
         col_demand: list[float] = []
         col_min_word: list[float] = []
         for c in range(n_cols):
@@ -1138,7 +1203,7 @@ def layout_figure(
                 col_min_word.append(max(56.0 if is_narrow else 66.0, min_w_for_word))
                 col_demand.append(max(min_w_for_word, min(180.0, max_lbl * 0.58 + 20.0)))
 
-        # If total single-word floor exceeds available width, widen canvas cleanly rather than splitting words
+        # Widen canvas if single-word floor exceeds available width
         min_sum = sum(col_min_word)
         if min_sum > avail_for_cols:
             extra_w = min_sum - avail_for_cols
@@ -1157,15 +1222,16 @@ def layout_figure(
             slack = [max(0.0, col_widths[c] - col_min_word[c]) for c in range(n_cols)]
             slack_sum = sum(slack) or 1.0
             col_widths = [col_widths[c] - excess * (slack[c] / slack_sum) for c in range(n_cols)]
-        # Clamp widths cleanly so cards aren't over-stretched and side bypass corridors + labels stay inside width_mm
+        # Clamp card widths
         max_card_w = 136.0 if (not is_narrow and n_cols >= 3) else (165.0 if not is_narrow else 132.0)
         if kind == "structure":
             max_card_w = 148.0 if not is_narrow else 124.0
         col_widths = [max(col_min_word[c], min(col_widths[c], max_card_w)) for c in range(n_cols)]
 
-        # Center the grid horizontally inside usable_w
+        # Center grid horizontally inside Panel a
         total_grid_w = sum(col_widths) + total_col_gaps
-        grid_x0 = margin_x + max(corridor_pad_x, (usable_w - total_grid_w) * 0.5)
+        host_w = a_box_w if a_side_row0 else usable_w
+        grid_x0 = margin_x + max(corridor_pad_x, (host_w - total_grid_w) * 0.5)
         col_x: list[float] = []
         cx_acc = grid_x0
         for c in range(n_cols):
@@ -1178,6 +1244,7 @@ def layout_figure(
 
         # Pre-compute node text wrapping and individual node heights
         node_lines_map: dict[str, list[str]] = {}
+        node_tlc_map: dict[str, int] = {}
         node_h_map: dict[str, float] = {}
         node_w_map: dict[str, float] = {}
         line_h = node_title_font * 1.30
@@ -1187,12 +1254,13 @@ def layout_figure(
             r, c = grid_pos[node.id]
             cw = col_widths[c]
             pad_x = 9.0 if kind == "workflow" else 7.0
-            lines = wrap_node_label(node.label, node_title_font, node_detail_font, max(28.0, cw - 2.0 * pad_x))
+            lines, tlc = wrap_node_label_meta(node.label, node_title_font, node_detail_font, max(28.0, cw - 2.0 * pad_x))
             node_lines_map[node.id] = lines
+            node_tlc_map[node.id] = tlc
 
-            # Compute required text width so short labels don't sit in huge empty boxes (except structure slabs)
+            # Size node box to wrapped text (except structure slabs)
             max_line_w = max(
-                measure_text_pt(ln, node_title_font if idx == 0 else node_detail_font, bold=(idx == 0))
+                measure_text_pt(ln, node_title_font if idx < tlc else node_detail_font, bold=(idx < tlc))
                 for idx, ln in enumerate(lines)
             )
             is_slab = kind == "structure" and (node.ntype in ("layer", "electrode") or node.qty is not None)
@@ -1206,15 +1274,13 @@ def layout_figure(
             text_h = len(lines) * line_h
             min_nh = max(21.0 if is_narrow else 26.0, text_h + 2.0 * pad_y)
             if (fig.scale == "proportional" or kind == "structure") and node.qty is not None and max_qty > 0:
-                # Clamped-linear proportional height so ratios read visually while text stays legible
                 prop_h = 16.0 + (node.qty / max_qty) * 56.0
                 nh = max(min_nh, prop_h)
             else:
                 nh = min_nh
             node_h_map[node.id] = nh
 
-        # Tighten column widths to actual widest wrapped node box per column so outer bypass corridors
-        # and edge labels fit cleanly inside target width_mm without dead column air (preserves printed LY6 >= 6 pt)
+        # Tighten column widths to widest wrapped node box
         if kind != "structure":
             for c in range(n_cols):
                 cnodes = [n for n in ledger.nodes if grid_pos[n.id][1] == c]
@@ -1301,6 +1367,7 @@ def layout_figure(
                 rx=rx,
                 is_slab=is_slab,
                 show_accent_bar=accent_bar,
+                title_line_count=node_tlc_map.get(node.id, 1),
             )
             placed_nodes.append(pn)
             node_by_id[node.id] = pn
@@ -1357,11 +1424,21 @@ def layout_figure(
             all_y1.append(pe.label_rect.y)
             all_y2.append(pe.label_rect.y2)
 
-    if all_x1 and min(all_x1) < margin_x:
+    if all_x1 and min(all_x1) < margin_x and not locked_shifted_a:
         dx = margin_x - min(all_x1) + 4.0
         _shift_schematic(placed_nodes, placed_groups, placed_edges, dx, 0.0)
         all_x2 = [x + dx for x in all_x2]
-    if all_x2 and max(all_x2) > canvas_w - margin_x and not (locked_canvas_w and max(all_x2) <= canvas_w - margin_x + 1.0):
+    if a_side_row0:
+        if all_x2 and max(all_x2) > a_anchor_x + a_box_w - 4.0 and not (locked_schematic_rect is not None and max(all_x2) <= a_anchor_x + a_box_w + 1.0):
+            a_box_w = max(a_box_w, max(all_x2) - a_anchor_x + 8.0)
+        n_sib = len(row0_clean) - 1
+        min_needed_usable = a_box_w + n_sib * (panel_gutter + (145.0 if is_narrow else 170.0))
+        if min_needed_usable > usable_w and not locked_canvas_w:
+            canvas_w = min_needed_usable + 2.0 * margin_x
+            usable_w = canvas_w - 2.0 * margin_x
+            if title_rect:
+                title_rect = Rect(margin_x, title_rect.y, usable_w, title_rect.h)
+    elif all_x2 and max(all_x2) > canvas_w - margin_x and not (locked_canvas_w and max(all_x2) <= canvas_w - margin_x + 1.0):
         canvas_w = max(all_x2) + margin_x + 4.0
         usable_w = canvas_w - 2.0 * margin_x
         if title_rect:
@@ -1378,34 +1455,91 @@ def layout_figure(
         if schematic_bot_y + 6.0 <= locked_schematic_y2 + 0.1:
             schematic_bot_y = locked_schematic_y2 - 6.0
 
-    # 5 & 6. Visual Grammar Legend + Data Panels (P6: when data panels exist, keep the
-    # schematic grammar legend inside Panel a directly below Panel a's schematic, above Panel b).
+    # 5 & 6. Visual Grammar Legend + Data Panels (2D grid + auto-2D pairing on double-col canvases)
     legend_rect: Optional[Rect] = None
     legend_items: list[LegendItem] = []
     placed_panels: list[PlacedPanel] = []
 
     if ledger.panels:
-        legend_rect, legend_items = _layout_legend(
-            ledger,
-            margin_x + 10.0,
-            schematic_bot_y + 8.0,
-            max(80.0, usable_w - 20.0),
-            legend_font,
-        )
-        panel_a_bot = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
-        schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, panel_a_bot - schematic_top_y))
-        cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
-
-        for idx, pspec in enumerate(ledger.panels):
-            if len(pspec.id) == 1:
-                letter = pspec.id.upper() if panel_upper else pspec.id.lower()
+        _pl = lambda ps, fi: (ps.id.upper() if panel_upper else ps.id.lower()) if len(ps.id) == 1 else (chr(ord("B") + fi) if panel_upper else chr(ord("b") + fi))
+        _pt = lambda ps, lt: ps.title or (f"{ps.y} vs {ps.x}" if ps.y and ps.x else f"Data panel {lt}")
+        has_2d_at = (not panels_rows) and any(ps.at is not None for ps in ledger.panels)
+        auto_2d = (not panels_rows) and (not has_2d_at) and (not is_narrow) and len(ledger.panels) >= 2
+        min_sh = locked_schematic_rect.h if locked_schematic_rect is not None else 20.0
+        if not (panels_rows or has_2d_at or auto_2d):
+            legend_rect, legend_items = _layout_legend(ledger, margin_x + 10.0, schematic_bot_y + 8.0, max(80.0, usable_w - 20.0), legend_font)
+            pab = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
+            schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(min_sh, pab - schematic_top_y))
+            cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
+            for idx, ps in enumerate(ledger.panels):
+                lt = _pl(ps, idx); ph = 155.0 if not is_narrow else 130.0
+                placed_panels.append(PlacedPanel(spec=ps, rect=Rect(margin_x, cursor_y, usable_w, ph), letter=lt, title=_pt(ps, lt)))
+                cursor_y += ph + 10.0
+        else:
+            pmap = {ps.id.lower(): (i, ps) for i, ps in enumerate(ledger.panels)}
+            done_p: set[str] = set()
+            rspecs: list[list[tuple[str, float]]] = [list(r) for r in panels_rows] if panels_rows else []
+            if not rspecs and has_2d_at:
+                by_r: dict[int, list[tuple[int, str]]] = {}; nr = 1
+                for ps in ledger.panels:
+                    rr, cc = (ps.at.row_start, ps.at.col_start) if ps.at is not None else (nr, 0)
+                    nr = max(nr, rr + 1); by_r.setdefault(rr, []).append((cc, ps.id.lower()))
+                rspecs = [[("a", 1.0)]] + [[(pl, 1.0) for _, pl in sorted(by_r[rr])] for rr in sorted(by_r)]
+            elif not rspecs:
+                pids = [ps.id.lower() for ps in ledger.panels]; rspecs = [[("a", 1.0)]]
+                ip0 = 0
+                if len(pids) % 2 == 1: rspecs.append([(pids[0], 1.0)]); ip0 = 1
+                for j in range(ip0, len(pids), 2): rspecs.append([(pl, 1.0) for pl in pids[j:j + 2]])
+            if a_side_row0:
+                rem = rspecs[1:]
+                if locked_shifted_a:
+                    ai = next((i for i, (p, _) in enumerate(row0_clean) if p == "a"), 0)
+                    ls, rs = row0_clean[:ai], row0_clean[ai + 1:]
+                    lav, rav = max(40.0, a_anchor_x - margin_x - len(ls) * pgut), max(40.0, margin_x + usable_w - (a_anchor_x + a_box_w) - len(rs) * pgut)
+                    lw, rw = sum(w for _, w in ls) or 1.0, sum(w for _, w in rs) or 1.0
+                    cwr0 = [(p, lav * w / lw) for p, w in ls] + [("a", a_box_w)] + [(p, rav * w / rw) for p, w in rs]
+                    ax0 = a_anchor_x
+                else:
+                    ow = sum(w for p, w in row0_clean if p != "a") or 1.0
+                    sa = max(140.0 * max(1, len(row0_clean) - 1), usable_w - a_box_w - (len(row0_clean) - 1) * pgut)
+                    cwr0 = [(p, a_box_w if p == "a" else sa * w / ow) for p, w in row0_clean]
+                    ax0 = margin_x
+                    for p, cw in cwr0:
+                        if p == "a": break
+                        ax0 += cw + pgut
+                    if abs(ax0 - margin_x) > 0.1: _shift_schematic(placed_nodes, placed_groups, placed_edges, ax0 - margin_x, 0.0)
+                legend_rect, legend_items = _layout_legend(ledger, ax0 + 10.0, schematic_bot_y + 8.0, max(80.0, a_box_w - 20.0), legend_font)
+                pab = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
+                r0h = max(155.0 if not is_narrow else 134.0, min_sh, pab - schematic_top_y)
+                schematic_rect = Rect(ax0, schematic_top_y, a_box_w, r0h); cx0 = margin_x
+                for p, cw in cwr0:
+                    if p != "a" and p in pmap:
+                        ip, ps = pmap[p]; done_p.add(p); lt = _pl(ps, ip)
+                        placed_panels.append(PlacedPanel(spec=ps, rect=Rect(cx0, schematic_top_y, cw, r0h), letter=lt, title=_pt(ps, lt)))
+                    cx0 += cw + pgut
+                cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
             else:
-                letter = chr(ord("B") + idx) if panel_upper else chr(ord("b") + idx)
-            panel_h = 155.0 if not is_narrow else 130.0
-            prect = Rect(margin_x, cursor_y, usable_w, panel_h)
-            ptitle = pspec.title or (f"{pspec.y} vs {pspec.x}" if pspec.y and pspec.x else f"Data panel {letter}")
-            placed_panels.append(PlacedPanel(spec=pspec, rect=prect, letter=letter, title=ptitle))
-            cursor_y = prect.y2 + 10.0
+                legend_rect, legend_items = _layout_legend(ledger, margin_x + 10.0, schematic_bot_y + 8.0, max(80.0, usable_w - 20.0), legend_font)
+                pab = (legend_rect.y2 + 8.0) if legend_rect else (schematic_bot_y + 6.0)
+                schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(min_sh, pab - schematic_top_y))
+                cursor_y = schematic_rect.y2 + (10.0 if is_narrow else 12.0)
+                rem = [r for r in rspecs if not (len(r) == 1 and r[0][0] == "a")]
+            for ri in rem:
+                vc = [(p, wt) for p, wt in ri if p in pmap and p not in done_p]
+                if not vc: continue
+                nc, wt_s, av = len(vc), sum(w for _, w in vc) or 1.0, max(120.0, usable_w - (len(vc) - 1) * pgut)
+                rh = 134.0 if is_narrow else (155.0 if nc == 1 else (164.0 if nc == 2 else 158.0))
+                cx = margin_x
+                for p, wt in vc:
+                    ip, ps = pmap[p]; done_p.add(p); lt = _pl(ps, ip); cw = av * (wt / wt_s)
+                    placed_panels.append(PlacedPanel(spec=ps, rect=Rect(cx, cursor_y, cw, rh), letter=lt, title=_pt(ps, lt)))
+                    cx += cw + pgut
+                cursor_y += rh + 10.0
+            for ip, ps in enumerate(ledger.panels):
+                if ps.id.lower() in done_p: continue
+                done_p.add(ps.id.lower()); lt = _pl(ps, ip); rh = 155.0 if not is_narrow else 130.0
+                placed_panels.append(PlacedPanel(spec=ps, rect=Rect(margin_x, cursor_y, usable_w, rh), letter=lt, title=_pt(ps, lt)))
+                cursor_y += rh + 10.0
     else:
         if locked_schematic_y2 is not None and (schematic_bot_y + 6.0) <= locked_schematic_y2 + 0.1:
             schematic_rect = Rect(margin_x, schematic_top_y, usable_w, max(20.0, locked_schematic_y2 - schematic_top_y))
@@ -1514,6 +1648,7 @@ def layout_figure(
         scale_true_ratio=round(scale_true_ratio, 3),
         scale_drawn_ratio=round(scale_drawn_ratio, 3),
         scale_distortion=round(scale_distortion, 3),
+        legend_font_size=legend_font,
     )
 
 
@@ -1593,6 +1728,32 @@ def _place_groups(
             header_text=pal["header_text"],
             depth=depths[g.id],
         )
+
+    # Top-align sibling top-level groups starting on the same grid row without colliding with elements above
+    top_by_row: dict[int, list[PlacedGroup]] = {}
+    for g in ledger.groups:
+        if g.parent is None and g.id in placed_map:
+            rows_g = [n.row for n in placed_nodes if n.spec.group == g.id]
+            if rows_g: top_by_row.setdefault(min(rows_g), []).append(placed_map[g.id])
+    for sibs in top_by_row.values():
+        if len(sibs) >= 2:
+            top_y = min(pg.rect.y for pg in sibs)
+            for pg in sibs:
+                if pg.rect.y > top_y + 0.5 and (pg.rect.y - top_y) <= 45.0:
+                    gid = pg.spec.id
+                    desc = {og.id for og in ledger.groups if gid in _group_ancestors(og.id, gmap)}
+                    fl_y = -1e9
+                    for og in placed_map.values():
+                        if og.spec.id not in desc and og.rect.x < pg.rect.x2 + 2.0 and og.rect.x2 > pg.rect.x - 2.0 and og.rect.y2 <= pg.rect.y + 0.5:
+                            fl_y = max(fl_y, og.rect.y2)
+                    for on in placed_nodes:
+                        if on.spec.group not in desc and on.rect.x < pg.rect.x2 + 2.0 and on.rect.x2 > pg.rect.x - 2.0 and on.rect.y2 <= pg.rect.y + 0.5:
+                            fl_y = max(fl_y, on.rect.y2)
+                    cy_n = max(top_y, fl_y + 6.0)
+                    if pg.rect.y > cy_n + 0.5:
+                        dh = pg.rect.y - cy_n
+                        pg.rect = Rect(pg.rect.x, cy_n, pg.rect.w, pg.rect.h + dh)
+                        pg.header_rect = Rect(pg.header_rect.x, cy_n, pg.header_rect.w, pg.header_rect.h)
 
     # Return outer-to-inner drawing order so parent fills draw behind child groups
     return [placed_map[g.id] for g in sorted(ledger.groups, key=lambda g: (depths[g.id], ledger.groups.index(g))) if g.id in placed_map]
@@ -1740,13 +1901,13 @@ def _route_edges(
             continue
         hr = pg_obj.header_rect
         tw = max((measure_text_pt(ln, pg_obj.font_size, bold=True) for ln in pg_obj.label_lines), default=40.0)
-        # Candidate header horizontal spans matching _align_group_headers with 8 pt safety clearance
+        # Header horizontal spans with 8 pt clearance
         align_spans = [
             (hr.x + 6.0 - 8.0, min(hr.x2 - 6.0, hr.x + 6.0 + tw + 4.0) + 8.0),
             (max(hr.x + 6.0, hr.x2 - tw - 10.0) - 8.0, hr.x2 - 6.0 + 8.0),
             (max(hr.x + 6.0, hr.cx - tw * 0.5 - 2.0) - 8.0, min(hr.x2 - 6.0, hr.cx + tw * 0.5 + 2.0) + 8.0),
         ]
-        # Pick the header alignment that clears the maximum number of top-entry edges (preferring start, then end, then middle)
+        # Prefer header alignment clearing the most top-entry edges
         best_clear: set[int] = set()
         for span_l, span_r in align_spans:
             cleared = {eidx for eidx, _, dcx in entries if (dcx < span_l) or (dcx > span_r)}
@@ -1780,7 +1941,7 @@ def _route_edges(
             frac = 0.5 if k == 1 else (0.24 + 0.52 * (pos_i / (k - 1)))
             port_frac[(eidx, end_kind)] = frac
 
-    # Straighten opposing adjacent edges when one side has a single port so arrows stay laser-straight
+    # Straighten opposing adjacent single-port edges
     for idx, e in enumerate(ledger.edges):
         sr, srow, scol = get_rect_and_rc(e.src)
         dr, drow, dcol = get_rect_and_rc(e.dst)
@@ -2117,8 +2278,7 @@ def _format_edge_label(e: EdgeSpec) -> str:
     if e.label:
         return e.label.strip()
     base = e.verb.strip()
-    # For loss-of-function perturbation edges, never print an inverted positive verb (e.g. "promotes")
-    # directly on an inhibition bar (-|) or an inverted negative verb (e.g. "reduced") on an activation arrow (->).
+    # Avoid inverted LOF perturbation verb on -| / ->
     if e.basis == "perturbation" and base and e.op in ("-|", "->"):
         first_w = re.sub(r"[^a-z]", "", base.lower().split()[0]) if base.split() else ""
         if e.op == "-|" and any(first_w.startswith(p) for p in _PERT_POS_PREFIXES):
@@ -2139,12 +2299,16 @@ def _place_edge_labels(
     raw_node_rects: list[Rect] = [n.rect for n in placed_nodes]
     pad_node_rects: list[Rect] = [n.rect.inflated(2.0) for n in placed_nodes]
     header_blockers: list[Rect] = [g.header_rect.inflated(1.5) for g in placed_groups]
-    # Keep arrowheads clear (softer than hard node boxes so a pill never overlaps a node to dodge a halo)
+    # Soft arrowhead clearance
     head_blockers: list[Rect] = []
     for pe in placed_edges:
         if pe.points:
             ex, ey = pe.points[-1]
-            head_blockers.append(Rect(ex - 6.5, ey - 6.5, 13.0, 13.0))
+            sx, sy = pe.points[-2] if len(pe.points) >= 2 else (ex - 1.0, ey)
+            if abs(ey - sy) <= abs(ex - sx):
+                head_blockers.append(Rect(ex - 6.5, ey - 3.3, 13.0, 6.6))
+            else:
+                head_blockers.append(Rect(ex - 3.3, ey - 6.5, 6.6, 13.0))
 
     placed_label_rects: list[Rect] = []
     edge_seg_lists = [list(zip(pe.points[:-1], pe.points[1:])) for pe in placed_edges]
@@ -2167,7 +2331,7 @@ def _place_edge_labels(
         src_g = node_group_map.get(pe.spec.src, "")
         dst_g = node_group_map.get(pe.spec.dst, "")
         owner_gr = group_rect_map.get(src_g) if (src_g and src_g == dst_g) else None
-        # Candidate wrappings: normal single/78pt width first, then tighter multi-line wraps without mid-word ASCII splits
+        # Candidate wrappings without mid-word ASCII splits
         wrap_variants: list[list[str]] = []
         seen_variants: set[tuple[str, ...]] = set()
         for max_wrap_w in (78.0, 52.0, 38.0):
@@ -2180,7 +2344,7 @@ def _place_edge_labels(
         if not wrap_variants:
             continue
 
-        # Order segments longest-first (rounded to 1e-3 pt so locked-layout v1/v2 edits never tie-flip on ULP noise)
+        # Longest segments first (rounded 1e-3 pt for stable locked-layout order)
         segs = edge_seg_lists[pe_idx]
         segs_sorted = sorted(
             segs,
@@ -2352,9 +2516,9 @@ def _layout_legend(
             entries.append(("edge", op, base_lbl, str(st["stroke"]), str(st["dash"])))
     if has_pert:
         pert_lbl = (
-            "扰动推断关系（详见 content_map）"
+            "扰动推断关系（功能缺失/增益）"
             if is_cn
-            else "Perturbation-inferred relation (recorded in content_map)"
+            else "Perturbation-inferred relation (LOF/GOF)"
         )
         entries.append(("note", "pert", pert_lbl, "#64748B", ""))
 
@@ -2379,6 +2543,61 @@ def _layout_legend(
 
     total_h = (cur_y - y0) + row_h + pad_y
     return Rect(x0, y0, usable_w, total_h), items
+
+
+def attach_fill_legend(layout: FigureLayout, fill_groups: list[tuple[str, list[tuple[str, str, str]]]]) -> None:
+    if not fill_groups or layout.fill_legend_attached: return
+    fs = layout.legend_font_size or (6.6 if layout.width_mm <= 105.0 else 7.2)
+    px, py, rh, gap = 8.0, 6.0, fs * 1.45 + 4.0, 10.0
+    sr, osy2, had = layout.schematic_rect, layout.schematic_rect.y2, (layout.legend_rect is not None)
+    if layout.legend_rect is not None:
+        lr = layout.legend_rect; x0, uw = lr.x, lr.w
+        sy0 = max((it.rect.y2 for it in layout.legend_items), default=lr.y + py) + 2.0
+    else:
+        if layout.panels:
+            x0, uw = sr.x + 10.0, max(80.0, sr.w - 20.0)
+            cy2 = [n.rect.y2 for n in layout.nodes] + [g.rect.y2 for g in layout.groups] + [p[1] + 6.0 for e in layout.edges for p in e.points] + [e.label_rect.y2 for e in layout.edges if e.label_rect]
+            y0 = max(sr.y + 24.0, min(sr.y2 - 2.0, max(cy2, default=sr.y + 24.0) + 8.0))
+        else:
+            mx = 11.0 if layout.width_mm <= 105.0 else 14.0
+            x0, uw, y0 = mx, max(80.0, layout.width_pt - 2.0 * mx), sr.y2 + (10.0 if layout.width_mm <= 105.0 else 14.0)
+        layout.legend_rect = Rect(x0, y0, uw, 0.0); sy0 = y0 + py
+    cy, added = sy0, []
+    for tl, ents in fill_groups:
+        if not ents: continue
+        cx = x0 + px
+        if tl:
+            tt = tl if tl.endswith(":") else f"{tl}:"
+            tw = measure_text_pt(tt, fs, bold=True) + 6.0
+            added.append(LegendItem("swatch_title", "fill", tt, "#475569", "", Rect(cx, cy, tw, rh))); cx += tw + 4.0
+        for cl, sh, fh in ents:
+            iw = 12.5 + measure_text_pt(cl, fs) + 6.0
+            if cx > x0 + px and cx + iw > x0 + uw - px: cx, cy = x0 + px, cy + rh
+            added.append(LegendItem("swatch", "fill", cl, sh, "", Rect(cx, cy, iw, rh), fh)); cx += iw + gap
+        cy += rh
+    if not added: return
+    layout.legend_items.extend(added)
+    oh = layout.legend_rect.h; nh = max(oh, (cy - layout.legend_rect.y) + py)
+    layout.legend_rect = Rect(layout.legend_rect.x, layout.legend_rect.y, layout.legend_rect.w, nh)
+    if layout.panels:
+        or0 = max([osy2] + [pp.rect.y2 for pp in layout.panels if pp.rect.y < osy2 - 1.0])
+        nsy2 = max(osy2, layout.legend_rect.y2 + 8.0)
+        if nsy2 > osy2 + 0.01:
+            layout.schematic_rect = Rect(sr.x, sr.y, sr.w, nsy2 - sr.y)
+            for pp in layout.panels:
+                if pp.rect.y < osy2 - 1.0 and pp.rect.y2 < nsy2: pp.rect = Rect(pp.rect.x, pp.rect.y, pp.rect.w, nsy2 - pp.rect.y)
+        dy = max(0.0, nsy2 - or0)
+        if dy > 0.01:
+            for pp in layout.panels:
+                if pp.rect.y >= osy2 - 1.0: pp.rect = Rect(pp.rect.x, pp.rect.y + dy, pp.rect.w, pp.rect.h)
+            if layout.caption_rect is not None: cr = layout.caption_rect; layout.caption_rect = Rect(cr.x, cr.y + dy, cr.w, cr.h)
+            layout.height_pt += dy; layout.height_mm = layout.height_pt / MM_TO_PT
+    else:
+        dy = (nh - oh) + (10.0 if not had else 0.0)
+        if dy > 0.01:
+            if layout.caption_rect is not None: cr = layout.caption_rect; layout.caption_rect = Rect(cr.x, cr.y + dy, cr.w, cr.h)
+            layout.height_pt += dy; layout.height_mm = layout.height_pt / MM_TO_PT
+    layout.fill_legend_attached = True
 
 
 def _group_header_text_rect(g: PlacedGroup) -> Rect:
@@ -2409,7 +2628,7 @@ def _compute_metrics(
     m = LayoutMetrics()
     canvas = Rect(0.0, 0.0, canvas_w, canvas_h)
 
-    # LY1: pairwise node overlaps, non-nested sibling group overlaps, AND edge-label pill overlaps (P9)
+    # LY1: node/group/label overlaps
     for i in range(len(nodes)):
         for j in range(i + 1, len(nodes)):
             if nodes[i].rect.intersects(nodes[j].rect):
@@ -2435,7 +2654,7 @@ def _compute_metrics(
             if lr.intersects(n.rect):
                 m.label_node_overlaps += 1
 
-    # LY10: bent orthogonal edges must have >= 11.5 pt final arrowhead lead-in segment (P8)
+    # LY10: >= 11.5 pt final arrowhead lead-in
     for pe in edges:
         if pe.spec.op in ("->", "=>", "..>", "<->", "-|") and len(pe.points) >= 3:
             end_seg = math.hypot(pe.points[-1][0] - pe.points[-2][0], pe.points[-1][1] - pe.points[-2][1])
@@ -2448,15 +2667,16 @@ def _compute_metrics(
 
     # LY2: text overflow inside node boxes
     for n in nodes:
+        tlc = getattr(n, "title_line_count", 1)
         max_w = max(
-            (measure_text_pt(ln, n.font_size if idx == 0 else n.detail_font_size, bold=(idx == 0)) for idx, ln in enumerate(n.lines)),
+            (measure_text_pt(ln, n.font_size if idx < tlc else n.detail_font_size, bold=(idx < tlc)) for idx, ln in enumerate(n.lines)),
             default=0.0,
         )
         total_h = len(n.lines) * n.line_height
         if max_w > n.rect.w - 2.0 or total_h > n.rect.h - 2.0:
             m.text_overflows += 1
 
-    # LY3: edges passing through any node interior (non-endpoint or stabbing own src/dst)
+    # LY3: edges through node interiors
     for pe in edges:
         segs = list(zip(pe.points[:-1], pe.points[1:]))
         for n in nodes:
@@ -2466,26 +2686,29 @@ def _compute_metrics(
                 m.edges_through_nodes += 1
                 break
 
-    # LY9: edges cutting across any group's final aligned header text rect (P5)
+    # LY9: edges through group header text
     header_rects = [_group_header_text_rect(g) for g in groups]
     for pe in edges:
         segs = list(zip(pe.points[:-1], pe.points[1:]))
         if any(_seg_intersects_rect(a, b, hrect) for a, b in segs for hrect in header_rects):
             m.edges_through_group_headers += 1
 
-    # LY8: orphan nodes (0 incident edges) in connected mechanism/workflow diagrams
+    # LY8: orphan nodes
     if kind in ("mechanism", "workflow") and len(edges) >= 2:
         touched_ids: set[str] = set()
         for pe in edges:
             touched_ids.add(pe.spec.src)
             touched_ids.add(pe.spec.dst)
         for n in nodes:
-            if n.spec.ntype in ("note", "annotation", "metric"):
+            if n.spec.ntype in ("note", "annotation", "metric", "control", "subunit"):
                 continue
             anc = _group_ancestors(n.spec.group, gmap)
             if n.spec.id not in touched_ids and not (anc & touched_ids):
-                m.orphan_nodes += 1
-                m.orphan_node_ids.append(n.spec.id)
+                if n.spec.group:
+                    m.grouped_orphan_ids.append(n.spec.id)
+                else:
+                    m.orphan_nodes += 1
+                    m.orphan_node_ids.append(n.spec.id)
 
     # LY4: edge crossings
     edge_segs = [list(zip(pe.points[:-1], pe.points[1:])) for pe in edges]

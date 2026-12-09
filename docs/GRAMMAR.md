@@ -26,9 +26,15 @@ Compartment membership, cellular localization, device stack layers, and multi-su
 
 Node `type=` controls shape and subtle role tinting without relying solely on hue:
 - `ligand`, `drug`: pill or soft rounded card (`rx=9-12`) for upstream stimuli and pharmacological agents.
-- `protein`, `kinase`, `enzyme`, `gene`: structured rounded cards (`rx=5-6`) for molecular actors.
+- `protein`, `kinase`, `enzyme`, `gene`, `receptor`, `complex`, `entity`, `catalyst`, `material`, `metric`, `control`, `subunit`: structured rounded cards (`rx=5-6`) for domain actors.
 - `process`, `output`: workflow cards with a left color accent bar (`show_accent_bar=True`).
 - `layer`, `electrode`: flat proportional slabs (`rx=2`) for stacked device architectures (`kind=structure`).
+
+## Data Chart & 2D Multi-Panel Grammar
+
+- **Chart types (`panel ... chart=...`)**: `bar` (flat corners), `hbar`, `line` (4-shape `●■◆▲` markers, `—●—` swatches, collision-thinned numeric X-ticks, single-series legend suppression), `scatter` (`fit=ols`, `color_by`), `box` (IQR + whiskers + raw replicate dots), and `stacked_bar` (signed stacks with non-duplicate totals).
+- **Scales & annotations**: `scale=log|logx|loglog` (`10^k` + minor ticks), top-z `hline`/`vline` dashed reference lines with white halo pills and zero-line deduplication, `sig="A:B:***"` significance brackets, and explicit `map=fill` color swatch legends.
+- **2D multi-panel layout**: `figure ... panels="a/(b|c)"` (or `a|b`, auto-2D pairing on double-column canvases with >= 2 data panels).
 
 ## Typography & Scientific Notation
 

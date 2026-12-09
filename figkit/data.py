@@ -1,9 +1,4 @@
-"""Data-bound color mapping, bar/line SVG panels, geometry verification (DT1-DT4) and
-single-cell propagation proof (DT5) for figkit (W6 / T17, decision D10, AC9).
-
-Plots source table values exactly as given — performs no statistical computation beyond
-linear axis scaling. Pure Python standard library (Python 3.8+).
-"""
+"""Data-bound color mapping, chart panels, DT1-DT6 geometry/arithmetic checks."""
 from __future__ import annotations
 
 import copy
@@ -20,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import DATA_PALETTE
-from .layout import FigureLayout, PlacedPanel, Rect, layout_figure, measure_text_pt
+from .layout import FigureLayout, PlacedPanel, Rect, attach_fill_legend, layout_figure, measure_text_pt
 from .ledger import CalcSpec, DataSpec, Ledger, PanelSpec
 from .svgout import _esc, _f, _font_stack, _render_multiline_text, render_svg
 
@@ -34,19 +29,18 @@ class TableData:
     sheet_name: str = ""
     col_range: str = ""
     block_title: str = ""
-    col_letters: dict[str, str] = field(default_factory=dict)  # column_name -> Excel column letter (e.g. "AK")
-    cell_refs: list[dict[str, str]] = field(default_factory=list)  # parallel to rows: {col_name: "AK6"}
+    col_letters: dict[str, str] = field(default_factory=dict)
+    cell_refs: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
 class XlsxBlock:
-    """One contiguous horizontal table block inside an Excel worksheet, preserving exact cell coordinates."""
     sheet: str
-    block_id: str          # e.g. "AK:AO"
-    title: str             # e.g. "Panel B"
+    block_id: str
+    title: str
     col_start: int
     col_end: int
-    header_row: int        # 1-based Excel row number
+    header_row: int
     columns: list[str]
     col_letters: dict[str, str]
     rows: list[dict[str, str]]
@@ -64,6 +58,16 @@ class BoundPanel:
     y_max: float
     plot_rect: Rect
     y_ticks: list[float] = field(default_factory=list)
+    x_min: Optional[float] = None
+    x_max: Optional[float] = None
+    y_scale: str = "linear"
+    x_scale: str = "linear"
+    x_ticks: list[float] = field(default_factory=list)
+    hlines_meta: list[tuple[float, str]] = field(default_factory=list)
+    vlines_meta: list[tuple[float, str]] = field(default_factory=list)
+    ols_meta: Optional[dict[str, float]] = None
+    sig_meta: list[tuple[str, str, str]] = field(default_factory=list)
+    hide_legend: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +125,8 @@ def _clean_xlsx_num_str(raw_val: str) -> str:
             if abs(fv - round(fv)) < 1e-11 and abs(fv) < 1e12 and ("e" not in s.lower()):
                 return str(int(round(fv)))
             cleaned = f"{fv:.12g}"
-            # Keep original string if exponent format would obscure a clean decimal
-            if "e" not in cleaned.lower() and len(cleaned) < len(s):
+            # Clean IEEE jitter in decimals AND scientific notation (e.g. 1.0000000000000001E-5 -> 1e-05)
+            if (("e" not in cleaned.lower()) or ("e" in s.lower())) and len(cleaned) < len(s):
                 return cleaned
     except ValueError:
         pass
@@ -949,7 +953,7 @@ def _num_keys_equal(a: str, b: str) -> bool:
     return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-15)
 
 
-def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -> tuple[float, float, list[float]]:
+def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True, pad_hi: float = 0.16) -> tuple[float, float, list[float]]:
     if include_zero:
         lo_val = min(0.0, lo_val)
         hi_val = max(0.0, hi_val)
@@ -957,8 +961,7 @@ def _nice_axis_bounds(lo_val: float, hi_val: float, include_zero: bool = True) -
     if span <= 1e-9:
         span = abs(hi_val) if abs(hi_val) > 1e-9 else 1.0
         hi_val = lo_val + span
-    # Add 16% headroom so data value labels above error bars never collide with top/legend
-    hi_padded = hi_val + span * 0.16 if hi_val >= 0 else hi_val
+    hi_padded = hi_val + span * pad_hi if hi_val >= 0 else hi_val
     lo_padded = lo_val - span * 0.10 if lo_val < 0 else lo_val
     raw_step = (hi_padded - lo_padded) / 5.0
     mag = 10.0 ** math.floor(math.log10(raw_step))
@@ -1001,8 +1004,8 @@ def _format_num(v: float) -> str:
         return str(int(round(v)))
     if abs(v) >= 100:
         return f"{v:.1f}"
-    if abs(v) < 0.01:
-        return f"{v:.2g}"
+    if abs(v) < 1.0:
+        return f"{v:.3g}"
     s = f"{v:.2f}".rstrip("0").rstrip(".")
     return s if s not in ("", "-") else f"{v:.2g}"
 
@@ -1027,561 +1030,551 @@ def _format_sci_label(raw: str) -> str:
     return s
 
 
-# ---------------------------------------------------------------------------
-# SVG panel renderers (bar and line)
-# ---------------------------------------------------------------------------
+def _nice_log_axis_bounds(lo_val: float, hi_val: float) -> tuple[float, float, list[float]]:
+    lo = max(lo_val, 1e-12); hi = max(hi_val, lo * 1.5)
+    e0, e1 = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+    if e1 <= e0: e1 = e0 + 1
+    exps = list(range(e0, e1 + 1))
+    if len(exps) > 7:
+        step = max(2, math.ceil((e1 - e0) / 6.0))
+        exps = list(range(e0, e1 + 1, step))
+        if exps[-1] != e1: exps.append(e1)
+    return 10.0 ** e0, 10.0 ** e1, [10.0 ** e for e in exps]
 
-def render_data_panel_svg(
-    placed_panel: PlacedPanel,
-    data_spec: DataSpec,
-    table: TableData,
-    font_family: str = "Arial",
-    color_map: Optional[dict[str, str]] = None,
-) -> BoundPanel:
-    """Render a publication-grade bar or line chart SVG fragment inside `placed_panel.rect`."""
-    pspec = placed_panel.spec
-    r = placed_panel.rect
-    letter = placed_panel.letter
-    font_stack = _font_stack(font_family)
-    chart = pspec.chart.lower()
 
+def _format_tick_val(v: float, is_log: bool = False) -> str:
+    if is_log and v > 0:
+        lg = math.log10(v); ex = int(round(lg))
+        if abs(lg - ex) < 1e-5: return f"10^{{{ex}}}"
+    s = _format_num(v)
+    return ("−" + s[1:]) if s.startswith("-") else s
+
+
+def _parse_ref_lines(spec: str) -> list[tuple[float, str]]:
+    out: list[tuple[float, str]] = []
+    for raw in re.split(r"[;,]", spec or ""):
+        p = raw.strip()
+        if not p: continue
+        vs, lbl = p.split(":", 1) if ":" in p else (p, "")
+        fv = _parse_float(vs.strip())
+        if fv is not None: out.append((fv, lbl.strip()))
+    return out
+
+
+def _parse_sig_specs(spec: str) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    for raw in re.split(r"[;,]", spec or ""):
+        ps = [p.strip() for p in raw.strip().split(":")]
+        if len(ps) >= 3 and ps[0] and ps[1] and ps[2]: out.append((ps[0], ps[1], ":".join(ps[2:])))
+    return out
+
+
+def _linear_ols(xs: list[float], ys: list[float]) -> Optional[dict[str, float]]:
+    n = min(len(xs), len(ys))
+    if n < 2: return None
+    mx, my = sum(xs[:n]) / n, sum(ys[:n]) / n
+    sxx = sum((x - mx) ** 2 for x in xs[:n])
+    if sxx <= 1e-15: return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs[:n], ys[:n]))
+    syy = sum((y - my) ** 2 for y in ys[:n])
+    m = sxy / sxx
+    return {"slope": m, "intercept": my - m * mx, "r2": max(0.0, min(1.0, ((sxy * sxy) / (sxx * syy)) if syy > 1e-15 else 1.0))}
+
+
+def _clip_line_to_box(m: float, b: float, x0: float, x1: float, y0: float, y1: float) -> Optional[tuple[float, float, float, float]]:
+    if x1 <= x0 or y1 <= y0: return None
+    pts = [(xv, min(y1, max(y0, m * xv + b))) for xv in (x0, x1) if y0 - 1e-9 <= m * xv + b <= y1 + 1e-9]
+    if abs(m) > 1e-12:
+        pts += [(min(x1, max(x0, (yv - b) / m)), yv) for yv in (y0, y1) if x0 - 1e-9 <= (yv - b) / m <= x1 + 1e-9]
+    u: list[tuple[float, float]] = []
+    for p in pts:
+        if not any(abs(p[0] - q[0]) < 1e-7 and abs(p[1] - q[1]) < 1e-7 for q in u): u.append(p)
+    if len(u) < 2: return None
+    u.sort()
+    return u[0][0], u[0][1], u[-1][0], u[-1][1]
+
+
+def _quantile(vals: list[float], q: float) -> float:
+    sv = sorted(vals)
+    if not sv: return 0.0
+    pos = max(0.0, min(1.0, q)) * (len(sv) - 1)
+    lo = int(math.floor(pos)); hi = min(len(sv) - 1, lo + 1)
+    return sv[lo] + (sv[hi] - sv[lo]) * (pos - lo)
+
+
+def _marker_svg(eid: str, cls: str, attrs: str, px: float, py: float, sh: int, fill: str, sz: float = 2.35, ind: str = "      ") -> str:
+    sh %= 4
+    ca = f' class="{_esc(cls)}"' if cls else ""
+    ea = f" {attrs}" if attrs else ""
+    if sh == 1:
+        d = sz * 1.80
+        return f'{ind}<rect id="{_esc(eid)}"{ca}{ea} x="{_f(px - d * 0.5)}" y="{_f(py - d * 0.5)}" width="{_f(d)}" height="{_f(d)}" fill="{_esc(fill)}" stroke="none"/>'
+    if sh == 2:
+        r = sz * 1.18
+        return f'{ind}<polygon id="{_esc(eid)}"{ca}{ea} points="{_f(px)},{_f(py - r)} {_f(px + r)},{_f(py)} {_f(px)},{_f(py + r)} {_f(px - r)},{_f(py)}" fill="{_esc(fill)}" stroke="none"/>'
+    if sh == 3:
+        r = sz * 1.05
+        return f'{ind}<polygon id="{_esc(eid)}"{ca}{ea} points="{_f(px)},{_f(py - r)} {_f(px + r * 1.08)},{_f(py + r)} {_f(px - r * 1.08)},{_f(py + r)}" fill="{_esc(fill)}" stroke="none"/>'
+    return f'{ind}<circle id="{_esc(eid)}"{ca}{ea} cx="{_f(px)}" cy="{_f(py)}" r="{_f(sz)}" fill="{_esc(fill)}" stroke="none"/>'
+
+
+def _mark_meta(lt: str, ridx: str, tid: str, kv: str, cat: str, yc: str, fv: float, ev: Optional[float] = None) -> str:
+    ea = f' data-err="{_f_exact(ev)}"' if (ev is not None and ev > 0) else ""
+    return f'data-panel="{_esc(lt)}" data-row="r{ridx}" data-source="{_esc(tid)}:r{ridx}" data-key="{_esc(kv)}" data-category="{_esc(cat)}" data-col="{_esc(yc)}" data-value="{_f_exact(fv)}"{ea}'
+
+
+def _svg_cat_xtick(out: list[str], lt: str, idx: int, cx: float, py2: float, lbl: str, rot: bool, fs: str) -> None:
+    out.append(f'      <line id="tick-x-{_esc(lt)}-{idx}" x1="{_f(cx)}" y1="{_f(py2)}" x2="{_f(cx)}" y2="{_f(py2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>')
+    if rot:
+        rx, ry = cx + 1.5, py2 + 6.0
+        out.append(f'      <g transform="rotate(-28 {_f(rx)} {_f(ry)})">' + _render_multiline_text(f"xtick-lbl-{lt}-{idx}", [lbl], rx, ry + 2.0, 7.0, fs, 5.6, "#1E293B", anchor="end", all_bold=True) + "</g>")
+    else:
+        out.append("      " + _render_multiline_text(f"xtick-lbl-{lt}-{idx}", [lbl], cx, py2 + 10.5, 8.0, fs, 6.4, "#1E293B", anchor="middle", all_bold=True))
+
+
+def _svg_errbar(out: list[str], mid: str, lt: str, key: str, yc: str, ec: str, ev: float, c_pt: float, p1: float, p2: float, cap: float, stroke: str, horiz: bool = False, ridx: str = "") -> None:
+    ra = f' data-row="r{ridx}"' if ridx else ""
+    meta = f'class="error-bar" data-panel="{_esc(lt)}"{ra} data-key="{_esc(key)}" data-col="{_esc(yc)}" data-err-col="{_esc(ec)}" data-err="{_f_exact(ev)}"'
+    if horiz:
+        out.append(f'      <line id="err-{_esc(mid)}" {meta} x1="{_f(p1)}" y1="{_f(c_pt)}" x2="{_f(p2)}" y2="{_f(c_pt)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+        out.append(f'      <line id="errcap-l-{_esc(mid)}" x1="{_f(p1)}" y1="{_f(c_pt - cap)}" x2="{_f(p1)}" y2="{_f(c_pt + cap)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+        out.append(f'      <line id="errcap-r-{_esc(mid)}" x1="{_f(p2)}" y1="{_f(c_pt - cap)}" x2="{_f(p2)}" y2="{_f(c_pt + cap)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+    else:
+        out.append(f'      <line id="err-{_esc(mid)}" {meta} x1="{_f(c_pt)}" y1="{_f(p1)}" x2="{_f(c_pt)}" y2="{_f(p2)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+        out.append(f'      <line id="errcap-t-{_esc(mid)}" x1="{_f(c_pt - cap)}" y1="{_f(p1)}" x2="{_f(c_pt + cap)}" y2="{_f(p1)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+        out.append(f'      <line id="errcap-b-{_esc(mid)}" x1="{_f(c_pt - cap)}" y1="{_f(p2)}" x2="{_f(c_pt + cap)}" y2="{_f(p2)}" stroke="{_esc(stroke)}" stroke-width="0.90"/>')
+
+
+def _svg_minor_log_ticks(out: list[str], lt: str, axis: str, vmin: float, vmax: float, fixed_p: float, to_pt: Any) -> None:
+    e0, e1 = int(round(math.log10(max(vmin, 1e-12)))), int(round(math.log10(max(vmax, 1e-11))))
+    mi = 0
+    for dec in range(e0, e1):
+        for mult in range(2, 10):
+            mv = mult * (10.0 ** dec)
+            if vmin < mv < vmax:
+                p = to_pt(mv)
+                if axis == "y":
+                    out.append(f'      <line id="mtick-y-{_esc(lt)}-{mi}" x1="{_f(fixed_p - 1.6)}" y1="{_f(p)}" x2="{_f(fixed_p)}" y2="{_f(p)}" stroke="#64748B" stroke-width="0.45"/>')
+                else:
+                    out.append(f'      <line id="mtick-x-{_esc(lt)}-{mi}" x1="{_f(p)}" y1="{_f(fixed_p)}" x2="{_f(p)}" y2="{_f(fixed_p + 1.6)}" stroke="#64748B" stroke-width="0.45"/>')
+                mi += 1
+
+
+def _render_ref_lines_svg(lt: str, hl: list[tuple[float, str]], vl: list[tuple[float, str]], x1: float, x2: float, y1: float, y2: float, yfn: Any, xfn: Any, yb: Any, xb: Any, fs: str) -> tuple[list[str], list[str]]:
+    lns: list[str] = []; lbs: list[str] = []; uy: list[float] = []; ux: list[tuple[float, float, float]] = []
+    for i, (v, lbl) in enumerate(hl):
+        if not yfn or not yb or not (yb[0] - 1e-9 <= v <= yb[1] + 1e-9): continue
+        py = yfn(v)
+        lns.append(f'      <line id="hline-{_esc(lt)}-{i}" class="ref-line" data-value="{_f_exact(v)}" x1="{_f(x1)}" y1="{_f(py)}" x2="{_f(x2)}" y2="{_f(py)}" stroke="#64748B" stroke-width="0.80" stroke-dasharray="3.5,2.5"/>')
+        if lbl:
+            tw = measure_text_pt(lbl, 5.8) * 1.14 + 2.0; ly = py - 4.0 if py - 4.0 >= y1 + 6.0 else py + 8.5
+            for prev in uy:
+                if abs(ly - prev) < 9.0: ly = prev + (9.5 if py >= prev else -9.5)
+            ly = max(y1 + 6.0, min(y2 - 3.0, ly)); uy.append(ly); bx = max(x1 + 2.0, x2 - tw - 4.5)
+            lbs.append(f'      <rect id="hline-bg-{_esc(lt)}-{i}" x="{_f(bx - 2.2)}" y="{_f(ly - 6.8)}" width="{_f(tw + 4.4)}" height="9.00" rx="1.50" fill="#FFFFFF" fill-opacity="0.92" stroke="none"/>')
+            lbs.append("      " + _render_multiline_text(f"hline-lbl-{lt}-{i}", [lbl], bx, ly, 7.0, fs, 5.8, "#334155", anchor="start"))
+    for i, (v, lbl) in enumerate(vl):
+        if not xfn or not xb or not (xb[0] - 1e-9 <= v <= xb[1] + 1e-9): continue
+        px = xfn(v)
+        lns.append(f'      <line id="vline-{_esc(lt)}-{i}" class="ref-line" data-value="{_f_exact(v)}" x1="{_f(px)}" y1="{_f(y1)}" x2="{_f(px)}" y2="{_f(y2)}" stroke="#64748B" stroke-width="0.80" stroke-dasharray="3.5,2.5"/>')
+        if lbl:
+            tw = measure_text_pt(lbl, 5.8) * 1.12 + 1.5; lx = min(x2 - tw - 3.0, max(x1 + 3.0, px + 3.0)); ly = y1 + 8.0
+            while any(lx < ox2 + 2.0 and lx + tw > ox1 - 2.0 and abs(ly - oy) < 8.5 for ox1, ox2, oy in ux):
+                ly += 9.5
+            ux.append((lx, lx + tw, ly))
+            lbs.append(f'      <rect id="vline-bg-{_esc(lt)}-{i}" x="{_f(lx - 2.0)}" y="{_f(ly - 6.8)}" width="{_f(tw + 4.0)}" height="9.00" rx="1.50" fill="#FFFFFF" fill-opacity="0.92" stroke="none"/>')
+            lbs.append("      " + _render_multiline_text(f"vline-lbl-{lt}-{i}", [lbl], lx, ly, 7.0, fs, 5.8, "#334155", anchor="start"))
+    return lns, lbs
+
+
+def render_data_panel_svg(placed_panel: PlacedPanel, data_spec: DataSpec, table: TableData, font_family: str = "Arial", color_map: Optional[dict[str, str]] = None) -> BoundPanel:
+    pspec, r, letter, fs = placed_panel.spec, placed_panel.rect, placed_panel.letter, _font_stack(font_family)
+    chart = (pspec.chart or "bar").lower()
+    if chart not in ("bar", "hbar", "line", "scatter", "box", "stacked_bar"): chart = "bar"
     x_col = _resolve_col_selector(pspec.x or data_spec.key or (table.columns[0] if table.columns else ""), table)
     y_spec = pspec.y or data_spec.value or (table.columns[1] if len(table.columns) > 1 else "")
     y_cols = [_resolve_col_selector(c.strip(), table) for c in y_spec.split(",") if c.strip()]
     err_spec = pspec.err or data_spec.err
     err_cols = [_resolve_col_selector(c.strip(), table) for c in err_spec.split(",") if c.strip()] if err_spec else []
+    cb_raw = (getattr(pspec, "color_by", "") or pspec.extra.get("color_by") or "").strip()
+    cb_col = _resolve_col_selector(cb_raw, table) if cb_raw else ""
+    sc_raw = (getattr(pspec, "scale", "") or pspec.extra.get("scale") or "linear").strip().lower()
+    y_scale = "log" if (sc_raw in ("log", "logy", "log10", "loglog") and chart not in ("hbar", "stacked_bar")) else "linear"
+    x_scale = "log" if (sc_raw in ("logx", "loglog") or (sc_raw in ("log", "log10") and chart == "hbar")) else "linear"
+    fit_mode = (getattr(pspec, "fit", "") or pspec.extra.get("fit") or "").strip().lower()
+    hlines = _parse_ref_lines(getattr(pspec, "hline", "") or pspec.extra.get("hline") or "")
+    vlines = _parse_ref_lines(getattr(pspec, "vline", "") or pspec.extra.get("vline") or "")
+    sig_specs = _parse_sig_specs(getattr(pspec, "sig", "") or pspec.extra.get("sig") or "")
+    exp_yl = (getattr(pspec, "ylabel", "") or pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
+    exp_xl = (getattr(pspec, "xlabel", "") or pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
+    title_raw = pspec.title or (f"{_format_sci_label(exp_yl or pspec.unit or y_spec)} by {_format_sci_label(exp_xl or x_col)}" if (exp_yl or pspec.unit or y_spec) else placed_panel.title)
+    if chart == "hbar":
+        x_axis_label = _format_sci_label(exp_xl or pspec.unit or data_spec.unit or (y_cols[0] if y_cols else ""))
+        y_axis_label = _format_sci_label(exp_yl) if exp_yl else (_format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col))
+    else:
+        y_axis_label = _format_sci_label(exp_yl or pspec.unit or data_spec.unit or (y_cols[0] if y_cols else ""))
+        x_axis_label = _format_sci_label(exp_xl) if exp_xl else (_format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col))
 
-    explicit_ylabel = (pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
-    explicit_xlabel = (pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
-    title_raw = pspec.title or (
-        f"{_format_sci_label(explicit_ylabel or pspec.unit or y_spec)} by {_format_sci_label(explicit_xlabel or x_col)}"
-        if (explicit_ylabel or pspec.unit or y_spec)
-        else placed_panel.title
-    )
-    y_axis_label = _format_sci_label(explicit_ylabel or pspec.unit or data_spec.unit or (y_cols[0] if y_cols else ""))
-    x_axis_label = _format_sci_label(explicit_xlabel) if explicit_xlabel else (
-        _format_sci_label(x_col).capitalize() if x_col.islower() else _format_sci_label(x_col)
-    )
-
-    # Legend items: categories for single-series bar chart, or series names for multi-series / line chart
-    if chart == "bar" and len(y_cols) == 1:
-        categories = [row.get(x_col, "") for row in table.rows if row.get(x_col, "")]
-        cmap = color_map if color_map is not None else build_color_map(categories)
+    box_long = bool(chart == "box" and len(y_cols) == 1)
+    hide_legend = False
+    _ry = lambda rw: any(_parse_float(rw.get(yc, "")) is not None for yc in y_cols)
+    if chart in ("bar", "hbar") and len(y_cols) == 1: categories = list(dict.fromkeys(rw.get(x_col, "") for rw in table.rows if rw.get(x_col, "") and _ry(rw)))
+    elif box_long: categories = list(dict.fromkeys(rw.get(x_col, "") for rw in table.rows if rw.get(x_col, "") and _ry(rw)))
+    elif chart == "scatter" and cb_col: categories = list(dict.fromkeys(rw.get(cb_col, "") for rw in table.rows if rw.get(cb_col, "") and _ry(rw)))
     else:
         categories = list(y_cols)
-        cmap = color_map if color_map is not None else build_color_map(categories)
+        if chart in ("line", "scatter") and len(categories) == 1 and not data_spec.legend.strip(): hide_legend = True
+    cmap = color_map if color_map is not None else build_color_map(categories)
+    legend_cats = [] if hide_legend else list(categories)
 
-    # Compute value range and exact expected mark/error-bar counts for disk-truth verification
-    all_vals: list[float] = []
-    all_hi: list[float] = []
-    all_lo: list[float] = []
-    expected_marks = 0
-    expected_err_bars = 0
-    for row in table.rows:
-        for s_idx, yc in enumerate(y_cols):
-            fv = _parse_float(row.get(yc, ""))
-            if fv is None:
-                continue
-            expected_marks += 1
-            ev = 0.0
-            if s_idx < len(err_cols):
-                ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                if ev_raw is not None and abs(ev_raw) > 0:
-                    ev = abs(ev_raw)
-                    expected_err_bars += 1
-            all_vals.append(fv)
-            all_hi.append(fv + abs(ev))
-            all_lo.append(fv - abs(ev))
+    all_vals: list[float] = []; all_hi: list[float] = []; all_lo: list[float] = []; exp_marks = 0; exp_errs = 0
+    for rw in table.rows:
+        ps_a = ns_a = 0.0
+        for si, yc in enumerate(y_cols):
+            fv = _parse_float(rw.get(yc, ""))
+            if fv is None: continue
+            exp_marks += 1; ev = 0.0
+            if chart in ("bar", "hbar", "line") and si < len(err_cols):
+                er = _parse_float(rw.get(err_cols[si], ""))
+                if er is not None and abs(er) > 0: ev = abs(er); exp_errs += 1
+            if chart == "stacked_bar":
+                if fv >= 0: ps_a += fv
+                else: ns_a += fv
+            else:
+                all_vals.append(fv); all_hi.append(fv + ev); all_lo.append(fv - ev)
+        if chart == "stacked_bar" and (ps_a != 0.0 or ns_a != 0.0 or y_cols):
+            all_vals += [ps_a, ns_a]; all_hi.append(ps_a); all_lo.append(ns_a)
+    for rv, _ in (vlines if chart == "hbar" else hlines):
+        if (x_scale if chart == "hbar" else y_scale) != "log" or rv > 0: all_hi.append(rv); all_lo.append(rv)
+    if not all_vals: all_lo, all_hi = [0.0], [1.0]
+    lo_b, hi_b = min(all_lo), max(all_hi)
+    if y_scale == "log" and min(all_vals, default=1.0) <= 0.0: y_scale = "linear"
+    if chart == "hbar" and x_scale == "log" and min(all_vals, default=1.0) <= 0.0: x_scale = "linear"
+    if chart in ("bar", "hbar", "stacked_bar") and lo_b < 0 and (x_scale if chart == "hbar" else y_scale) == "linear": lo_b -= max((0.28 if chart == "hbar" else 0.16) * max(abs(lo_b), hi_b - lo_b), 0.25)
+    if sig_specs and chart in ("bar", "box", "stacked_bar") and y_scale == "linear":
+        sp_s = max(hi_b - (min(lo_b, 0.0) if chart in ("bar", "stacked_bar") else lo_b), abs(hi_b), 1e-6)
+        hi_b += (0.42 * min(len(sig_specs), 4) + 0.20) * sp_s
 
-    if not all_vals:
-        all_lo, all_hi = [0.0], [1.0]
-    lo_bound, hi_bound = min(all_lo), max(all_hi)
-    if chart == "bar" and lo_bound < 0:
-        # Leave ~16% bottom headroom so negative bar value labels sit cleanly above the X-axis
-        lo_bound -= max(0.16 * max(abs(lo_bound), hi_bound - lo_bound), 0.25)
-    y_min, y_max, ticks = _nice_axis_bounds(lo_bound, hi_bound, include_zero=(chart == "bar"))
+    val_log = (x_scale == "log") if chart == "hbar" else (y_scale == "log")
+    if val_log:
+        ref_vs = [rv for rv, _ in (vlines if chart == "hbar" else hlines) if rv > 0]
+        lhi = max((v for v in all_hi if v > 0), default=10.0)
+        if sig_specs and chart in ("bar", "box") and y_scale == "log": lhi *= 10.0 ** min(len(sig_specs), 4)
+        y_min, y_max, ticks = _nice_log_axis_bounds(min((v for v in (all_vals + ref_vs) if v > 0), default=1e-3), lhi)
+    else:
+        y_min, y_max, ticks = _nice_axis_bounds(lo_b, hi_b, include_zero=(chart in ("bar", "hbar", "stacked_bar")))
+        lp = x_axis_label if chart == "hbar" else y_axis_label
+        if chart in ("bar", "hbar", "stacked_bar", "line", "scatter") and 0.0 <= lo_b < 100.0 and 82.0 <= hi_b <= (96.0 if chart in ("bar", "stacked_bar") else 100.0) and y_max > 100.0 and not sig_specs and ("%" in lp or "percent" in lp.lower() or pspec.unit.strip() == "%"):
+            y_min, y_max, ticks = (0.0, 100.0, [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]) if y_min <= 0.0 else _nice_axis_bounds(min(y_min, lo_b), 100.0, include_zero=False, pad_hi=0.0)
     y_span = (y_max - y_min) or 1.0
+    ly_min = math.log10(max(y_min, 1e-12)) if val_log else 0.0
+    ly_span = (math.log10(max(y_max, 1e-11)) - ly_min) or 1.0 if val_log else 1.0
 
-    # Inner geometry inside r — size left margin dynamically from actual Y-tick label width,
-    # pre-wrap data legend rows before plot_y1, and rotate crowded X-tick labels cleanly.
-    tick_font = 6.2
-    max_ytick_w = max((measure_text_pt(_format_num(tv), tick_font) for tv in ticks), default=10.0)
-    pad_left = max(32.0, 22.0 + max_ytick_w + 8.0)
-    pad_right = 18.0
-    plot_x1 = r.x + pad_left
-    plot_x2 = r.x2 - pad_right
-    slot_w_est = max(40.0, plot_x2 - plot_x1) / max(1, len(table.rows))
-    max_xtick_w = max((measure_text_pt(str(rw.get(x_col, "")), 6.4, bold=True) for rw in table.rows), default=0.0)
-    rotate_xticks = bool(chart == "bar" and len(table.rows) > 1 and max_xtick_w > slot_w_est - 2.5)
-    leg_font = 6.2
-    leg_title = data_spec.legend.strip()
-    leg_placements: list[tuple[int, str, str, str, float, float]] = []
-    n_leg_rows = 0
-    if categories:
-        # First pass to count wrapped rows so single-row legends keep exact legacy geometry
-        cur_x0 = plot_x1
-        max_leg_x = r.x2 - 8.0
-        rows_cnt = 0
-        if leg_title:
-            cur_x0 += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
-        for cat in categories:
-            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
-                disp_cat0 = _format_sci_label(explicit_ylabel)
-            else:
-                disp_cat0 = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
-            item_w0 = 10.0 + measure_text_pt(disp_cat0, leg_font) + 11.0
-            if cur_x0 > plot_x1 + 1.0 and cur_x0 + item_w0 > max_leg_x:
-                cur_x0 = plot_x1
-                rows_cnt += 1
-            cur_x0 += item_w0
-        n_leg_rows = rows_cnt + 1
-    leg_top_y = (r.y + 20.0) if (n_leg_rows > 1) else (r.y + 22.0)
-    leg_row_h = 8.5 if (n_leg_rows > 1) else 9.5
-    if categories:
-        cur_x = plot_x1
-        max_leg_x = r.x2 - 8.0
-        row_idx = 0
-        if leg_title:
-            cur_x += measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0
-        for c_idx, cat in enumerate(categories):
-            col_hex = cmap[cat]
-            if chart == "line" and len(y_cols) == 1 and explicit_ylabel:
-                disp_cat = _format_sci_label(explicit_ylabel)
-            else:
-                disp_cat = _format_sci_label(cat) if (chart != "bar" or len(y_cols) > 1) else cat
-            item_w = 10.0 + measure_text_pt(disp_cat, leg_font) + 11.0
-            if cur_x > plot_x1 + 1.0 and cur_x + item_w > max_leg_x:
-                cur_x = plot_x1
-                row_idx += 1
-            leg_placements.append((c_idx, cat, disp_cat, col_hex, cur_x, leg_top_y + row_idx * leg_row_h))
-            cur_x += item_w
-    if not categories:
-        legend_h = 0.0
-        pad_top = 24.0
-    elif n_leg_rows == 1:
-        legend_h = 16.0
-        pad_top = 40.0
+    tick_font, ax_tf = 6.2, 7.2
+    if chart == "hbar":
+        pad_left = min(r.w * 0.36, max(42.0, 18.0 + max((measure_text_pt(str(rw.get(x_col, "")), 6.2, bold=True) for rw in table.rows), default=24.0) + 10.0))
+        pad_right = 24.0; max_ytw = 12.0
     else:
-        legend_h = 13.0 + (n_leg_rows - 1) * leg_row_h
-        pad_top = 20.0 + legend_h
-    if rotate_xticks:
-        xt_font = 5.6
-        max_xt_rot = max((measure_text_pt(str(rw.get(x_col, "")), xt_font, bold=True) for rw in table.rows), default=0.0)
-        pad_bottom = min(40.0, max(32.0, 15.0 + max_xt_rot * math.sin(math.radians(28.0))))
-    else:
-        pad_bottom = 28.0
-    plot_y1 = r.y + pad_top
-    plot_y2 = r.y2 - pad_bottom
-    plot_w = max(40.0, plot_x2 - plot_x1)
-    plot_h = max(36.0, plot_y2 - plot_y1)
+        max_ytw = max((measure_text_pt(_format_tick_val(tv, val_log), tick_font) for tv in ticks), default=12.0)
+        pad_left = max(36.0, 24.0 + max_ytw + 9.0); pad_right = 18.0
+    plot_x1, plot_x2 = r.x + pad_left, r.x2 - pad_right
+    xt_cats = categories if box_long else ([str(rw.get(x_col, "")) for rw in table.rows] if chart != "box" else y_cols)
+    rotate_xt = bool(chart in ("bar", "stacked_bar", "box") and len(xt_cats) > 1 and max((measure_text_pt(c, 6.4, bold=True) for c in xt_cats), default=0.0) > max(40.0, plot_x2 - plot_x1) / max(1, len(xt_cats)) - 2.5)
+
+    leg_font, leg_title, sw_w = 6.2, data_spec.legend.strip(), (13.0 if chart == "line" else 10.0)
+    leg_pl: list[tuple[int, str, str, str, float, float]] = []
+    n_lr = 0
+    if legend_cats:
+        cx0, mx_l, rc = plot_x1 + (measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0 if leg_title else 0.0), r.x2 - 8.0, 0
+        for cat in legend_cats:
+            d0 = _format_sci_label(cat) if (chart not in ("bar", "hbar") or len(y_cols) > 1) else cat
+            iw = sw_w + measure_text_pt(d0, leg_font) + 11.0
+            if cx0 > plot_x1 + 1.0 and cx0 + iw > mx_l: cx0, rc = plot_x1, rc + 1
+            cx0 += iw
+        n_lr = rc + 1
+    leg_ty, leg_rh = (r.y + (20.0 if n_lr > 1 else 22.0)), (8.5 if n_lr > 1 else 9.5)
+    if legend_cats:
+        cx, mx_l, ri = plot_x1 + (measure_text_pt(f"{leg_title}:", leg_font, bold=True) + 8.0 if leg_title else 0.0), r.x2 - 8.0, 0
+        for ci, cat in enumerate(legend_cats):
+            ch = cmap.get(cat, DATA_PALETTE[ci % len(DATA_PALETTE)])
+            dc = _format_sci_label(cat) if (chart not in ("bar", "hbar") or len(y_cols) > 1) else cat
+            iw = sw_w + measure_text_pt(dc, leg_font) + 11.0
+            if cx > plot_x1 + 1.0 and cx + iw > mx_l: cx, ri = plot_x1, ri + 1
+            leg_pl.append((ci, cat, dc, ch, cx, leg_ty + ri * leg_rh)); cx += iw
+    pad_top = 24.0 if not legend_cats else (40.0 if n_lr == 1 else 33.0 + (n_lr - 1) * leg_rh)
+    pad_bottom = min(42.0, max(32.0, 16.0 + max((measure_text_pt(c, 5.6, bold=True) for c in xt_cats), default=0.0) * math.sin(math.radians(28.0)))) if rotate_xt else 30.0
+    plot_y1, plot_y2 = r.y + pad_top, r.y2 - pad_bottom
+    plot_w, plot_h = max(40.0, plot_x2 - plot_x1), max(36.0, plot_y2 - plot_y1)
     plot_rect = Rect(plot_x1, plot_y1, plot_w, plot_h)
 
-    def y_to_pt(v: float) -> float:
-        return plot_y2 - ((v - y_min) / y_span) * plot_h
+    y_to_pt = (lambda v: plot_y2 - ((math.log10(max(v, y_min)) - ly_min) / ly_span) * plot_h) if y_scale == "log" else (lambda v: plot_y2 - ((v - y_min) / y_span) * plot_h)
+    hx_to_pt = (lambda v: plot_x1 + ((math.log10(max(v, y_min)) - ly_min) / ly_span) * plot_w) if x_scale == "log" else (lambda v: plot_x1 + ((v - y_min) / y_span) * plot_w)
 
-    zero_val = min(max(y_min, 0.0), y_max)
-    zero_y_pt = y_to_pt(zero_val)
+    x_min_o: Optional[float] = y_min if chart == "hbar" else None
+    x_max_o: Optional[float] = y_max if chart == "hbar" else None
+    x_tks_o: list[float] = list(ticks) if chart == "hbar" else []
+    num_x = False; x_nums: list[Optional[float]] = []; lx_min, lx_sp, x_pad = 0.0, 1.0, 0.0
+    if chart in ("line", "scatter") and table.rows:
+        x_nums = [_parse_float(rw.get(x_col, "")) for rw in table.rows]
+        num_x = all(v is not None for v in x_nums) and len(set(x_nums)) > 1
+        if num_x:
+            xrv = [v for v in x_nums if v is not None]; x0v, x1v = min(xrv), max(xrv)
+            for vv, _ in vlines:
+                if x_scale != "log" or vv > 0: x0v, x1v = min(x0v, vv), max(x1v, vv)
+            if x_scale == "log" and x0v <= 0.0: x_scale = "linear"
+            if x_scale == "linear" and chart == "line" and x0v > 0.0 and (x1v / x0v) >= 100.0 and sc_raw == "linear": x_scale = "log"
+            if x_scale == "log":
+                x_min_o, x_max_o, x_tks_o = _nice_log_axis_bounds(x0v, x1v)
+                lx_min = math.log10(max(x_min_o, 1e-12)); lx_sp = (math.log10(max(x_max_o, 1e-11)) - lx_min) or 1.0; x_pad = plot_w * 0.04
+            else:
+                x_pad = plot_w * 0.05; uxs = sorted(set(xrv)); sp0 = (x1v - x0v) or 1.0
+                col_x = len(uxs) > 7; pr = -1e9
+                if not col_x:
+                    for ux in uxs:
+                        pxu = plot_x1 + x_pad + ((ux - x0v) / sp0) * (plot_w - 2.0 * x_pad); wu = measure_text_pt(_format_tick_val(ux, False), 6.2)
+                        if pxu - wu * 0.5 < pr + 5.0: col_x = True; break
+                        pr = pxu + wu * 0.5
+                x_min_o, x_max_o, x_tks_o = _nice_axis_bounds(x0v, x1v, include_zero=(x0v == 0.0), pad_hi=0.0) if (col_x or chart == "scatter") else (x0v, x1v, uxs)
 
+    def nx_pt(xv: float) -> float:
+        assert x_min_o is not None and x_max_o is not None
+        us = max(10.0, plot_w - 2.0 * x_pad)
+        return (plot_x1 + x_pad + ((math.log10(max(xv, x_min_o)) - lx_min) / lx_sp) * us) if x_scale == "log" else (plot_x1 + x_pad + ((xv - x_min_o) / ((x_max_o - x_min_o) or 1.0)) * us)
+
+    z_val = y_min if val_log else min(max(y_min, 0.0), y_max)
+    zy_pt, zx_pt = y_to_pt(z_val), (hx_to_pt(z_val) if chart == "hbar" else plot_x1)
+    xm_at = (
+        f' data-x-min="{_f_exact(y_min)}" data-x-max="{_f_exact(y_max)}" data-plot-x1="{_f_exact(plot_x1)}" data-plot-x2="{_f_exact(plot_x2)}" data-zero-x="{_f_exact(zx_pt)}" data-x-scale="{_esc(x_scale)}"'
+        if chart == "hbar" else (
+            f' data-x-min="{_f_exact(x_min_o)}" data-x-max="{_f_exact(x_max_o)}" data-plot-x1="{_f_exact(plot_x1 + x_pad)}" data-plot-x2="{_f_exact(plot_x2 - x_pad)}" data-x-scale="{_esc(x_scale)}"'
+            if (x_min_o is not None and x_max_o is not None) else ""
+        )
+    )
+    hd_at = ' data-hide-legend="1"' if hide_legend else ""
     out: list[str] = [
-        f'    <g id="panel-{_esc(letter)}" class="data-panel" data-kind="panel" '
-        f'data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" '
-        f'data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" '
-        f'data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" '
-        f'data-y-min="{_f_exact(y_min)}" data-y-max="{_f_exact(y_max)}" '
-        f'data-plot-y1="{_f(plot_y1)}" data-plot-y2="{_f(plot_y2)}" '
-        f'data-zero-y="{_f(zero_y_pt)}" '
-        f'data-expected-marks="{expected_marks}" data-expected-err-bars="{expected_err_bars}" '
-        f'data-expected-legend="{len(categories)}">',
-        f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" '
-        f'width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" '
-        f'fill="#FFFFFF" stroke="none"/>',
-        "      "
-        + _render_multiline_text(
-            f"letter-panel-{letter}",
-            [letter],
-            r.x + 8.0,
-            r.y + 13.0,
-            12.0,
-            font_stack,
-            10.5,
-            "#0F172A",
-            anchor="start",
-            all_bold=True,
-            css_class="panel-letter",
-        ),
-        "      "
-        + _render_multiline_text(
-            f"title-panel-{letter}",
-            [title_raw],
-            r.x + 22.0,
-            r.y + 12.5,
-            10.0,
-            font_stack,
-            7.8,
-            "#1E293B",
-            anchor="start",
-            all_bold=True,
-            css_class="panel-title",
-        ),
+        f'    <g id="panel-{_esc(letter)}" class="data-panel" data-kind="panel" data-panel-id="{_esc(pspec.id)}" data-chart="{_esc(chart)}" data-table="{_esc(table.data_id)}" data-source-file="{_esc(data_spec.file)}" data-x-col="{_esc(x_col)}" data-y-cols="{_esc(",".join(y_cols))}" data-err-cols="{_esc(",".join(err_cols))}" data-y-min="{_f_exact(y_min)}" data-y-max="{_f_exact(y_max)}" data-y-scale="{_esc(y_scale)}" data-plot-y1="{_f_exact(plot_y1)}" data-plot-y2="{_f_exact(plot_y2)}" data-zero-y="{_f_exact(zy_pt)}"{xm_at}{hd_at} data-expected-marks="{exp_marks}" data-expected-err-bars="{exp_errs}" data-expected-legend="{len(legend_cats)}">',
+        f'      <rect id="box-panel-{_esc(letter)}" x="{_f(r.x)}" y="{_f(r.y)}" width="{_f(r.w)}" height="{_f(r.h)}" rx="4.00" ry="4.00" fill="#FFFFFF" stroke="none"/>',
+        "      " + _render_multiline_text(f"letter-panel-{letter}", [letter], r.x + 8.0, r.y + 13.0, 12.0, fs, 10.5, "#0F172A", anchor="start", all_bold=True, css_class="panel-letter"),
+        "      " + _render_multiline_text(f"title-panel-{letter}", [title_raw], r.x + 22.0, r.y + 12.5, 10.0, fs, 7.8, "#1E293B", anchor="start", all_bold=True, css_class="panel-title"),
     ]
-
-    # Data legend strip cleanly above the plot area (wraps cleanly across rows, zero off-canvas or plot overlap!)
-    if categories:
+    if legend_cats:
         out.append(f'      <g id="legend-panel-{_esc(letter)}" class="data-legend" data-panel="{_esc(letter)}">')
         if leg_title:
-            out.append(
-                "        "
-                + _render_multiline_text(
-                    f"legend-title-{letter}",
-                    [f"{leg_title}:"],
-                    plot_x1,
-                    leg_top_y + 5.5,
-                    8.0,
-                    font_stack,
-                    leg_font,
-                    "#475569",
-                    anchor="start",
-                    all_bold=True,
-                )
-            )
-        for c_idx, cat, disp_cat, col_hex, lx, ly in leg_placements:
-            out.append(
-                f'        <g id="legend-item-{_esc(letter)}-{c_idx}" class="data-legend-item" '
-                f'data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(col_hex)}">'
-            )
-            out.append(
-                f'          <rect id="legend-swatch-{_esc(letter)}-{c_idx}" x="{_f(lx)}" y="{_f(ly + 0.5)}" width="7.50" height="6.00" '
-                f'rx="1.20" fill="{_esc(col_hex)}" stroke="#334155" stroke-width="0.45"/>'
-            )
-            out.append(
-                "          "
-                + _render_multiline_text(
-                    f"legend-cat-{letter}-{c_idx}",
-                    [disp_cat],
-                    lx + 10.0,
-                    ly + 5.5,
-                    8.0,
-                    font_stack,
-                    leg_font,
-                    "#1E293B",
-                    anchor="start",
-                )
-            )
+            out.append("        " + _render_multiline_text(f"legend-title-{letter}", [f"{leg_title}:"], plot_x1, leg_ty + 5.5, 8.0, fs, leg_font, "#475569", anchor="start", all_bold=True))
+        for ci, cat, dc, ch, lx, ly in leg_pl:
+            out.append(f'        <g id="legend-item-{_esc(letter)}-{ci}" class="data-legend-item" data-panel="{_esc(letter)}" data-category="{_esc(cat)}" data-color="{_esc(ch)}">')
+            sid = f"legend-swatch-{letter}-{ci}"
+            if chart == "line":
+                out.append(f'          <line id="{_esc(sid)}-line" x1="{_f(lx)}" y1="{_f(ly + 3.5)}" x2="{_f(lx + 11.0)}" y2="{_f(ly + 3.5)}" stroke="{_esc(ch)}" stroke-width="1.35"/>')
+                out.append(_marker_svg(sid, "", "", lx + 5.5, ly + 3.5, ci, ch, 2.0, "          "))
+            elif chart == "scatter":
+                out.append(_marker_svg(sid, "", "", lx + 4.0, ly + 3.5, ci, ch, 2.2, "          "))
+            else:
+                out.append(f'          <rect id="{_esc(sid)}" x="{_f(lx)}" y="{_f(ly + 0.5)}" width="7.50" height="6.00" fill="{_esc(ch)}" stroke="#334155" stroke-width="0.45"/>')
+            out.append("          " + _render_multiline_text(f"legend-cat-{letter}-{ci}", [dc], lx + sw_w, ly + 5.5, 8.0, fs, leg_font, "#1E293B", anchor="start"))
             out.append("        </g>")
         out.append("      </g>")
 
-    # Y ticks (clean gridless CNS styling)
-    for t_idx, tv in enumerate(ticks):
-        ty = y_to_pt(tv)
-        if ty < plot_y1 - 0.5 or ty > plot_y2 + 0.5:
-            continue
-        out.append(
-            f'      <line id="tick-y-{_esc(letter)}-{t_idx}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" '
-            f'x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>'
-        )
-        out.append(
-            "      "
-            + _render_multiline_text(
-                f"ytick-lbl-{letter}-{t_idx}",
-                [_format_num(tv)],
-                plot_x1 - 5.5,
-                ty + tick_font * 0.34,
-                8.0,
-                font_stack,
-                tick_font,
-                "#334155",
-                anchor="end",
-            )
-        )
+    if chart != "hbar":
+        for ti, tv in enumerate(ticks):
+            ty = y_to_pt(tv)
+            if plot_y1 - 0.5 <= ty <= plot_y2 + 0.5:
+                out.append(f'      <line id="tick-y-{_esc(letter)}-{ti}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(ty)}" x2="{_f(plot_x1)}" y2="{_f(ty)}" stroke="#334155" stroke-width="0.70"/>')
+                out.append("      " + _render_multiline_text(f"ytick-lbl-{letter}-{ti}", [_format_tick_val(tv, y_scale == "log")], plot_x1 - 5.5, ty + tick_font * 0.34, 8.0, fs, tick_font, "#334155", anchor="end"))
+        if y_scale == "log": _svg_minor_log_ticks(out, letter, "y", y_min, y_max, plot_x1, y_to_pt)
+    else:
+        for ti, tv in enumerate(ticks):
+            tx = hx_to_pt(tv)
+            if plot_x1 - 0.5 <= tx <= plot_x2 + 0.5:
+                out.append(f'      <line id="tick-x-{_esc(letter)}-{ti}" x1="{_f(tx)}" y1="{_f(plot_y2)}" x2="{_f(tx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.70"/>')
+                out.append("      " + _render_multiline_text(f"xtick-lbl-{letter}-{ti}", [_format_tick_val(tv, x_scale == "log")], tx, plot_y2 + 10.5, 8.0, fs, tick_font, "#334155", anchor="middle"))
+        if x_scale == "log": _svg_minor_log_ticks(out, letter, "x", y_min, y_max, plot_y2, hx_to_pt)
 
-    # Axes (+ crisp solid y=0 reference line whenever bars cross zero)
-    out.append(
-        f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" '
-        f'x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>'
-    )
-    out.append(
-        f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" '
-        f'x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>'
-    )
-    if y_min < 0.0 < y_max:
-        out.append(
-            f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(zero_y_pt)}" '
-            f'x2="{_f(plot_x2)}" y2="{_f(zero_y_pt)}" stroke="#475569" stroke-width="0.70"/>'
-        )
-
-    # Rotated Y-axis label positioned tightly beside Y tick labels + X-axis label
-    if y_axis_label:
-        yl_x = max(r.x + 11.0, plot_x1 - 5.5 - max_ytick_w - 8.5)
-        yl_y = 0.5 * (plot_y1 + plot_y2)
-        out.append(f'      <g transform="rotate(-90 {_f(yl_x)} {_f(yl_y)})">')
-        out.append(
-            "        "
-            + _render_multiline_text(
-                f"ylabel-{letter}",
-                [y_axis_label],
-                yl_x,
-                yl_y,
-                8.0,
-                font_stack,
-                6.3,
-                "#1E293B",
-                anchor="middle",
-                all_bold=True,
-            )
-        )
-        out.append("      </g>")
+    out.append(f'      <line id="axis-y-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y1)}" x2="{_f(plot_x1)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>')
+    out.append(f'      <line id="axis-x-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(plot_y2)}" x2="{_f(plot_x2)}" y2="{_f(plot_y2)}" stroke="#334155" stroke-width="0.75"/>')
+    if chart != "hbar" and y_scale == "linear" and y_min < 0.0 < y_max and not any(abs(v) < 1e-9 for v, _ in hlines):
+        out.append(f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(plot_x1)}" y1="{_f(zy_pt)}" x2="{_f(plot_x2)}" y2="{_f(zy_pt)}" stroke="#475569" stroke-width="0.70"/>')
+    if chart == "hbar" and x_scale == "linear" and y_min < 0.0 < y_max and not any(abs(v) < 1e-9 for v, _ in vlines):
+        out.append(f'      <line id="axis-zero-{_esc(letter)}" x1="{_f(zx_pt)}" y1="{_f(plot_y1)}" x2="{_f(zx_pt)}" y2="{_f(plot_y2)}" stroke="#475569" stroke-width="0.70"/>')
+    if y_axis_label and chart != "hbar":
+        ylx, yly = max(r.x + 11.0, plot_x1 - 5.5 - max_ytw - 9.0), 0.5 * (plot_y1 + plot_y2)
+        out.append(f'      <g transform="rotate(-90 {_f(ylx)} {_f(yly)})">' + _render_multiline_text(f"ylabel-{letter}", [y_axis_label], ylx, yly, 8.5, fs, ax_tf, "#1E293B", anchor="middle", all_bold=True, min_sub_pt=5.0) + "</g>")
     if x_axis_label:
-        out.append(
-            "      "
-            + _render_multiline_text(
-                f"xlabel-{letter}",
-                [x_axis_label],
-                0.5 * (plot_x1 + plot_x2),
-                r.y2 - 5.0,
-                8.0,
-                font_stack,
-                6.4,
-                "#1E293B",
-                anchor="middle",
-                all_bold=True,
-            )
-        )
+        out.append("      " + _render_multiline_text(f"xlabel-{letter}", [x_axis_label], 0.5 * (plot_x1 + plot_x2), r.y2 - 5.0, 8.5, fs, ax_tf, "#1E293B", anchor="middle", all_bold=True, min_sub_pt=5.0))
 
-    # Data marks
-    n_rows = len(table.rows)
+    n_rows = len(table.rows); cat_cx: dict[str, float] = {}; cat_top: dict[str, float] = {}; ols_out: Optional[dict[str, float]] = None
+    has_ref = bool(hlines or vlines); val_out: list[str] = []
+    def _emit_val(vid: str, txt: str, vx: float, vy: float, vfs: float, anc: str, cls: str = "") -> None:
+        el = "      " + _render_multiline_text(vid, [txt], vx, vy, 7.5, fs, vfs, "#0F172A", anchor=anc, all_bold=True, css_class=cls)
+        if not has_ref: out.append(el); return
+        vw = measure_text_pt(txt, vfs, bold=True) * 1.08 + 1.6
+        hx = (vx - vw * 0.5) if anc == "middle" else ((vx - 1.0) if anc == "start" else (vx - vw + 1.0))
+        val_out.append(f'      <rect id="bg-{_esc(vid)}" x="{_f(hx)}" y="{_f(vy - 6.0)}" width="{_f(vw)}" height="7.80" rx="1.20" fill="#FFFFFF" fill-opacity="0.90" stroke="none"/>')
+        val_out.append(el)
     if chart == "bar" and n_rows > 0:
-        n_series = max(1, len(y_cols))
-        slot_w = plot_w / n_rows
-        group_w = slot_w * 0.62
-        bar_w = min(42.0, group_w / n_series)
-        zero_y = y_to_pt(min(max(y_min, 0.0), y_max))
-
-        for r_i, row in enumerate(table.rows):
-            row_idx = row.get("_row_idx", str(r_i + 1))
-            key_val = row.get(x_col, f"r{row_idx}")
-            slot_cx = plot_x1 + (r_i + 0.5) * slot_w
-
-            # X tick and category label (auto-rotated -28 deg when crowded so labels never collide)
-            out.append(
-                f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(slot_cx)}" y1="{_f(plot_y2)}" '
-                f'x2="{_f(slot_cx)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
-            )
-            if rotate_xticks:
-                rx_p = slot_cx + 1.5
-                ry_p = plot_y2 + 6.0
-                out.append(f'      <g transform="rotate(-28 {_f(rx_p)} {_f(ry_p)})">')
-                out.append(
-                    "        "
-                    + _render_multiline_text(
-                        f"xtick-lbl-{letter}-{r_i}",
-                        [key_val],
-                        rx_p,
-                        ry_p + 2.0,
-                        7.0,
-                        font_stack,
-                        5.6,
-                        "#1E293B",
-                        anchor="end",
-                        all_bold=True,
-                    )
-                )
-                out.append("      </g>")
-            else:
-                out.append(
-                    "      "
-                    + _render_multiline_text(
-                        f"xtick-lbl-{letter}-{r_i}",
-                        [key_val],
-                        slot_cx,
-                        plot_y2 + 10.5,
-                        8.0,
-                        font_stack,
-                        6.4,
-                        "#1E293B",
-                        anchor="middle",
-                        all_bold=True,
-                    )
-                )
-
-            for s_i, yc in enumerate(y_cols):
-                fv = _parse_float(row.get(yc, ""))
-                if fv is None:
-                    continue
-                ev_raw = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
-                ev = abs(ev_raw) if ev_raw is not None else None
-                cat_key = key_val if n_series == 1 else yc
-                fill_hex = cmap.get(cat_key, DATA_PALETTE[0])
-
-                bx = slot_cx - (bar_w * n_series) * 0.5 + s_i * bar_w
-                val_y = y_to_pt(fv)
-                by = min(val_y, zero_y)
-                bh = max(0.5, abs(zero_y - val_y))
-                mark_id = f"mark-{letter}-r{row_idx}" if n_series == 1 else f"mark-{letter}-s{s_i}-r{row_idx}"
-                err_attr = f' data-err="{_f_exact(ev)}"' if ev is not None else ""
-                out.append(
-                    f'      <rect id="{_esc(mark_id)}" class="data-mark bar-mark" '
-                    f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
-                    f'data-key="{_esc(key_val)}" data-category="{_esc(cat_key)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f_exact(fv)}"{err_attr} '
-                    f'x="{_f(bx)}" y="{_f(by)}" width="{_f(bar_w)}" height="{_f(bh)}" rx="1.80" '
-                    f'fill="{_esc(fill_hex)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>'
-                )
-
-                top_label_y = by
-                bot_label_y = by + bh
+        ns = max(1, len(y_cols)); sw = plot_w / n_rows; bw = min(42.0, (sw * 0.62) / ns); zy = y_to_pt(z_val)
+        for ri, rw in enumerate(table.rows):
+            ridx, kv, scx = rw.get("_row_idx", str(ri + 1)), rw.get(x_col, f"r{ri + 1}"), plot_x1 + (ri + 0.5) * sw
+            cat_cx[kv], cat_top[kv] = scx, plot_y2
+            _svg_cat_xtick(out, letter, ri, scx, plot_y2, kv, rotate_xt, fs)
+            for si, yc in enumerate(y_cols):
+                fv = _parse_float(rw.get(yc, ""))
+                if fv is None: continue
+                er = _parse_float(rw.get(err_cols[si], "")) if si < len(err_cols) else None
+                ev = abs(er) if er is not None else None
+                ck = kv if ns == 1 else yc; fh = cmap.get(ck, DATA_PALETTE[0])
+                bx, vy = scx - (bw * ns) * 0.5 + si * bw, y_to_pt(fv); by, bh = min(vy, zy), max(0.5, abs(zy - vy))
+                mid = f"mark-{letter}-r{ridx}" if ns == 1 else f"mark-{letter}-s{si}-r{ridx}"
+                mm = _mark_meta(letter, ridx, table.data_id, kv, ck, yc, fv, ev)
+                out.append(f'      <rect id="{_esc(mid)}" class="data-mark bar-mark" {mm} x="{_f(bx)}" y="{_f(by)}" width="{_f(bw)}" height="{_f(bh)}" fill="{_esc(fh)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>')
+                tly, bly = by, by + bh
                 if ev is not None and ev > 0:
-                    eb_cx = bx + bar_w * 0.5
-                    eb_y1 = y_to_pt(min(y_max, fv + ev))
-                    eb_y2 = y_to_pt(max(y_min, fv - ev))
-                    cap = min(4.0, bar_w * 0.25)
-                    out.append(
-                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
-                        f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
-                        f'x1="{_f(eb_cx)}" y1="{_f(eb_y1)}" x2="{_f(eb_cx)}" y2="{_f(eb_y2)}" '
-                        f'stroke="#1E293B" stroke-width="0.90"/>'
-                    )
-                    out.append(
-                        f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y1)}" stroke="#1E293B" stroke-width="0.90"/>'
-                    )
-                    out.append(
-                        f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(eb_cx - cap)}" y1="{_f(eb_y2)}" '
-                        f'x2="{_f(eb_cx + cap)}" y2="{_f(eb_y2)}" stroke="#1E293B" stroke-width="0.90"/>'
-                    )
-                    top_label_y = min(top_label_y, eb_y1)
-                    bot_label_y = max(bot_label_y, eb_y2)
+                    e1, e2 = y_to_pt(min(y_max, fv + ev)), y_to_pt(max((y_min * 1.001) if y_scale == "log" else y_min, fv - ev))
+                    _svg_errbar(out, mid, letter, kv, yc, err_cols[si] if si < len(err_cols) else "", ev, bx + bw * 0.5, e1, e2, min(4.0, bw * 0.25), "#1E293B", ridx=ridx)
+                    tly, bly = min(tly, e1), max(bly, e2)
+                cat_top[kv] = min(cat_top[kv], tly)
+                if n_rows * ns <= 14:
+                    vly = min(plot_y2 - 2.0, bly + 7.5) if fv < 0 else max(plot_y1 + 6.0, tly - 3.5)
+                    cat_top[kv] = min(cat_top[kv], vly - 6.0)
+                    _emit_val(f"val-{mid}", _format_tick_val(fv, False), bx + bw * 0.5, vly, 6.1, "middle", "bar-value-label")
 
-                # Value label cleanly above positive bars and below negative bars
-                val_lbl_y = (
-                    min(plot_y2 - 2.0, bot_label_y + 7.5)
-                    if fv < 0
-                    else max(plot_y1 + 6.0, top_label_y - 3.5)
-                )
-                out.append(
-                    "      "
-                    + _render_multiline_text(
-                        f"val-{mark_id}",
-                        [_format_num(fv)],
-                        bx + bar_w * 0.5,
-                        val_lbl_y,
-                        7.5,
-                        font_stack,
-                        6.1,
-                        "#0F172A",
-                        anchor="middle",
-                        all_bold=True,
-                        css_class="bar-value-label",
-                    )
-                )
+    elif chart == "hbar" and n_rows > 0:
+        ns = max(1, len(y_cols)); n_vl = sum(1 for _, l in vlines if l)
+        hbt = min(plot_h * 0.30, 13.0 if n_vl == 1 else 21.5) if n_vl else 0.0
+        sh = (plot_h - hbt) / n_rows; bh = min(22.0, (sh * 0.64) / ns)
+        for ri, rw in enumerate(table.rows):
+            ridx, kv, scy = rw.get("_row_idx", str(ri + 1)), rw.get(x_col, f"r{ri + 1}"), plot_y1 + hbt + (ri + 0.5) * sh
+            out.append(f'      <line id="tick-y-{_esc(letter)}-{ri}" x1="{_f(plot_x1 - 3.0)}" y1="{_f(scy)}" x2="{_f(plot_x1)}" y2="{_f(scy)}" stroke="#334155" stroke-width="0.80"/>')
+            out.append("      " + _render_multiline_text(f"ytick-lbl-{letter}-{ri}", [kv], plot_x1 - 5.5, scy + 2.2, 7.5, fs, 6.2, "#1E293B", anchor="end", all_bold=True))
+            for si, yc in enumerate(y_cols):
+                fv = _parse_float(rw.get(yc, ""))
+                if fv is None: continue
+                er = _parse_float(rw.get(err_cols[si], "")) if si < len(err_cols) else None
+                ev = abs(er) if er is not None else None
+                ck = kv if ns == 1 else yc; fh = cmap.get(ck, DATA_PALETTE[0])
+                by, vx = scy - (bh * ns) * 0.5 + si * bh, hx_to_pt(fv); bx, bw = min(vx, zx_pt), (0.0 if abs(vx - zx_pt) < 1e-6 else max(0.5, abs(vx - zx_pt)))
+                mid = f"mark-{letter}-r{ridx}" if ns == 1 else f"mark-{letter}-s{si}-r{ridx}"
+                mm = _mark_meta(letter, ridx, table.data_id, kv, ck, yc, fv, ev)
+                out.append(f'      <rect id="{_esc(mid)}" class="data-mark hbar-mark" {mm} x="{_f(bx)}" y="{_f(by)}" width="{_f(bw)}" height="{_f(bh)}" fill="{_esc(fh)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.65"/>')
+                ex, ex_lo = bx + bw, bx
+                if ev is not None and ev > 0:
+                    e1, e2 = hx_to_pt(max((y_min * 1.001) if x_scale == "log" else y_min, fv - ev)), hx_to_pt(min(y_max, fv + ev))
+                    _svg_errbar(out, mid, letter, kv, yc, err_cols[si] if si < len(err_cols) else "", ev, by + bh * 0.5, e1, e2, min(3.5, bh * 0.28), "#1E293B", horiz=True, ridx=ridx)
+                    ex, ex_lo = max(ex, e2), min(ex_lo, e1)
+                if n_rows * ns <= 14:
+                    _emit_val(f"val-{mid}", _format_tick_val(fv, False), min(r.x2 - 4.0, ex + 3.5) if fv >= 0 else max(plot_x1 + 3.0, ex_lo - 3.5), by + bh * 0.5 + 2.0, 5.9, "start" if fv >= 0 else "end")
 
-    elif chart == "line" and n_rows > 0:
-        x_nums = [_parse_float(row.get(x_col, "")) for row in table.rows]
-        numeric_x = all(v is not None for v in x_nums)
-        if numeric_x and len(set(x_nums)) > 1:
-            x_min_v = min(v for v in x_nums if v is not None)
-            x_max_v = max(v for v in x_nums if v is not None)
-            pad_in = plot_w * 0.06
-            use_log_x = (x_min_v > 0.0 and (x_max_v / x_min_v) >= 100.0)
-            if use_log_x:
-                lx_min = math.log10(x_min_v)
-                lx_span = (math.log10(x_max_v) - lx_min) or 1.0
+    elif chart == "stacked_bar" and n_rows > 0:
+        sw = plot_w / n_rows; bw = min(40.0, sw * 0.58)
+        has_ps = any(sum(1 for yc in y_cols if (_parse_float(rw.get(yc, "")) or 0.0) > 1e-12) >= 2 for rw in table.rows)
+        has_ns = any(sum(1 for yc in y_cols if (_parse_float(rw.get(yc, "")) or 0.0) < -1e-12) >= 2 for rw in table.rows)
+        for ri, rw in enumerate(table.rows):
+            ridx, kv, scx = rw.get("_row_idx", str(ri + 1)), rw.get(x_col, f"r{ri + 1}"), plot_x1 + (ri + 0.5) * sw
+            cat_cx[kv], cat_top[kv] = scx, plot_y2
+            _svg_cat_xtick(out, letter, ri, scx, plot_y2, kv, rotate_xt, fs)
+            bx, pa, na, np_c, nn_c = scx - bw * 0.5, 0.0, 0.0, 0, 0
+            for si, yc in enumerate(y_cols):
+                fv = _parse_float(rw.get(yc, ""))
+                if fv is None: continue
+                fh = cmap.get(yc, DATA_PALETTE[si % len(DATA_PALETTE)]); mid = f"mark-{letter}-s{si}-r{ridx}"
+                if fv >= 0:
+                    yt, yb = y_to_pt(pa + fv), y_to_pt(pa); bh = 0.0 if abs(fv) < 1e-12 else max(0.25, yb - yt)
+                    sg, bv = "pos", pa; pa += fv; np_c += (1 if abs(fv) > 1e-12 else 0); cat_top[kv] = min(cat_top[kv], yt)
+                else:
+                    yt, yb = y_to_pt(na), y_to_pt(na + fv); bh = max(0.25, yb - yt); sg, bv = "neg", na; na += fv; nn_c += 1
+                out.append(f'      <rect id="{_esc(mid)}" class="data-mark stacked-mark" {_mark_meta(letter, ridx, table.data_id, kv, yc, yc, fv)} data-base="{_f_exact(bv)}" data-sign="{sg}" x="{_f(bx)}" y="{_f(yt)}" width="{_f(bw)}" height="{_f(bh)}" fill="{_esc(fh)}" fill-opacity="0.88" stroke="#1E293B" stroke-width="0.60"/>')
+            if has_ps and np_c >= 1:
+                tp = max(plot_y1 + 6.0, y_to_pt(pa) - 3.5); cat_top[kv] = min(cat_top[kv], tp - 6.0)
+                _emit_val(f"tot-pos-{letter}-r{ridx}", _format_tick_val(pa, False), scx, tp, 5.9, "middle")
+            if has_ns and nn_c >= 1:
+                _emit_val(f"tot-neg-{letter}-r{ridx}", _format_tick_val(na, False), scx, min(plot_y2 - 2.0, y_to_pt(na) + 7.5), 5.9, "middle")
 
-                def x_to_pt(idx_r: int) -> float:
-                    xv = x_nums[idx_r]
-                    assert xv is not None
-                    return plot_x1 + pad_in + ((math.log10(xv) - lx_min) / lx_span) * (plot_w - 2.0 * pad_in)
-            else:
-                x_span = (x_max_v - x_min_v) or 1.0
+    elif chart == "box" and n_rows > 0:
+        gd = [(c, y_cols[0], [(rw.get("_row_idx", str(ri + 1)), c, fv) for ri, rw in enumerate(table.rows) if rw.get(x_col, "") == c for fv in [_parse_float(rw.get(y_cols[0], ""))] if fv is not None]) for c in categories] if box_long else [(yc, yc, [(rw.get("_row_idx", str(ri + 1)), rw.get(x_col, str(ri + 1)), fv) for ri, rw in enumerate(table.rows) for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in y_cols]
+        sw = plot_w / max(1, len(gd)); bw = min(34.0, sw * 0.46)
+        for gi, (gl, yc, pg) in enumerate(gd):
+            scx = plot_x1 + (gi + 0.5) * sw; cat_cx[gl], cat_top[gl] = scx, plot_y2; ch = cmap.get(gl, DATA_PALETTE[gi % len(DATA_PALETTE)])
+            _svg_cat_xtick(out, letter, gi, scx, plot_y2, gl, rotate_xt, fs)
+            vs = [v for _, _, v in pg]
+            if vs:
+                q1, med, q3 = _quantile(vs, 0.25), _quantile(vs, 0.5), _quantile(vs, 0.75); iqr = q3 - q1
+                wl, wh = min((v for v in vs if v >= q1 - 1.5 * iqr), default=min(vs)), max((v for v in vs if v <= q3 + 1.5 * iqr), default=max(vs))
+                yq1, ym, yq3, ywl, ywh = y_to_pt(q1), y_to_pt(med), y_to_pt(q3), y_to_pt(wl), y_to_pt(wh); cap = bw * 0.30
+                cat_top[gl] = min(ywh, y_to_pt(max(vs)) - 3.0)
+                out.append(f'      <line id="whisk-hi-{_esc(letter)}-{gi}" x1="{_f(scx)}" y1="{_f(ywh)}" x2="{_f(scx)}" y2="{_f(yq3)}" stroke="#334155" stroke-width="0.85"/>')
+                out.append(f'      <line id="whisk-lo-{_esc(letter)}-{gi}" x1="{_f(scx)}" y1="{_f(yq1)}" x2="{_f(scx)}" y2="{_f(ywl)}" stroke="#334155" stroke-width="0.85"/>')
+                out.append(f'      <line id="wcap-hi-{_esc(letter)}-{gi}" x1="{_f(scx - cap)}" y1="{_f(ywh)}" x2="{_f(scx + cap)}" y2="{_f(ywh)}" stroke="#334155" stroke-width="0.85"/>')
+                out.append(f'      <line id="wcap-lo-{_esc(letter)}-{gi}" x1="{_f(scx - cap)}" y1="{_f(ywl)}" x2="{_f(scx + cap)}" y2="{_f(ywl)}" stroke="#334155" stroke-width="0.85"/>')
+                out.append(f'      <rect id="box-{_esc(letter)}-{gi}" x="{_f(scx - bw * 0.5)}" y="{_f(yq3)}" width="{_f(bw)}" height="{_f(max(0.8, yq1 - yq3))}" fill="{_esc(ch)}" fill-opacity="0.24" stroke="{_esc(ch)}" stroke-width="1.05"/>')
+                out.append(f'      <line id="med-{_esc(letter)}-{gi}" x1="{_f(scx - bw * 0.5)}" y1="{_f(ym)}" x2="{_f(scx + bw * 0.5)}" y2="{_f(ym)}" stroke="#0F172A" stroke-width="1.35"/>')
+                for pi, (ridx, rk, fv) in enumerate(pg):
+                    jit = 0.0 if len(pg) <= 1 else (((pi % 5) - 2.0) / 2.0) * (bw * 0.24)
+                    out.append(f'      <circle id="mark-{_esc(letter)}-s{0 if box_long else gi}-r{ridx}" class="data-mark box-dot point-mark" {_mark_meta(letter, ridx, table.data_id, rk, gl, yc, fv)} cx="{_f(scx + jit)}" cy="{_f(y_to_pt(fv))}" r="2.10" fill="{_esc(ch)}" fill-opacity="0.88" stroke="none"/>')
 
-                def x_to_pt(idx_r: int) -> float:
-                    xv = x_nums[idx_r]
-                    assert xv is not None
-                    return plot_x1 + pad_in + ((xv - x_min_v) / x_span) * (plot_w - 2.0 * pad_in)
+    elif chart in ("line", "scatter") and n_rows > 0:
+        x_idx = (lambda ir: nx_pt(x_nums[ir])) if num_x else (lambda ir: plot_x1 + ((ir + 0.5) / max(1, n_rows)) * plot_w)  # type: ignore[arg-type]
+        if num_x and x_tks_o:
+            for ti, tv in enumerate(x_tks_o):
+                px = nx_pt(tv)
+                if plot_x1 - 0.5 <= px <= plot_x2 + 0.5:
+                    out.append(f'      <line id="tick-x-{_esc(letter)}-{ti}" x1="{_f(px)}" y1="{_f(plot_y2)}" x2="{_f(px)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>')
+                    out.append("      " + _render_multiline_text(f"xtick-lbl-{letter}-{ti}", [_format_tick_val(tv, x_scale == "log")], px, plot_y2 + 10.5, 8.0, fs, 6.2, "#1E293B", anchor="middle"))
+            if x_scale == "log" and x_min_o is not None and x_max_o is not None: _svg_minor_log_ticks(out, letter, "x", x_min_o, x_max_o, plot_y2, nx_pt)
         else:
-            def x_to_pt(idx_r: int) -> float:
-                return plot_x1 + ((idx_r + 0.5) / max(1, n_rows)) * plot_w
-
-        for r_i, row in enumerate(table.rows):
-            px = x_to_pt(r_i)
-            key_val = row.get(x_col, str(r_i + 1))
-            out.append(
-                f'      <line id="tick-x-{_esc(letter)}-{r_i}" x1="{_f(px)}" y1="{_f(plot_y2)}" '
-                f'x2="{_f(px)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>'
-            )
-            out.append(
-                "      "
-                + _render_multiline_text(
-                    f"xtick-lbl-{letter}-{r_i}",
-                    [key_val],
-                    px,
-                    plot_y2 + 10.5,
-                    8.0,
-                    font_stack,
-                    6.2,
-                    "#1E293B",
-                    anchor="middle",
-                )
-            )
-
-        for s_i, yc in enumerate(y_cols):
-            stroke_hex = cmap.get(yc, DATA_PALETTE[s_i % len(DATA_PALETTE)])
-            pts: list[tuple[float, float, str, str, float, Optional[float]]] = []
-            for r_i, row in enumerate(table.rows):
-                fv = _parse_float(row.get(yc, ""))
-                if fv is None:
-                    continue
-                ev_raw = _parse_float(row.get(err_cols[s_i], "")) if s_i < len(err_cols) else None
-                ev = abs(ev_raw) if ev_raw is not None else None
-                pts.append((x_to_pt(r_i), y_to_pt(fv), row.get("_row_idx", str(r_i + 1)), row.get(x_col, ""), fv, ev))
-            if len(pts) >= 2:
-                pstr = " ".join(f"{_f(px)},{_f(py)}" for px, py, *_ in pts)
-                out.append(
-                    f'      <polyline id="series-{_esc(letter)}-{s_i}" class="data-line" '
-                    f'points="{pstr}" fill="none" stroke="{_esc(stroke_hex)}" stroke-width="1.45" '
-                    f'stroke-linecap="round" stroke-linejoin="round"/>'
-                )
-            for px, py, row_idx, key_val, fv, ev in pts:
-                mark_id = f"mark-{letter}-s{s_i}-r{row_idx}"
+            for ri, rw in enumerate(table.rows):
+                px = x_idx(ri)
+                out.append(f'      <line id="tick-x-{_esc(letter)}-{ri}" x1="{_f(px)}" y1="{_f(plot_y2)}" x2="{_f(px)}" y2="{_f(plot_y2 + 3.0)}" stroke="#334155" stroke-width="0.80"/>')
+                out.append("      " + _render_multiline_text(f"xtick-lbl-{letter}-{ri}", [rw.get(x_col, str(ri + 1))], px, plot_y2 + 10.5, 8.0, fs, 6.2, "#1E293B", anchor="middle"))
+        ols_x: list[float] = []; ols_y: list[float] = []
+        for si, yc in enumerate(y_cols):
+            shx = cmap.get(yc, DATA_PALETTE[si % len(DATA_PALETTE)]); pts = []
+            for ri, rw in enumerate(table.rows):
+                fv = _parse_float(rw.get(yc, ""))
+                if fv is None: continue
+                er = _parse_float(rw.get(err_cols[si], "")) if (chart == "line" and si < len(err_cols)) else None
+                ev = abs(er) if er is not None else None
+                cs = (rw.get(cb_col, "") or yc) if (chart == "scatter" and cb_col) else yc
+                ch = cmap.get(cs, shx) if (chart == "scatter" and cb_col) else shx
+                shi = (categories.index(cs) if cs in categories else si) if (chart == "scatter" and cb_col) else si
+                pts.append((x_idx(ri), y_to_pt(fv), rw.get("_row_idx", str(ri + 1)), rw.get(x_col, ""), cs, fv, ev, shi, ch))
+                if num_x and x_nums[ri] is not None: ols_x.append(float(x_nums[ri])); ols_y.append(fv)  # type: ignore[arg-type]
+            if chart == "line" and len(pts) >= 2:
+                out.append(f'      <polyline id="series-{_esc(letter)}-{si}" class="data-line" points="{" ".join(f"{_f(p[0])},{_f(p[1])}" for p in pts)}" fill="none" stroke="{_esc(shx)}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>')
+            for px, py, ridx, kv, cs, fv, ev, shi, ch in pts:
+                mid = f"mark-{letter}-s{si}-r{ridx}"
                 if ev is not None and ev > 0:
-                    eb_y1 = y_to_pt(min(y_max, fv + ev))
-                    eb_y2 = y_to_pt(max(y_min, fv - ev))
-                    cap = 3.2
-                    out.append(
-                        f'      <line id="err-{_esc(mark_id)}" class="error-bar" '
-                        f'data-panel="{_esc(letter)}" data-key="{_esc(key_val)}" data-col="{_esc(yc)}" '
-                        f'data-err-col="{_esc(err_cols[s_i] if s_i < len(err_cols) else "")}" data-err="{_f_exact(ev)}" '
-                        f'x1="{_f(px)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(px)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
-                    )
-                    out.append(
-                        f'      <line id="errcap-t-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y1)}" '
-                        f'x2="{_f(px + cap)}" y2="{_f(eb_y1)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
-                    )
-                    out.append(
-                        f'      <line id="errcap-b-{_esc(mark_id)}" x1="{_f(px - cap)}" y1="{_f(eb_y2)}" '
-                        f'x2="{_f(px + cap)}" y2="{_f(eb_y2)}" stroke="{_esc(stroke_hex)}" stroke-width="0.90"/>'
-                    )
-                out.append(
-                    f'      <circle id="{_esc(mark_id)}" class="data-mark line-mark" '
-                    f'data-panel="{_esc(letter)}" data-row="r{row_idx}" data-source="{_esc(table.data_id)}:r{row_idx}" '
-                    f'data-key="{_esc(key_val)}" data-category="{_esc(yc)}" data-col="{_esc(yc)}" '
-                    f'data-value="{_f_exact(fv)}" cx="{_f(px)}" cy="{_f(py)}" r="2.20" '
-                    f'fill="{_esc(stroke_hex)}" stroke="none"/>'
-                )
+                    _svg_errbar(out, mid, letter, kv, yc, err_cols[si] if si < len(err_cols) else "", ev, px, y_to_pt(min(y_max, fv + ev)), y_to_pt(max((y_min * 1.001) if y_scale == "log" else y_min, fv - ev)), 3.2, ch, ridx=ridx)
+                cls = f"data-mark {chart}-mark" + (" point-mark" if shi % 4 == 1 else "")
+                out.append(_marker_svg(mid, cls, _mark_meta(letter, ridx, table.data_id, kv, cs, yc, fv, ev), px, py, shi, ch, 2.35))
+        if chart == "scatter" and fit_mode in ("ols", "linear") and num_x and x_min_o is not None and x_max_o is not None:
+            ols = _linear_ols(ols_x, ols_y)
+            if ols is not None:
+                ols_out = ols
+                if x_scale == "linear" and y_scale == "linear":
+                    cl = _clip_line_to_box(ols["slope"], ols["intercept"], x_min_o, x_max_o, y_min, y_max)
+                    if cl: out.append(f'      <line id="fit-ols-{_esc(letter)}" class="fit-ols" x1="{_f(nx_pt(cl[0]))}" y1="{_f(y_to_pt(cl[1]))}" x2="{_f(nx_pt(cl[2]))}" y2="{_f(y_to_pt(cl[3]))}" stroke="#334155" stroke-width="1.05" stroke-dasharray="4,2.5"/>')
+                else:
+                    fp = [f"{_f(nx_pt(xf))},{_f(y_to_pt(yf))}" for k in range(25) for xf in [(10.0 ** (lx_min + k / 24.0 * lx_sp)) if x_scale == "log" else (x_min_o + k / 24.0 * (x_max_o - x_min_o))] for yf in [ols["slope"] * xf + ols["intercept"]] if y_min <= yf <= y_max]
+                    if len(fp) >= 2: out.append(f'      <polyline id="fit-ols-{_esc(letter)}" class="fit-ols" points="{" ".join(fp)}" fill="none" stroke="#334155" stroke-width="1.05" stroke-dasharray="4,2.5"/>')
+                bxr, byr = (plot_x1 + 5.0 if ols["slope"] >= 0 else max(plot_x1 + 5.0, plot_x2 - 46.0)), plot_y1 + 10.0
+                out.append(f'      <rect id="fit-bg-{_esc(letter)}" x="{_f(bxr - 2.0)}" y="{_f(byr - 6.5)}" width="44.0" height="9.0" rx="1.80" fill="#FFFFFF" fill-opacity="0.88" stroke="#CBD5E1" stroke-width="0.50"/>')
+                out.append("      " + _render_multiline_text(f"fit-lbl-{letter}", [f"R^2 = {ols['r2']:.3f}"], bxr, byr, 7.5, fs, 6.0, "#1E293B", anchor="start", all_bold=True))
 
+    if sig_specs and cat_cx:
+        for si, (ca, cb, sl) in enumerate(sig_specs):
+            xa, xb = cat_cx.get(ca), cat_cx.get(cb)
+            if xa is None or xb is None or abs(xb - xa) < 1.0: continue
+            lx, hx = min(xa, xb), max(xa, xb)
+            bys = max(plot_y1 + 8.0, min((v for k, v in cat_top.items() if lx - 1 <= cat_cx.get(k, -1e9) <= hx + 1), default=plot_y1 + 20.0) - 4.0)
+            out.append(f'      <polyline id="sig-line-{_esc(letter)}-{si}" class="sig-bracket" points="{_f(lx)},{_f(bys + 3.0)} {_f(lx)},{_f(bys)} {_f(hx)},{_f(bys)} {_f(hx)},{_f(bys + 3.0)}" fill="none" stroke="#1E293B" stroke-width="0.75"/>')
+            out.append("      " + _render_multiline_text(f"sig-lbl-{letter}-{si}", [sl], 0.5 * (lx + hx), bys - 2.0, 7.0, fs, 6.2, "#0F172A", anchor="middle", all_bold=True))
+            for ck in list(cat_top):
+                if lx - 1 <= cat_cx.get(ck, -1e9) <= hx + 1: cat_top[ck] = min(cat_top[ck], bys - 8.5)
+
+    rl_lns, rl_lbs = _render_ref_lines_svg(letter, hlines, vlines, plot_x1, plot_x2, plot_y1, plot_y2, None if chart == "hbar" else y_to_pt, hx_to_pt if chart == "hbar" else (nx_pt if (num_x and x_min_o is not None) else None), None if chart == "hbar" else (y_min, y_max), (y_min, y_max) if chart == "hbar" else ((x_min_o, x_max_o) if (x_min_o is not None and x_max_o is not None) else None), fs)
+    out.extend(rl_lns); out.extend(val_out); out.extend(rl_lbs)
     out.append("    </g>")
-    return BoundPanel(
-        panel=placed_panel,
-        data_spec=data_spec,
-        table=table,
-        color_map=cmap,
-        svg_fragment="\n".join(out),
-        y_min=y_min,
-        y_max=y_max,
-        plot_rect=plot_rect,
-        y_ticks=list(ticks),
-    )
+    return BoundPanel(placed_panel, data_spec, table, cmap, "\n".join(out), y_min, y_max, plot_rect, list(ticks), x_min_o, x_max_o, y_scale, x_scale, x_tks_o, hlines, vlines, ols_out, sig_specs, hide_legend)
 
 
 def _tint_hex(hex_col: str, ratio: float = 0.84) -> str:
@@ -1604,201 +1597,76 @@ def _extract_sheet_arg(dspec: DataSpec) -> str:
     return ""
 
 
-def apply_data_node_fills(
-    layout: FigureLayout,
-    input_dir: Optional[Path] = None,
-    work_dir: Optional[Path] = None,
-    table_overrides: Optional[dict[str, TableData]] = None,
-) -> tuple[dict[str, TableData], dict[str, str], list[str]]:
-    """Apply `data ... map=fill` table bindings to matching schematic nodes deterministically.
+def _load_cached_table(dspec: DataSpec, cache: dict[str, TableData], errors: list[str], input_dir: Optional[Path], work_dir: Optional[Path]) -> Optional[TableData]:
+    if dspec.id in cache: return cache[dspec.id]
+    if any(e.startswith(f"Data {dspec.id}:") for e in errors): return None
+    tp = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
+    if tp is None: errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found"); return None
+    try:
+        cache[dspec.id] = load_table(tp, data_id=dspec.id, sheet=_extract_sheet_arg(dspec), cols=dspec.cols, block=dspec.block, key_hint=dspec.key, value_hint=dspec.value)
+        return cache[dspec.id]
+    except Exception as exc:
+        errors.append(f"Data {dspec.id}: failed to load {dspec.file!r}: {exc}"); return None
 
-    Returns (loaded_tables, matched_node_colors, errors).
-    """
-    tables_cache: dict[str, TableData] = dict(table_overrides or {})
-    matched_colors: dict[str, str] = {}
-    errors: list[str] = []
 
-    for dspec in layout.ledger.data:
-        if dspec.id not in tables_cache:
-            tpath = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
-            if tpath is None:
-                errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found")
-                continue
-            try:
-                tables_cache[dspec.id] = load_table(
-                    tpath,
-                    data_id=dspec.id,
-                    sheet=_extract_sheet_arg(dspec),
-                    cols=dspec.cols,
-                    block=dspec.block,
-                    key_hint=dspec.key,
-                    value_hint=dspec.value,
-                )
-            except Exception as exc:
-                errors.append(f"Data {dspec.id}: failed to load {dspec.file!r}: {exc}")
-                continue
-        if dspec.map_target.lower() != "fill":
-            continue
-        table = tables_cache[dspec.id]
-        x_col = _resolve_col_selector(dspec.key or (table.columns[0] if table.columns else ""), table)
-        if not x_col:
-            continue
-        cats = [r.get(x_col, "") for r in table.rows if r.get(x_col, "")]
-        cmap = build_color_map(cats)
-        cat_lookup = {c.strip().lower(): (c, cmap[c]) for c in cats}
+def apply_data_node_fills(layout: FigureLayout, input_dir: Optional[Path] = None, work_dir: Optional[Path] = None, table_overrides: Optional[dict[str, TableData]] = None) -> tuple[dict[str, TableData], dict[str, str], list[str]]:
+    cache: dict[str, TableData] = dict(table_overrides or {}); matched: dict[str, str] = {}; errors: list[str] = []; fgs: list[tuple[str, list[tuple[str, str, str]]]] = []
+    for ds in layout.ledger.data:
+        tbl = _load_cached_table(ds, cache, errors, input_dir, work_dir)
+        if tbl is None or ds.map_target.lower() != "fill": continue
+        xc = _resolve_col_selector(ds.key or (tbl.columns[0] if tbl.columns else ""), tbl)
+        if not xc: continue
+        cats = [r.get(xc, "") for r in tbl.rows if r.get(xc, "")]; cm = build_color_map(cats)
+        lk = {c.strip().lower(): (c, cm[c]) for c in cats}; mc: list[tuple[str, str, str]] = []; sc: set[str] = set()
         for pn in layout.nodes:
-            if pn.spec.color:
-                continue  # Respect explicit node color override
-            nid_l = pn.spec.id.strip().lower()
-            lbl_l = pn.spec.label.strip().lower()
-            hit = cat_lookup.get(nid_l) or cat_lookup.get(lbl_l)
-            if hit is None:
-                for ck, val in cat_lookup.items():
-                    if len(ck) >= 3 and (ck in lbl_l or lbl_l.startswith(ck)):
-                        hit = val
-                        break
+            if pn.spec.color: continue
+            nl, ll = pn.spec.id.strip().lower(), pn.spec.label.strip().lower()
+            hit = lk.get(nl) or lk.get(ll) or next((v for ck, v in lk.items() if len(ck) >= 3 and (ck in ll or ll.startswith(ck))), None)
             if hit is not None:
-                _, stroke_hex = hit
-                pn.stroke = stroke_hex
-                pn.fill = _tint_hex(stroke_hex, 0.84)
-                matched_colors[pn.spec.id] = stroke_hex
-    return tables_cache, matched_colors, errors
+                cn, sh = hit; pn.stroke, pn.fill = sh, _tint_hex(sh, 0.84); matched[pn.spec.id] = sh
+                if cn not in sc: sc.add(cn); mc.append((cn, sh, pn.fill))
+        if getattr(ds, "explicit_map", False) and mc: fgs.append(((ds.legend or _format_sci_label(xc) or "Data fill").strip(), mc))
+    if fgs: attach_fill_legend(layout, fgs)
+    return cache, matched, errors
 
 
-def build_data_panels(
-    layout: FigureLayout,
-    input_dir: Optional[Path] = None,
-    work_dir: Optional[Path] = None,
-    table_overrides: Optional[dict[str, TableData]] = None,
-) -> tuple[dict[str, str], list[BoundPanel], list[str]]:
-    """Load tables for all ledger directives/panels, apply map=fill to nodes, and render panel SVGs.
-
-    Returns (extra_panel_svgs, bound_panels, errors).
-    """
-    dmap = layout.ledger.data_map()
-    extra_svgs: dict[str, str] = {}
-    bound: list[BoundPanel] = []
-    tables_cache, _, errors = apply_data_node_fills(
-        layout, input_dir=input_dir, work_dir=work_dir, table_overrides=table_overrides
-    )
-
+def build_data_panels(layout: FigureLayout, input_dir: Optional[Path] = None, work_dir: Optional[Path] = None, table_overrides: Optional[dict[str, TableData]] = None) -> tuple[dict[str, str], list[BoundPanel], list[str]]:
+    dmap, extra, bound = layout.ledger.data_map(), {}, []
+    cache, _, errors = apply_data_node_fills(layout, input_dir=input_dir, work_dir=work_dir, table_overrides=table_overrides)
     for pp in layout.panels:
-        dspec = dmap.get(pp.spec.data_id)
-        if dspec is None:
-            errors.append(f"Panel {pp.spec.id}: missing data directive {pp.spec.data_id!r}")
-            continue
-        if dspec.id not in tables_cache:
-            if any(e.startswith(f"Data {dspec.id}:") for e in errors):
-                continue
-            tpath = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
-            if tpath is None:
-                errors.append(f"Data {dspec.id}: table file {dspec.file!r} not found")
-                continue
-            try:
-                tables_cache[dspec.id] = load_table(
-                    tpath,
-                    data_id=dspec.id,
-                    sheet=_extract_sheet_arg(dspec),
-                    cols=dspec.cols,
-                    block=dspec.block,
-                    key_hint=dspec.key,
-                    value_hint=dspec.value,
-                )
-            except Exception as exc:
-                errors.append(f"Data {dspec.id}: failed to load {dspec.file!r}: {exc}")
-                continue
-        table = tables_cache[dspec.id]
-        bp = render_data_panel_svg(pp, dspec, table, font_family=layout.font_family)
-        extra_svgs[pp.spec.id] = bp.svg_fragment
-        bound.append(bp)
-
-    return extra_svgs, bound, errors
+        ds = dmap.get(pp.spec.data_id)
+        if ds is None: errors.append(f"Panel {pp.spec.id}: missing data directive {pp.spec.data_id!r}"); continue
+        tbl = _load_cached_table(ds, cache, errors, input_dir, work_dir)
+        if tbl is None: continue
+        bp = render_data_panel_svg(pp, ds, tbl, font_family=layout.font_family)
+        extra[pp.spec.id] = bp.svg_fragment; bound.append(bp)
+    return extra, bound, errors
 
 
-def build_data_content_map_entries(
-    bound_panels: list[BoundPanel],
-    *,
-    version: str = "v1",
-    export_checks: Optional[dict[str, dict[str, Optional[bool]]]] = None,
-) -> list[dict[str, Any]]:
-    """Build lossless per-mark data_mark and error_bar provenance entries for content_map.json."""
-    entries: list[dict[str, Any]] = []
-    ec_map = export_checks or {}
+def build_data_content_map_entries(bound_panels: list[BoundPanel], *, version: str = "v1", export_checks: Optional[dict[str, dict[str, Optional[bool]]]] = None) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []; ec_map = export_checks or {}
     for bp in bound_panels:
-        letter = bp.panel.letter
-        chart = (bp.panel.spec.chart or "bar").lower()
-        x_col = _resolve_col_selector(
-            bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""),
-            bp.table,
-        )
-        y_cols = [
-            _resolve_col_selector(c.strip(), bp.table)
-            for c in (bp.panel.spec.y or bp.data_spec.value).split(",")
-            if c.strip()
-        ]
-        err_spec = bp.panel.spec.err or bp.data_spec.err
-        err_cols = [
-            _resolve_col_selector(c.strip(), bp.table)
-            for c in err_spec.split(",")
-            if c.strip()
-        ] if err_spec else []
-        src_file = bp.data_spec.file or (bp.table.path.name if bp.table.path else "")
-        sheet = bp.table.sheet_name or bp.data_spec.sheet or ""
-        data_id = bp.data_spec.id or bp.table.data_id or "D"
-
-        for r_i, row in enumerate(bp.table.rows):
-            row_idx = str(row.get("_row_idx", str(r_i + 1)))
-            k_val = row.get(x_col, "")
-            for s_idx, yc in enumerate(y_cols):
-                fv = _parse_float(row.get(yc, ""))
-                if fv is None:
-                    continue
-                if chart == "bar" and len(y_cols) == 1:
-                    mark_id = f"mark-{letter}-r{row_idx}"
-                    cat_lbl = k_val
-                else:
-                    mark_id = f"mark-{letter}-s{s_idx}-r{row_idx}"
-                    cat_lbl = yc
-                loc = f"{src_file}" + (f"#{sheet}" if sheet else "") + f" r{row_idx} ({x_col}={k_val}, {yc}={row.get(yc, '')})"
-                src_id = f"{data_id}:r{row_idx}"
-                entries.append({
-                    "id": mark_id,
-                    "kind": "data_mark",
-                    "panel": letter,
-                    "label": f"{cat_lbl}: {k_val} = {_format_num(fv)}",
-                    "source_id": src_id,
-                    "source_file": src_file,
-                    "sheet": sheet,
-                    "key_col": x_col,
-                    "key_value": k_val,
-                    "value_col": yc,
-                    "value": fv,
-                    "locator": loc,
-                    "version": version,
-                    "export_check": ec_map.get(mark_id, ec_map.get(f"panel-{letter}", {})),
-                })
-                if s_idx < len(err_cols) and err_cols[s_idx]:
-                    ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                    ev_f = abs(ev_raw) if ev_raw is not None else None
-                    if ev_f is not None and ev_f > 0:
-                        err_id = f"err-{mark_id}"
-                        err_loc = f"{src_file}" + (f"#{sheet}" if sheet else "") + f" r{row_idx} ({x_col}={k_val}, {err_cols[s_idx]}={row.get(err_cols[s_idx], '')})"
-                        entries.append({
-                            "id": err_id,
-                            "kind": "error_bar",
-                            "panel": letter,
-                            "label": f"{cat_lbl}: {k_val} +/- {_format_num(ev_f)}",
-                            "source_id": src_id,
-                            "source_file": src_file,
-                            "sheet": sheet,
-                            "key_col": x_col,
-                            "key_value": k_val,
-                            "err_col": err_cols[s_idx],
-                            "value": ev_f,
-                            "locator": err_loc,
-                            "version": version,
-                            "export_check": ec_map.get(err_id, ec_map.get(f"panel-{letter}", {})),
-                        })
+        lt, ch = bp.panel.letter, (bp.panel.spec.chart or "bar").lower()
+        xc = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
+        ycs = [_resolve_col_selector(c.strip(), bp.table) for c in (bp.panel.spec.y or bp.data_spec.value).split(",") if c.strip()]
+        es = bp.panel.spec.err or bp.data_spec.err
+        ecs = [_resolve_col_selector(c.strip(), bp.table) for c in es.split(",") if c.strip()] if es else []
+        sf, sh, did = bp.data_spec.file or (bp.table.path.name if bp.table.path else ""), bp.table.sheet_name or bp.data_spec.sheet or "", bp.data_spec.id or bp.table.data_id or "D"
+        sp = f"{sf}#{sh}" if sh else sf
+        for ri, rw in enumerate(bp.table.rows):
+            ridx, kv = str(rw.get("_row_idx", str(ri + 1))), rw.get(xc, ""); sid = f"{did}:r{ridx}"
+            for si, yc in enumerate(ycs):
+                fv = _parse_float(rw.get(yc, ""))
+                if fv is None: continue
+                if ch in ("bar", "hbar") and len(ycs) == 1: mid, cl = f"mark-{lt}-r{ridx}", kv
+                elif ch == "box" and len(ycs) == 1: mid, cl = f"mark-{lt}-s0-r{ridx}", kv
+                else: mid, cl = f"mark-{lt}-s{si}-r{ridx}", yc
+                entries.append({"id": mid, "kind": "data_mark", "panel": lt, "label": f"{cl}: {kv} = {_format_num(fv)}", "source_id": sid, "source_file": sf, "sheet": sh, "key_col": xc, "key_value": kv, "value_col": yc, "value": fv, "locator": f"{sp} r{ridx} ({xc}={kv}, {yc}={rw.get(yc, '')})", "version": version, "export_check": ec_map.get(mid, ec_map.get(f"panel-{lt}", {}))})
+                if ch in ("bar", "hbar", "line") and si < len(ecs) and ecs[si]:
+                    er = _parse_float(rw.get(ecs[si], "")); ev = abs(er) if er is not None else None
+                    if ev is not None and ev > 0:
+                        eid = f"err-{mid}"
+                        entries.append({"id": eid, "kind": "error_bar", "panel": lt, "label": f"{cl}: {kv} +/- {_format_num(ev)}", "source_id": sid, "source_file": sf, "sheet": sh, "key_col": xc, "key_value": kv, "err_col": ecs[si], "value": ev, "locator": f"{sp} r{ridx} ({xc}={kv}, {ecs[si]}={rw.get(ecs[si], '')})", "version": version, "export_check": ec_map.get(eid, ec_map.get(f"panel-{lt}", {}))})
     return entries
 
 
@@ -1928,58 +1796,81 @@ def _local_tag(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
-def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -> dict[tuple[str, str, str], float]:
-    """Read back plotted numerical values STRICTLY from SVG mark geometry (y/cy vs axis scale).
+def _pt_to_data_val(pt: float, p0: float, p1: float, vmin: float, vmax: float, is_log: bool, invert: bool) -> float:
+    span = p1 - p0
+    if abs(span) <= 1e-9: return vmin
+    frac = ((p1 - pt) / span) if invert else ((pt - p0) / span)
+    if is_log:
+        l0, l1 = math.log10(max(vmin, 1e-12)), math.log10(max(vmax, 1e-11))
+        return 10.0 ** (l0 + frac * (l1 - l0))
+    return vmin + frac * (vmax - vmin)
 
-    Returns {(panel_letter, row_key, col_name): geom_value}.
-    """
+
+def _val_matches(obs: Optional[float], exp: float, lo: float, hi: float, is_log: bool, *, rel_lin: float = 0.015, extra_tol: float = 0.0) -> bool:
+    if obs is None: return False
+    if is_log:
+        return (abs(math.log10(obs) - math.log10(exp)) if (obs > 0.0 and exp > 0.0) else abs(obs - exp)) <= max(0.025, extra_tol)
+    return abs(obs - exp) <= max(0.025, rel_lin * ((hi - lo) or 1.0), extra_tol)
+
+
+def _ep_matches(ep: Optional[tuple[float, float]], exp_v: float, ev: float, vmin: float, vmax: float, is_log: bool, *, rel_lin: float = 0.015, extra_tol: float = 0.0) -> tuple[bool, float, float]:
+    eh, el = min(vmax, exp_v + ev), max((vmin * 1.001) if is_log else vmin, exp_v - ev)
+    ok = ep is not None and _val_matches(ep[0], eh, vmin, vmax, is_log, rel_lin=rel_lin, extra_tol=extra_tol) and _val_matches(ep[1], el, vmin, vmax, is_log, rel_lin=rel_lin, extra_tol=extra_tol)
+    return ok, el, eh
+
+
+def _extract_geometry_impl(svg_text: str, panel_letter: Optional[str] = None) -> tuple[dict[tuple[str, str, str], float], dict[tuple[str, str, str], float]]:
     root = ET.fromstring(svg_text)
-    out: dict[tuple[str, str, str], float] = {}
-
+    by_key: dict[tuple[str, str, str], float] = {}; by_row: dict[tuple[str, str, str], float] = {}
     for el in root.iter():
-        if el.attrib.get("data-kind") != "panel":
-            continue
+        if el.attrib.get("data-kind") != "panel": continue
         pid = el.attrib.get("id", "")
-        letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else el.attrib.get("data-panel-id", "")
-        if panel_letter and letter != panel_letter:
-            continue
-        if "data-y-min" not in el.attrib or "data-plot-y1" not in el.attrib:
-            continue
-        y_min = float(el.attrib["data-y-min"])
-        y_max = float(el.attrib["data-y-max"])
-        plot_y1 = float(el.attrib["data-plot-y1"])
-        plot_y2 = float(el.attrib["data-plot-y2"])
-        plot_h = plot_y2 - plot_y1
-        if plot_h <= 1e-6:
-            continue
-        if "data-zero-y" in el.attrib:
-            zero_y = float(el.attrib["data-zero-y"])
-        else:
-            zv = min(max(y_min, 0.0), y_max)
-            zero_y = plot_y2 - ((zv - y_min) / ((y_max - y_min) or 1.0)) * plot_h
+        lt = pid.replace("panel-", "", 1) if pid.startswith("panel-") else el.attrib.get("data-panel-id", "")
+        if (panel_letter and lt != panel_letter) or "data-y-min" not in el.attrib or "data-plot-y1" not in el.attrib: continue
+        ch = el.attrib.get("data-chart", "bar").lower()
+        y0, y1 = float(el.attrib["data-y-min"]), float(el.attrib["data-y-max"])
+        ylg = el.attrib.get("data-y-scale", "linear").lower() == "log"
+        py1, py2 = float(el.attrib["data-plot-y1"]), float(el.attrib["data-plot-y2"]); ph = py2 - py1
+        if ph <= 1e-6: continue
+        zy = float(el.attrib["data-zero-y"]) if "data-zero-y" in el.attrib else py2 - ((min(max(y0, 0.0), y1) - y0) / ((y1 - y0) or 1.0)) * ph
+        xlg = el.attrib.get("data-x-scale", "linear").lower() == "log"
+        x0, x1 = float(el.attrib.get("data-x-min", y0)), float(el.attrib.get("data-x-max", y1))
+        px1, px2 = float(el.attrib.get("data-plot-x1", 0.0)), float(el.attrib.get("data-plot-x2", 1.0))
+        zx = float(el.attrib.get("data-zero-x", px1))
+        for c in el.iter():
+            cls = c.attrib.get("class", "")
+            if "data-mark" not in cls: continue
+            tag, k, col, rid = _local_tag(c.tag), c.attrib.get("data-key", ""), c.attrib.get("data-col", ""), c.attrib.get("data-row", "")
+            val: Optional[float] = None
+            if ("point-mark" in cls) or tag in ("circle", "polygon"):
+                py = (float(c.attrib["cy"]) if (tag == "circle" and "cy" in c.attrib) else (float(c.attrib["y"]) + 0.5 * float(c.attrib.get("height", "0")) if (tag == "rect" and "y" in c.attrib) else None))
+                if py is None and tag == "polygon" and "points" in c.attrib:
+                    ys = [float(p.split(",")[1]) for p in c.attrib["points"].split() if "," in p]
+                    py = 0.5 * (min(ys) + max(ys)) if ys else None
+                if py is not None: val = _pt_to_data_val(py, py1, py2, y0, y1, ylg, True)
+            elif tag == "rect" and (ch == "hbar" or "hbar-mark" in cls) and "x" in c.attrib:
+                bx, bw = float(c.attrib["x"]), float(c.attrib.get("width", "0"))
+                rx = bx if (not xlg and x0 < 0.0 and abs((bx + bw) - zx) <= 0.85 and bx < zx - 0.85) else (bx + bw)
+                val = _pt_to_data_val(rx, px1, px2, x0, x1, xlg, False)
+            elif tag == "rect" and (ch == "stacked_bar" or "stacked-mark" in cls) and "height" in c.attrib:
+                bh = float(c.attrib.get("height", "0")); mag = (bh / ph) * (y1 - y0)
+                val = -mag if ((c.attrib.get("data-sign") == "neg") or (y0 < 0.0 and float(c.attrib.get("y", "0")) >= zy - 0.5 and bh > 0.5)) else mag
+            elif tag == "rect" and "y" in c.attrib:
+                ty, bh = float(c.attrib["y"]), float(c.attrib.get("height", "0"))
+                ry = (ty + bh) if (not ylg and y0 < 0.0 and abs(ty - zy) <= 0.85 and (ty + bh) > zy + 0.85) else ty
+                val = _pt_to_data_val(ry, py1, py2, y0, y1, ylg, True)
+            if val is not None:
+                by_key[(lt, k, col)] = val
+                if rid: by_row[(lt, rid, col)] = val
+    return by_key, by_row
 
-        for child in el.iter():
-            cls = child.attrib.get("class", "")
-            if "data-mark" not in cls:
-                continue
-            tag = _local_tag(child.tag)
-            key = child.attrib.get("data-key", "")
-            col = child.attrib.get("data-col", "")
-            if tag == "rect" and "y" in child.attrib:
-                top_y = float(child.attrib["y"])
-                bh = float(child.attrib.get("height", "0"))
-                # Negative bars start at zero_y and extend downward to top_y + height!
-                if y_min < 0.0 and abs(top_y - zero_y) <= 0.85 and (top_y + bh) > zero_y + 0.85:
-                    ref_y = top_y + bh
-                else:
-                    ref_y = top_y
-                val = y_min + ((plot_y2 - ref_y) / plot_h) * (y_max - y_min)
-                out[(letter, key, col)] = val
-            elif tag == "circle" and "cy" in child.attrib:
-                cy = float(child.attrib["cy"])
-                val = y_min + ((plot_y2 - cy) / plot_h) * (y_max - y_min)
-                out[(letter, key, col)] = val
-    return out
+
+def extract_geometry_values(svg_text: str, panel_letter: Optional[str] = None) -> dict[tuple[str, str, str], float]:
+    return _extract_geometry_impl(svg_text, panel_letter=panel_letter)[0]
+
+
+def extract_geometry_values_by_row(svg_text: str, panel_letter: Optional[str] = None) -> dict[tuple[str, str, str], float]:
+    return _extract_geometry_impl(svg_text, panel_letter=panel_letter)[1]
 
 
 _COL_GENERIC_TOKS = {
@@ -2084,60 +1975,43 @@ def check_paired_error_column(y_col: str, err_col: str, table: TableData) -> Opt
     return None
 
 
-def extract_error_bar_endpoints(
-    svg_text: str,
-    panel_letter: Optional[str] = None,
-) -> dict[tuple[str, str, str], tuple[float, float]]:
-    """Read back rendered error-bar upper/lower data endpoints (hi_val, lo_val) strictly from SVG <line> geometry."""
+def _extract_error_bar_impl(svg_text: str, panel_letter: Optional[str] = None) -> tuple[dict[tuple[str, str, str], tuple[float, float]], dict[tuple[str, str, str], tuple[float, float]]]:
     root = ET.fromstring(svg_text)
-    out: dict[tuple[str, str, str], tuple[float, float]] = {}
-
+    out: dict[tuple[str, str, str], tuple[float, float]] = {}; by_row: dict[tuple[str, str, str], tuple[float, float]] = {}
     for el in root.iter():
-        if el.attrib.get("data-kind") != "panel":
-            continue
+        if el.attrib.get("data-kind") != "panel": continue
         pid = el.attrib.get("id", "")
-        letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else el.attrib.get("data-panel-id", "")
-        if panel_letter and letter != panel_letter:
-            continue
-        if "data-y-min" not in el.attrib or "data-plot-y1" not in el.attrib:
-            continue
-        y_min = float(el.attrib["data-y-min"])
-        y_max = float(el.attrib["data-y-max"])
-        plot_y1 = float(el.attrib["data-plot-y1"])
-        plot_y2 = float(el.attrib["data-plot-y2"])
-        plot_h = plot_y2 - plot_y1
-        if plot_h <= 1e-6:
-            continue
+        lt = pid.replace("panel-", "", 1) if pid.startswith("panel-") else el.attrib.get("data-panel-id", "")
+        if (panel_letter and lt != panel_letter) or "data-y-min" not in el.attrib or "data-plot-y1" not in el.attrib: continue
+        ch = el.attrib.get("data-chart", "bar").lower()
+        y0, y1 = float(el.attrib["data-y-min"]), float(el.attrib["data-y-max"])
+        ylg = el.attrib.get("data-y-scale", "linear").lower() == "log"
+        py1, py2 = float(el.attrib["data-plot-y1"]), float(el.attrib["data-plot-y2"])
+        if py2 - py1 <= 1e-6: continue
+        xlg = el.attrib.get("data-x-scale", "linear").lower() == "log"
+        x0, x1 = float(el.attrib.get("data-x-min", y0)), float(el.attrib.get("data-x-max", y1))
+        px1, px2 = float(el.attrib.get("data-plot-x1", 0.0)), float(el.attrib.get("data-plot-x2", 1.0))
+        mm = {c.attrib["id"]: (c.attrib.get("data-key", ""), c.attrib.get("data-col", ""), c.attrib.get("data-row", "")) for c in el.iter() if "data-mark" in c.attrib.get("class", "") and c.attrib.get("id")}
+        for c in el.iter():
+            eid = c.attrib.get("id", "")
+            if ("error-bar" not in c.attrib.get("class", "") and not eid.startswith("err-mark-")) or _local_tag(c.tag) != "line": continue
+            k, col, rid = c.attrib.get("data-key", ""), c.attrib.get("data-col", ""), c.attrib.get("data-row", "")
+            if eid.startswith("err-") and eid[4:] in mm:
+                mk, mc, mr = mm[eid[4:]]
+                k, col, rid = k or mk, col or mc, rid or mr
+            if ch == "hbar" and "x1" in c.attrib and "x2" in c.attrib:
+                v1, v2 = _pt_to_data_val(float(c.attrib["x1"]), px1, px2, x0, x1, xlg, False), _pt_to_data_val(float(c.attrib["x2"]), px1, px2, x0, x1, xlg, False)
+            elif "y1" in c.attrib and "y2" in c.attrib:
+                v1, v2 = _pt_to_data_val(float(c.attrib["y1"]), py1, py2, y0, y1, ylg, True), _pt_to_data_val(float(c.attrib["y2"]), py1, py2, y0, y1, ylg, True)
+            else: continue
+            pr = (v1, v2) if v1 >= v2 else (v2, v1)
+            out[(lt, k, col)] = pr
+            if rid: by_row[(lt, rid, col)] = pr
+    return out, by_row
 
-        # Build fallback map mark_id -> (key, col) for SVGs without data-key on err line
-        mark_meta: dict[str, tuple[str, str]] = {}
-        for ch in el.iter():
-            if "data-mark" in ch.attrib.get("class", ""):
-                mid = ch.attrib.get("id", "")
-                if mid:
-                    mark_meta[mid] = (ch.attrib.get("data-key", ""), ch.attrib.get("data-col", ""))
 
-        for ch in el.iter():
-            cls = ch.attrib.get("class", "")
-            eid = ch.attrib.get("id", "")
-            if "error-bar" not in cls and not eid.startswith("err-mark-"):
-                continue
-            if _local_tag(ch.tag) != "line" or "y1" not in ch.attrib or "y2" not in ch.attrib:
-                continue
-            key = ch.attrib.get("data-key", "")
-            col = ch.attrib.get("data-col", "")
-            if (not key or not col) and eid.startswith("err-"):
-                mk = mark_meta.get(eid[4:])
-                if mk:
-                    key = key or mk[0]
-                    col = col or mk[1]
-            y1_pt = float(ch.attrib["y1"])
-            y2_pt = float(ch.attrib["y2"])
-            v1 = y_min + ((plot_y2 - y1_pt) / plot_h) * (y_max - y_min)
-            v2 = y_min + ((plot_y2 - y2_pt) / plot_h) * (y_max - y_min)
-            hi_v, lo_v = (v1, v2) if v1 >= v2 else (v2, v1)
-            out[(letter, key, col)] = (hi_v, lo_v)
-    return out
+def extract_error_bar_endpoints(svg_text: str, panel_letter: Optional[str] = None) -> dict[tuple[str, str, str], tuple[float, float]]:
+    return _extract_error_bar_impl(svg_text, panel_letter=panel_letter)[0]
 
 
 _ERR_KW_RE = re.compile(r"\b(?:sd|s\.d\.|se|sem|s\.e\.(?:m\.)?|err(?:or)?|std(?:\s*dev)?|uncertainty)\b|标准差|误差", re.IGNORECASE)
@@ -2787,655 +2661,271 @@ def verify_data_svg(
     d_errs = list(data_errors or [])
 
     if not bound_panels:
+        dt_meta = (("DT1", "legend equals used set"), ("DT2", "categories equal data"), ("DT3", "distinct category colors"), ("DT4", "plotted marks & error bars equal table cells"))
         if declared_panel_count > 0 or d_errs:
-            reason_s = "; ".join(d_errs[:3]) if d_errs else f"{declared_panel_count} declared panel(s) produced 0 plotted marks"
-            for cid, target in (
-                ("DT1", "legend equals used set"),
-                ("DT2", "categories equal data"),
-                ("DT3", "distinct category colors"),
-                ("DT4", "plotted marks & error bars equal table cells"),
-            ):
-                checks.append({
-                    "id": cid,
-                    "target": target,
-                    "method": "svg_geometry_audit",
-                    "expected": "all declared panels bound with plotted marks",
-                    "observed": f"0 bound panels ({reason_s})",
-                    "verdict": "fail",
-                })
-            return checks
-        for cid, target in (
-            ("DT1", "legend equals used set"),
-            ("DT2", "categories equal data"),
-            ("DT3", "distinct category colors"),
-            ("DT4", "plotted marks & error bars equal table cells"),
-        ):
-            checks.append({
-                "id": cid,
-                "target": target,
-                "method": "svg_geometry_audit",
-                "expected": "n/a",
-                "observed": "no data panels",
-                "verdict": "not_run",
-                "reason": "figure has no bound data panels",
-            })
-        return checks
+            rs = "; ".join(d_errs[:3]) if d_errs else f"{declared_panel_count} declared panel(s) produced 0 plotted marks"
+            return [{"id": c, "target": t, "method": "svg_geometry_audit", "expected": "all declared panels bound with plotted marks", "observed": f"0 bound panels ({rs})", "verdict": "fail"} for c, t in dt_meta]
+        return [{"id": c, "target": t, "method": "svg_geometry_audit", "expected": "n/a", "observed": "no data panels", "verdict": "not_run", "reason": "figure has no bound data panels"} for c, t in dt_meta]
 
-    dt1_issues: list[str] = []
-    dt2_issues: list[str] = []
-    dt3_issues: list[str] = []
-    dt4_issues: list[str] = []
-
+    dt1_issues: list[str] = []; dt2_issues: list[str] = []; dt3_issues: list[str] = []; dt4_issues: list[str] = []
     if declared_panel_count > len(bound_panels):
-        msg = f"only {len(bound_panels)}/{declared_panel_count} declared panel(s) bound"
-        if d_errs:
-            msg += f" ({d_errs[0]})"
-        dt2_issues.append(msg)
-        dt4_issues.append(msg)
+        msg = f"only {len(bound_panels)}/{declared_panel_count} declared panel(s) bound" + (f" ({d_errs[0]})" if d_errs else "")
+        dt2_issues.append(msg); dt4_issues.append(msg)
 
-    geo_vals = extract_geometry_values(svg_text)
-    err_endpoints = extract_error_bar_endpoints(svg_text)
-
-    n_panels = len(bound_panels)
-    n_marks_total = 0
-    n_err_checked_total = 0
-    n_cats_total = 0
-    n_colors_total = 0
+    geo_vals, geo_by_row = _extract_geometry_impl(svg_text)
+    err_endpoints, err_by_row = _extract_error_bar_impl(svg_text)
+    n_panels = len(bound_panels); n_marks_total = n_err_checked_total = n_cats_total = n_colors_total = 0
     for bp in bound_panels:
-        letter = bp.panel.letter
+        letter, chart = bp.panel.letter, (bp.panel.spec.chart or "bar").lower()
         panel_el = next((e for e in root.iter() if e.attrib.get("id") == f"panel-{letter}"), None)
         if panel_el is None:
-            dt1_issues.append(f"panel-{letter} missing from SVG")
-            dt2_issues.append(f"panel-{letter} missing from SVG")
-            dt3_issues.append(f"panel-{letter} missing from SVG")
-            dt4_issues.append(f"panel-{letter} missing from SVG")
+            for arr in (dt1_issues, dt2_issues, dt3_issues, dt4_issues): arr.append(f"panel-{letter} missing from SVG")
             continue
-
-        legend_items = [
-            e for e in panel_el.iter()
-            if "data-legend-item" in e.attrib.get("class", "")
-        ]
-        legend_cats = [e.attrib.get("data-category", "") for e in legend_items]
-        legend_colors = [e.attrib.get("data-color", "").lower() for e in legend_items]
-
+        leg_els = [e for e in panel_el.iter() if "data-legend-item" in e.attrib.get("class", "")]
+        leg_cats, leg_cols = [e.attrib.get("data-category", "") for e in leg_els], [e.attrib.get("data-color", "").lower() for e in leg_els]
         mark_els = [e for e in panel_el.iter() if "data-mark" in e.attrib.get("class", "")]
         n_marks_total += len(mark_els)
-        if not mark_els:
-            dt2_issues.append(f"panel {letter}: 0 plotted marks in SVG")
-            dt4_issues.append(f"panel {letter}: 0 plotted marks in SVG")
-        used_cats: list[str] = []
-        used_colors_by_cat: dict[str, str] = {}
+        if not mark_els: dt2_issues.append(f"panel {letter}: 0 plotted marks in SVG"); dt4_issues.append(f"panel {letter}: 0 plotted marks in SVG")
+        used_cats: list[str] = []; used_col: dict[str, str] = {}
         for me in mark_els:
             cat = me.attrib.get("data-category", "")
-            fill = me.attrib.get("fill", "").lower()
-            if cat and cat not in used_cats:
-                used_cats.append(cat)
-                used_colors_by_cat[cat] = fill
-
-        # DT1: Legend entries equal used categories (and optional override check)
-        if set(legend_cats) != set(used_cats) or len(legend_cats) != len(set(legend_cats)):
-            dt1_issues.append(f"panel {letter}: legend={legend_cats} != used={used_cats}")
+            if cat and cat not in used_cats: used_cats.append(cat); used_col[cat] = me.attrib.get("fill", "").lower()
+        if not getattr(bp, "hide_legend", False) and (set(leg_cats) != set(used_cats) or len(leg_cats) != len(set(leg_cats))):
+            dt1_issues.append(f"panel {letter}: legend={leg_cats} != used={used_cats}")
         if expected_legend_override is not None and set(expected_legend_override) != set(used_cats):
             dt1_issues.append(f"panel {letter}: workorder legend {expected_legend_override} disagrees with data {used_cats}")
-
-        # DT2: Drawn categories equal source table categories
         x_col = _resolve_col_selector(bp.panel.spec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
         y_cols = [_resolve_col_selector(c.strip(), bp.table) for c in (bp.panel.spec.y or bp.data_spec.value).split(",") if c.strip()]
-        err_spec = bp.panel.spec.err or bp.data_spec.err
-        err_cols = [_resolve_col_selector(c.strip(), bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
-        expected_cats = (
-            [r.get(x_col, "") for r in bp.table.rows if r.get(x_col, "")]
-            if (bp.panel.spec.chart.lower() == "bar" and len(y_cols) == 1)
-            else y_cols
-        )
-        if set(used_cats) != set(expected_cats):
-            dt2_issues.append(f"panel {letter}: drawn={used_cats} != table={expected_cats}")
+        es = bp.panel.spec.err or bp.data_spec.err
+        err_cols = [_resolve_col_selector(c.strip(), bp.table) for c in es.split(",") if c.strip()] if es else []
+        cb_r = (getattr(bp.panel.spec, "color_by", "") or bp.panel.spec.extra.get("color_by") or "").strip()
+        cb_c = _resolve_col_selector(cb_r, bp.table) if cb_r else ""
+        _ry = lambda rw: any(_parse_float(rw.get(yc, "")) is not None for yc in y_cols)
+        if chart in ("bar", "hbar", "box") and len(y_cols) == 1: exp_cats = [r.get(x_col, "") for r in bp.table.rows if r.get(x_col, "") and _ry(r)]
+        elif chart == "scatter" and cb_c: exp_cats = [r.get(cb_c, "") for r in bp.table.rows if r.get(cb_c, "") and _ry(r)]
+        else: exp_cats = list(y_cols)
+        if set(used_cats) != set(exp_cats): dt2_issues.append(f"panel {letter}: drawn={used_cats} != table={exp_cats}")
         n_cats_total += len(used_cats)
-
-        # DT3: Distinct colors across categories
-        color_list = [used_colors_by_cat[c] for c in used_cats if c in used_colors_by_cat]
-        n_colors_total += len(set(color_list))
-        if len(color_list) != len(set(color_list)) or len(legend_colors) != len(set(legend_colors)):
-            dt3_issues.append(f"panel {letter}: duplicate color across categories ({color_list})")
-
-        # Paired value/error column audit (catches swapping series A's error column with series B's!)
-        for s_idx, yc in enumerate(y_cols):
-            if s_idx < len(err_cols) and err_cols[s_idx]:
-                pair_err = check_paired_error_column(yc, err_cols[s_idx], bp.table)
-                if pair_err:
-                    dt4_issues.append(f"panel {letter}: {pair_err}")
-
-        # DT4: Every mark's geometry-recomputed value AND error-bar upper/lower endpoints equal source table cells!
-        tol = max(0.02, 0.015 * ((bp.y_max - bp.y_min) or 1.0))
-        expected_err_n = 0
-        for row in bp.table.rows:
-            k = row.get(x_col, "")
-            for s_idx, yc in enumerate(y_cols):
-                expected_v = _parse_float(row.get(yc, ""))
-                if expected_v is None:
-                    continue
-                ev_f: Optional[float] = None
-                if s_idx < len(err_cols):
-                    ev_raw = _parse_float(row.get(err_cols[s_idx], ""))
-                    ev_f = abs(ev_raw) if ev_raw is not None else None
-                    if ev_f is not None and ev_f > 0:
-                        expected_err_n += 1
-                obs_v = geo_vals.get((letter, k, yc))
-                if obs_v is None:
-                    dt4_issues.append(f"panel {letter}: missing mark for ({k}, {yc})")
-                elif abs(obs_v - expected_v) > tol:
-                    dt4_issues.append(f"panel {letter}: ({k}, {yc}) geom={obs_v:.3f} != cell={expected_v:.3f}")
-                if ev_f is not None and ev_f > 0:
-                    ep = err_endpoints.get((letter, k, yc))
-                    if ep is None:
-                        dt4_issues.append(f"panel {letter}: missing error bar for ({k}, {yc})")
-                    else:
-                        exp_hi = min(bp.y_max, expected_v + ev_f)
-                        exp_lo = max(bp.y_min, expected_v - ev_f)
-                        if abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
-                            dt4_issues.append(
-                                f"panel {letter}: ({k}, {yc}) error-bar endpoints=({ep[1]:.3f},{ep[0]:.3f}) "
-                                f"!= expected=({exp_lo:.3f},{exp_hi:.3f})"
-                            )
-
-        if expected_err_n > 0:
-            n_err_checked_total += expected_err_n
-            err_els = [
-                e for e in panel_el.iter()
-                if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")
-            ]
-            if len(err_els) < expected_err_n:
-                dt4_issues.append(f"panel {letter}: missing error bars (observed={len(err_els)}, expected={expected_err_n})")
-
-    checks.append({
-        "id": "DT1",
-        "target": "legend equals used set",
-        "method": "svg_legend_vs_marks",
-        "expected": "exact match",
-        "observed": f"{n_panels} panel(s) legend matches used marks" if not dt1_issues else "; ".join(dt1_issues),
-        "verdict": "pass" if not dt1_issues else "fail",
-    })
-    checks.append({
-        "id": "DT2",
-        "target": "categories equal data",
-        "method": "svg_marks_vs_table",
-        "expected": "exact match",
-        "observed": f"{n_cats_total} categories match source table across {n_panels} panel(s)" if not dt2_issues else "; ".join(dt2_issues),
-        "verdict": "pass" if not dt2_issues else "fail",
-    })
-    checks.append({
-        "id": "DT3",
-        "target": "distinct category colors",
-        "method": "svg_fill_uniqueness",
-        "expected": "all unique",
-        "observed": f"{n_colors_total} distinct category colors across {n_panels} panel(s)" if not dt3_issues else "; ".join(dt3_issues),
-        "verdict": "pass" if not dt3_issues else "fail",
-    })
-    checks.append({
-        "id": "DT4",
-        "target": "plotted marks, paired error columns & error-bar endpoints equal table cells",
-        "method": "svg_geometry_readback",
-        "expected": "all marks, paired error columns, and error-bar endpoints match table",
-        "observed": f"{n_marks_total} marks, {n_err_checked_total} error bars match source table" if not dt4_issues else "; ".join(dt4_issues),
-        "verdict": "pass" if not dt4_issues else "fail",
-    })
-    return checks
-
-
-def audit_svg_panels_on_disk(
-    svg_path: Path,
-    expected_panels: int = 0,
-    *,
-    ledger: Optional[Ledger] = None,
-    input_dir: Optional[Path] = None,
-    work_dir: Optional[Path] = None,
-) -> list[dict[str, Any]]:
-    """Live disk audit of saved SVG panels: mark geometry, error-bar endpoints, paired error columns & legends."""
-    if not svg_path.is_file() or svg_path.stat().st_size == 0:
-        if expected_panels > 0:
-            return [{
-                "id": "DT4", "target": "plotted marks & error bars in saved SVG",
-                "method": "live_disk_svg_panel_audit", "expected": f"{expected_panels} panel(s)",
-                "observed": "figure.svg missing or empty", "verdict": "fail",
-            }]
-        return []
-    svg_text = svg_path.read_text(encoding="utf-8", errors="replace")
-    try:
-        root = ET.fromstring(svg_text)
-    except Exception as exc:
-        return [{
-            "id": "DT4", "target": "plotted marks & error bars in saved SVG",
-            "method": "live_disk_svg_panel_audit", "expected": "valid SVG XML",
-            "observed": f"SVG parse failed: {exc}", "verdict": "fail",
-        }]
-
-    panel_els = [el for el in root.iter() if el.attrib.get("data-kind") == "panel"]
-    if not panel_els and expected_panels == 0:
-        return []
-
-    dt1_err: list[str] = []
-    dt2_err: list[str] = []
-    dt4_err: list[str] = []
-    if len(panel_els) < expected_panels:
-        dt2_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
-        dt4_err.append(f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG")
-
-    geo_vals = extract_geometry_values(svg_text)
-    err_eps = extract_error_bar_endpoints(svg_text)
-
-    # Optionally reload raw source tables via ledger so live check catches mismatched error columns & drifted cells!
-    tables_by_id: dict[str, tuple[TableData, DataSpec]] = {}
-    if ledger is not None:
-        for dspec in ledger.data:
-            tpath = resolve_data_path(dspec.file, input_dir=input_dir, work_dir=work_dir)
-            if tpath is not None:
-                try:
-                    tbl = load_table(
-                        tpath, data_id=dspec.id, sheet=_extract_sheet_arg(dspec),
-                        cols=dspec.cols, block=dspec.block, key_hint=dspec.key, value_hint=dspec.value,
-                    )
-                    tables_by_id[dspec.id] = (tbl, dspec)
-                except Exception:
-                    pass
-
-    for pel in panel_els:
-        pid = pel.attrib.get("id", "panel")
-        letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else pel.attrib.get("data-panel-id", "")
-        marks = [e for e in pel.iter() if "data-mark" in e.attrib.get("class", "")]
-        legends = [e for e in pel.iter() if "data-legend-item" in e.attrib.get("class", "")]
-        err_bars = [
-            e for e in pel.iter()
-            if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")
-        ]
-        exp_marks = int(pel.attrib.get("data-expected-marks", "0") or 0)
-        exp_err = int(pel.attrib.get("data-expected-err-bars", "0") or 0)
-        exp_leg = int(pel.attrib.get("data-expected-legend", "0") or 0)
-        if exp_err == 0:
-            exp_err = sum(1 for m in marks if abs(_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
-        if not marks:
-            dt2_err.append(f"{pid}: 0 plotted marks in saved SVG")
-            dt4_err.append(f"{pid}: 0 plotted marks in saved SVG")
-        elif exp_marks > 0 and len(marks) < exp_marks:
-            dt4_err.append(f"{pid}: missing plotted marks (observed={len(marks)}, expected={exp_marks})")
-        if exp_err > 0 and len(err_bars) < exp_err:
-            dt4_err.append(f"{pid}: missing error bars in saved SVG (observed={len(err_bars)}, expected={exp_err})")
-        if exp_leg > 0 and len(legends) < exp_leg:
-            dt1_err.append(f"{pid}: missing legend items in saved SVG (observed={len(legends)}, expected={exp_leg})")
-
-        y_min = _parse_float(pel.attrib.get("data-y-min", ""))
-        y_max = _parse_float(pel.attrib.get("data-y-max", ""))
-        tol = max(0.025, 0.015 * (((y_max - y_min) if (y_min is not None and y_max is not None) else 1.0) or 1.0))
-
-        # Verify rendered mark geometry & error-bar endpoints against mark attributes
-        for me in marks:
-            k = me.attrib.get("data-key", "")
-            c = me.attrib.get("data-col", "")
-            dv = _parse_float(me.attrib.get("data-value", ""))
-            de_raw = _parse_float(me.attrib.get("data-err", ""))
-            de = abs(de_raw) if de_raw is not None else None
-            gv = geo_vals.get((letter, k, c))
-            if dv is not None and gv is not None and abs(gv - dv) > tol:
-                dt4_err.append(f"{pid}: mark ({k}, {c}) geom={gv:.3f} != data-value={dv:.3f}")
-            if de is not None and de > 0 and dv is not None and y_min is not None and y_max is not None:
-                ep = err_eps.get((letter, k, c))
-                if ep is None:
-                    dt4_err.append(f"{pid}: missing error-bar line for ({k}, {c})")
-                else:
-                    exp_hi = min(y_max, dv + de)
-                    exp_lo = max(y_min, dv - de)
-                    if abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
-                        dt4_err.append(
-                            f"{pid}: error-bar ({k}, {c}) endpoints=({ep[1]:.3f},{ep[0]:.3f}) != expected=({exp_lo:.3f},{exp_hi:.3f})"
-                        )
-
-        # Cross-check paired error column & raw table cells directly when table is available on disk
-        tid = pel.attrib.get("data-table", "")
-        if tid in tables_by_id:
-            tbl, dspec = tables_by_id[tid]
-            y_cols_s = pel.attrib.get("data-y-cols", "") or dspec.value
-            err_cols_s = pel.attrib.get("data-err-cols", "") or dspec.err
-            y_cols = [_resolve_col_selector(c.strip(), tbl) for c in y_cols_s.split(",") if c.strip()]
-            err_cols = [_resolve_col_selector(c.strip(), tbl) for c in err_cols_s.split(",") if c.strip()]
-            x_col = _resolve_col_selector(pel.attrib.get("data-x-col", "") or dspec.key or (tbl.columns[0] if tbl.columns else ""), tbl)
+        clist = [used_col[c] for c in used_cats if c in used_col]; n_colors_total += len(set(clist))
+        if len(clist) != len(set(clist)) or len(leg_cols) != len(set(leg_cols)): dt3_issues.append(f"panel {letter}: duplicate color across categories ({clist})")
+        if chart in ("bar", "hbar", "line"):
             for si, yc in enumerate(y_cols):
                 if si < len(err_cols) and err_cols[si]:
-                    pair_err = check_paired_error_column(yc, err_cols[si], tbl)
-                    if pair_err:
-                        dt4_err.append(f"{pid}: {pair_err}")
-            for rw in tbl.rows:
-                k = rw.get(x_col, "")
+                    pe = check_paired_error_column(yc, err_cols[si], bp.table)
+                    if pe: dt4_issues.append(f"panel {letter}: {pe}")
+        val_log = (bp.x_scale == "log") if chart == "hbar" else (bp.y_scale == "log")
+        expected_err_n = 0
+        for ri, row in enumerate(bp.table.rows):
+            k, rid = row.get(x_col, ""), f"r{row.get('_row_idx', str(ri + 1))}"
+            for si, yc in enumerate(y_cols):
+                exp_v = _parse_float(row.get(yc, ""))
+                if exp_v is None: continue
+                er = _parse_float(row.get(err_cols[si], "")) if (chart in ("bar", "hbar", "line") and si < len(err_cols)) else None
+                ev_f = abs(er) if er is not None else None
+                if ev_f is not None and ev_f > 0: expected_err_n += 1
+                obs_v = geo_by_row.get((letter, rid, yc), geo_vals.get((letter, k, yc)))
+                if obs_v is None: dt4_issues.append(f"panel {letter}: missing mark for ({k}, {yc})")
+                elif not _val_matches(obs_v, exp_v, bp.y_min, bp.y_max, val_log): dt4_issues.append(f"panel {letter}: ({k}, {yc}) geom={obs_v:.4g} != cell={exp_v:.4g}")
+                if ev_f is not None and ev_f > 0:
+                    ep = err_by_row.get((letter, rid, yc), err_endpoints.get((letter, k, yc)))
+                    ok_e, el_e, eh_e = _ep_matches(ep, exp_v, ev_f, bp.y_min, bp.y_max, val_log)
+                    if ep is None: dt4_issues.append(f"panel {letter}: missing error bar for ({k}, {yc})")
+                    elif not ok_e: dt4_issues.append(f"panel {letter}: ({k}, {yc}) error-bar endpoints=({ep[1]:.4g},{ep[0]:.4g}) != expected=({el_e:.4g},{eh_e:.4g})")
+        if expected_err_n > 0:
+            n_err_checked_total += expected_err_n
+            err_els = [e for e in panel_el.iter() if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")]
+            if len(err_els) < expected_err_n: dt4_issues.append(f"panel {letter}: missing error bars (observed={len(err_els)}, expected={expected_err_n})")
+
+    return [
+        {"id": "DT1", "target": "legend equals used set", "method": "svg_legend_vs_marks", "expected": "exact match", "observed": f"{n_panels} panel(s) legend matches used marks" if not dt1_issues else "; ".join(dt1_issues), "verdict": "pass" if not dt1_issues else "fail"},
+        {"id": "DT2", "target": "categories equal data", "method": "svg_marks_vs_table", "expected": "exact match", "observed": f"{n_cats_total} categories match source table across {n_panels} panel(s)" if not dt2_issues else "; ".join(dt2_issues), "verdict": "pass" if not dt2_issues else "fail"},
+        {"id": "DT3", "target": "distinct category colors", "method": "svg_fill_uniqueness", "expected": "all unique", "observed": f"{n_colors_total} distinct category colors across {n_panels} panel(s)" if not dt3_issues else "; ".join(dt3_issues), "verdict": "pass" if not dt3_issues else "fail"},
+        {"id": "DT4", "target": "plotted marks, paired error columns & error-bar endpoints equal table cells", "method": "svg_geometry_readback", "expected": "all marks, paired error columns, and error-bar endpoints match table", "observed": f"{n_marks_total} marks, {n_err_checked_total} error bars match source table" if not dt4_issues else "; ".join(dt4_issues), "verdict": "pass" if not dt4_issues else "fail"},
+    ]
+
+
+def audit_svg_panels_on_disk(svg_path: Path, expected_panels: int = 0, *, ledger: Optional[Ledger] = None, input_dir: Optional[Path] = None, work_dir: Optional[Path] = None) -> list[dict[str, Any]]:
+    _df = lambda exp, obs: [{"id": "DT4", "target": "plotted marks & error bars in saved SVG", "method": "live_disk_svg_panel_audit", "expected": exp, "observed": obs, "verdict": "fail"}]
+    if not svg_path.is_file() or svg_path.stat().st_size == 0: return _df(f"{expected_panels} panel(s)", "figure.svg missing or empty") if expected_panels > 0 else []
+    svg_text = svg_path.read_text(encoding="utf-8", errors="replace")
+    try: root = ET.fromstring(svg_text)
+    except Exception as exc: return _df("valid SVG XML", f"SVG parse failed: {exc}")
+    panel_els = [el for el in root.iter() if el.attrib.get("data-kind") == "panel"]
+    if not panel_els and expected_panels == 0: return []
+    dt1_err: list[str] = []; dt2_err: list[str] = []; dt4_err: list[str] = []
+    if len(panel_els) < expected_panels:
+        msg = f"only {len(panel_els)}/{expected_panels} data panel(s) present in SVG"; dt2_err.append(msg); dt4_err.append(msg)
+    geo_vals, geo_by_row = _extract_geometry_impl(svg_text); err_eps, err_by_row = _extract_error_bar_impl(svg_text)
+    tables_by_id: dict[str, tuple[TableData, DataSpec]] = {}
+    if ledger is not None:
+        for ds in ledger.data:
+            tp = resolve_data_path(ds.file, input_dir=input_dir, work_dir=work_dir)
+            if tp is not None:
+                try: tables_by_id[ds.id] = (load_table(tp, data_id=ds.id, sheet=_extract_sheet_arg(ds), cols=ds.cols, block=ds.block, key_hint=ds.key, value_hint=ds.value), ds)
+                except Exception: pass
+    for pel in panel_els:
+        pid = pel.attrib.get("id", "panel"); letter = pid.replace("panel-", "", 1) if pid.startswith("panel-") else pel.attrib.get("data-panel-id", "")
+        chart = pel.attrib.get("data-chart", "bar").lower()
+        marks = [e for e in pel.iter() if "data-mark" in e.attrib.get("class", "")]
+        legends = [e for e in pel.iter() if "data-legend-item" in e.attrib.get("class", "")]
+        err_bars = [e for e in pel.iter() if "error-bar" in e.attrib.get("class", "") or e.attrib.get("id", "").startswith("err-mark-")]
+        exp_m, exp_e, exp_l = int(pel.attrib.get("data-expected-marks", "0") or 0), int(pel.attrib.get("data-expected-err-bars", "0") or 0), int(pel.attrib.get("data-expected-legend", "0") or 0)
+        if exp_e == 0: exp_e = sum(1 for m in marks if abs(_parse_float(m.attrib.get("data-err", "")) or 0.0) > 0.0)
+        if not marks: dt2_err.append(f"{pid}: 0 plotted marks in saved SVG"); dt4_err.append(f"{pid}: 0 plotted marks in saved SVG")
+        elif exp_m > 0 and len(marks) < exp_m: dt4_err.append(f"{pid}: missing plotted marks (observed={len(marks)}, expected={exp_m})")
+        if exp_e > 0 and len(err_bars) < exp_e: dt4_err.append(f"{pid}: missing error bars in saved SVG (observed={len(err_bars)}, expected={exp_e})")
+        if exp_l > 0 and len(legends) < exp_l and pel.attrib.get("data-hide-legend") != "1": dt1_err.append(f"{pid}: missing legend items in saved SVG (observed={len(legends)}, expected={exp_l})")
+        y_min, y_max = _parse_float(pel.attrib.get("data-y-min", "")), _parse_float(pel.attrib.get("data-y-max", ""))
+        vlg = (pel.attrib.get("data-x-scale", "linear").lower() == "log") if chart == "hbar" else (pel.attrib.get("data-y-scale", "linear").lower() == "log")
+        v_lo, v_hi = (y_min if y_min is not None else 0.0), (y_max if y_max is not None else 1.0)
+        for me in marks:
+            k, c, rid = me.attrib.get("data-key", ""), me.attrib.get("data-col", ""), me.attrib.get("data-row", "")
+            dv, de_r = _parse_float(me.attrib.get("data-value", "")), _parse_float(me.attrib.get("data-err", ""))
+            de = abs(de_r) if de_r is not None else None
+            gv = geo_by_row.get((letter, rid, c)) if rid else None
+            if gv is None: gv = geo_vals.get((letter, k, c))
+            if dv is not None and gv is not None and not _val_matches(gv, dv, v_lo, v_hi, vlg): dt4_err.append(f"{pid}: mark ({k}, {c}) geom={gv:.4g} != data-value={dv:.4g}")
+            if de is not None and de > 0 and dv is not None and y_min is not None and y_max is not None:
+                ep = err_by_row.get((letter, rid, c), err_eps.get((letter, k, c))) if rid else err_eps.get((letter, k, c))
+                ok_e, el_e, eh_e = _ep_matches(ep, dv, de, v_lo, v_hi, vlg)
+                if ep is None: dt4_err.append(f"{pid}: missing error-bar line for ({k}, {c})")
+                elif not ok_e: dt4_err.append(f"{pid}: error-bar ({k}, {c}) endpoints=({ep[1]:.4g},{ep[0]:.4g}) != expected=({el_e:.4g},{eh_e:.4g})")
+        tid = pel.attrib.get("data-table", "")
+        if tid in tables_by_id:
+            tbl, ds = tables_by_id[tid]
+            y_cols = [_resolve_col_selector(c.strip(), tbl) for c in (pel.attrib.get("data-y-cols", "") or ds.value).split(",") if c.strip()]
+            err_cols = [_resolve_col_selector(c.strip(), tbl) for c in (pel.attrib.get("data-err-cols", "") or ds.err).split(",") if c.strip()]
+            x_col = _resolve_col_selector(pel.attrib.get("data-x-col", "") or ds.key or (tbl.columns[0] if tbl.columns else ""), tbl)
+            if chart in ("bar", "hbar", "line"):
+                for si, yc in enumerate(y_cols):
+                    if si < len(err_cols) and err_cols[si]:
+                        pe = check_paired_error_column(yc, err_cols[si], tbl)
+                        if pe: dt4_err.append(f"{pid}: {pe}")
+            for r_i, rw in enumerate(tbl.rows):
+                k, rid = rw.get(x_col, ""), f"r{rw.get('_row_idx', str(r_i + 1))}"
                 for si, yc in enumerate(y_cols):
                     tv = _parse_float(rw.get(yc, ""))
-                    if tv is None:
-                        continue
-                    gv = geo_vals.get((letter, k, yc))
-                    if gv is None or abs(gv - tv) > tol:
-                        dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={gv} != table cell {tv}")
-                    if si < len(err_cols) and err_cols[si] and y_min is not None and y_max is not None:
-                        te_raw = _parse_float(rw.get(err_cols[si], ""))
-                        te = abs(te_raw) if te_raw is not None else None
-                        if te is not None and te > 0:
-                            ep = err_eps.get((letter, k, yc))
-                            exp_hi = min(y_max, tv + te)
-                            exp_lo = max(y_min, tv - te)
-                            if ep is None or abs(ep[0] - exp_hi) > tol or abs(ep[1] - exp_lo) > tol:
-                                dt4_err.append(
-                                    f"{pid}: saved error-bar ({k}, {yc}) endpoints={ep} != table ({exp_lo:.3f},{exp_hi:.3f})"
-                                )
-
-    out_checks: list[dict[str, Any]] = []
-    if dt1_err:
-        out_checks.append({
-            "id": "DT1", "target": "legend equals used set (disk audit)",
-            "method": "live_disk_svg_panel_audit", "expected": "all legend items present",
-            "observed": "; ".join(dt1_err), "verdict": "fail",
-        })
-    if dt2_err:
-        out_checks.append({
-            "id": "DT2", "target": "categories equal data (disk audit)",
-            "method": "live_disk_svg_panel_audit", "expected": "non-empty plotted marks",
-            "observed": "; ".join(dt2_err), "verdict": "fail",
-        })
-    if dt4_err:
-        out_checks.append({
-            "id": "DT4", "target": "plotted marks, paired error columns & error-bar endpoints (disk audit)",
-            "method": "live_disk_svg_panel_audit", "expected": "all marks, paired error columns & error-bar endpoints match table",
-            "observed": "; ".join(dt4_err), "verdict": "fail",
-        })
-    return out_checks
+                    if tv is None: continue
+                    gv = geo_by_row.get((letter, rid, yc), geo_vals.get((letter, k, yc)))
+                    if gv is None or not _val_matches(gv, tv, v_lo, v_hi, vlg): dt4_err.append(f"{pid}: saved mark ({k}, {yc}) geom={gv} != table cell {tv}")
+                    if chart in ("bar", "hbar", "line") and si < len(err_cols) and err_cols[si] and y_min is not None and y_max is not None:
+                        te_r = _parse_float(rw.get(err_cols[si], ""))
+                        if te_r is not None and abs(te_r) > 0:
+                            ep = err_by_row.get((letter, rid, yc), err_eps.get((letter, k, yc))); ok_e, el_e, eh_e = _ep_matches(ep, tv, abs(te_r), v_lo, v_hi, vlg)
+                            if not ok_e: dt4_err.append(f"{pid}: saved error-bar ({k}, {yc}) endpoints={ep} != table ({el_e:.4g},{eh_e:.4g})")
+    out_c: list[dict[str, Any]] = []
+    if dt1_err: out_c.append({"id": "DT1", "target": "legend equals used set (disk audit)", "method": "live_disk_svg_panel_audit", "expected": "all legend items present", "observed": "; ".join(dt1_err), "verdict": "fail"})
+    if dt2_err: out_c.append({"id": "DT2", "target": "categories equal data (disk audit)", "method": "live_disk_svg_panel_audit", "expected": "non-empty plotted marks", "observed": "; ".join(dt2_err), "verdict": "fail"})
+    if dt4_err: out_c.append({"id": "DT4", "target": "plotted marks, paired error columns & error-bar endpoints (disk audit)", "method": "live_disk_svg_panel_audit", "expected": "all marks, paired error columns & error-bar endpoints match table", "observed": "; ".join(dt4_err), "verdict": "fail"})
+    return out_c
 
 
 def run_propagation_proof(
-    ledger: Ledger,
-    input_dir: Optional[Path] = None,
-    work_dir: Optional[Path] = None,
-    *,
-    data_id: Optional[str] = None,
-    panel_letter: Optional[str] = None,
-    row_key: Optional[str] = None,
-    col_name: Optional[str] = None,
-    new_value: Optional[float] = None,
-    new_error: Optional[float] = None,
-    edits: Optional[list[dict[str, Any]]] = None,
-    error_reason: str = "",
-    include_layout: bool = False,
+    ledger: Ledger, input_dir: Optional[Path] = None, work_dir: Optional[Path] = None, *,
+    data_id: Optional[str] = None, panel_letter: Optional[str] = None, row_key: Optional[str] = None,
+    col_name: Optional[str] = None, new_value: Optional[float] = None, new_error: Optional[float] = None,
+    edits: Optional[list[dict[str, Any]]] = None, error_reason: str = "",
+    include_layout: bool = False, base_layout: Optional[FigureLayout] = None,
 ) -> dict[str, Any]:
-    """Prove DT5: changing one or more target cells (and optional paired SD) updates ONLY those marks & error bars."""
-    if error_reason:
-        return {
-            "id": "DT5",
-            "target": "single-cell data change propagation",
-            "method": "copy_mutate_rebuild_geom_diff",
-            "expected": "unambiguous target row, column, and value",
-            "observed": error_reason,
-            "verdict": "fail",
-        }
-    layout_base = layout_figure(ledger)
+    _fail = lambda exp, obs, vd="fail": {"id": "DT5", "target": "single-cell data change propagation", "method": "copy_mutate_rebuild_geom_diff", "expected": exp, "observed": obs, "verdict": vd}
+    if error_reason: return _fail("unambiguous target row, column, and value", error_reason)
+    layout_base = copy.deepcopy(base_layout) if base_layout is not None else layout_figure(ledger)
     base_svgs, base_bound, errs = build_data_panels(layout_base, input_dir=input_dir, work_dir=work_dir)
-    if errs or not base_bound:
-        return {
-            "id": "DT5",
-            "target": "single-cell data change propagation",
-            "method": "copy_mutate_rebuild_geom_diff",
-            "expected": "only target mark changes to new_value",
-            "observed": "; ".join(errs) if errs else "no data panels",
-            "verdict": "not_run" if not base_bound else "fail",
-        }
-
-    req_edits: list[dict[str, Any]] = [dict(e) for e in (edits or []) if isinstance(e, dict)]
-    if not req_edits:
-        req_edits = [{
-            "data_id": data_id,
-            "row_key": row_key,
-            "col_name": col_name,
-            "new_value": new_value,
-            "new_error": new_error,
-        }]
-
-    target_bp: Optional[BoundPanel] = None
-    if panel_letter:
-        pl_low = panel_letter.strip().lower()
-        target_bp = next((b for b in base_bound if (b.panel.letter or "").strip().lower() == pl_low), None)
-    if target_bp is None and data_id is not None:
-        target_bp = next((b for b in base_bound if b.data_spec.id == data_id), None)
-    if target_bp is None:
-        target_bp = base_bound[0]
+    if errs or not base_bound: return _fail("only target mark changes to new_value", "; ".join(errs) if errs else "no data panels", "not_run" if not base_bound else "fail")
+    req_edits = [dict(e) for e in (edits or []) if isinstance(e, dict)] or [{"data_id": data_id, "row_key": row_key, "col_name": col_name, "new_value": new_value, "new_error": new_error}]
+    target_bp = next((b for b in base_bound if panel_letter and (b.panel.letter or "").strip().lower() == panel_letter.strip().lower()), None) or next((b for b in base_bound if data_id is not None and b.data_spec.id == data_id), None) or base_bound[0]
     x_col = _resolve_col_selector(target_bp.panel.spec.x or target_bp.data_spec.key or target_bp.table.columns[0], target_bp.table)
     y_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in (target_bp.panel.spec.y or target_bp.data_spec.value).split(",") if c.strip()]
-    err_spec = target_bp.panel.spec.err or target_bp.data_spec.err
-    err_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
-
-    mut_table = copy.deepcopy(target_bp.table)
-    resolved_targets: list[dict[str, Any]] = []
-    targets_by_cell: dict[tuple[int, str], dict[str, Any]] = {}
-    for req_e in req_edits:
-        e_rk = req_e.get("row_key")
-        e_cn = req_e.get("col_name")
-        e_nv = req_e.get("new_value")
-        e_ne = req_e.get("new_error")
-        e_ec_req = req_e.get("err_col")
-        use_col = _resolve_col_selector(str(e_cn), target_bp.table) if e_cn else y_cols[0]
-        if e_ec_req:
-            use_err_col = _resolve_col_selector(str(e_ec_req), target_bp.table)
-        else:
-            use_err_col = err_cols[y_cols.index(use_col)] if (use_col in y_cols and y_cols.index(use_col) < len(err_cols)) else ""
-
-        target_row_idx = None
-        if e_rk is not None:
-            for idx_r, row in enumerate(target_bp.table.rows):
-                if row.get(x_col, "").strip() == str(e_rk).strip():
-                    target_row_idx = idx_r
-                    break
-            if target_row_idx is None:
-                for idx_r, row in enumerate(target_bp.table.rows):
-                    if _num_keys_equal(row.get(x_col, ""), str(e_rk)):
-                        target_row_idx = idx_r
-                        break
-            if target_row_idx is None:
-                avail = [r.get(x_col, "") for r in target_bp.table.rows]
-                return {
-                    "id": "DT5",
-                    "target": "single-cell data change propagation",
-                    "method": "copy_mutate_rebuild_geom_diff",
-                    "expected": f"exact row {e_rk!r} present in table",
-                    "observed": f"requested row_key {e_rk!r} not found in table keys {avail}",
-                    "verdict": "fail",
-                }
-        else:
-            target_row_idx = 0
-
-        use_key = target_bp.table.rows[target_row_idx].get(x_col, "")
-        old_val = _parse_float(target_bp.table.rows[target_row_idx].get(use_col, ""))
-        if old_val is None:
-            return {
-                "id": "DT5",
-                "target": "single-cell data change propagation",
-                "method": "copy_mutate_rebuild_geom_diff",
-                "expected": "numeric target cell",
-                "observed": f"cell ({use_key}, {use_col}) is non-numeric",
-                "verdict": "fail",
-            }
-        old_err = _parse_float(target_bp.table.rows[target_row_idx].get(use_err_col, "")) if use_err_col else None
-        use_new_err = abs(float(e_ne)) if (e_ne is not None and use_err_col) else None
-        cell_k = (target_row_idx, use_col)
-        prev_rt = targets_by_cell.get(cell_k)
-        if prev_rt is not None:
-            if e_nv is not None:
-                prev_rt["after_value"] = float(e_nv)
-                mut_table.rows[target_row_idx][use_col] = str(float(e_nv))
-            if use_new_err is not None and use_err_col:
-                prev_rt["error_column"] = use_err_col
-                prev_rt["before_error"] = old_err if prev_rt["before_error"] is None else prev_rt["before_error"]
-                prev_rt["after_error"] = use_new_err
-                prev_rt["err_mutated"] = True
-                mut_table.rows[target_row_idx][use_err_col] = str(use_new_err)
+    es = target_bp.panel.spec.err or target_bp.data_spec.err
+    err_cols = [_resolve_col_selector(c.strip(), target_bp.table) for c in es.split(",") if c.strip()] if es else []
+    mut_table = copy.deepcopy(target_bp.table); resolved_targets: list[dict[str, Any]] = []; targets_by_cell: dict[tuple[int, str], dict[str, Any]] = {}
+    for re_i in req_edits:
+        erk, ecn, env, ene, eec = re_i.get("row_key"), re_i.get("col_name"), re_i.get("new_value"), re_i.get("new_error"), re_i.get("err_col")
+        uc = _resolve_col_selector(str(ecn), target_bp.table) if ecn else y_cols[0]
+        uec = _resolve_col_selector(str(eec), target_bp.table) if eec else (err_cols[y_cols.index(uc)] if (uc in y_cols and y_cols.index(uc) < len(err_cols)) else "")
+        tri = 0
+        if erk is not None:
+            tri = next((i for i, rw in enumerate(target_bp.table.rows) if rw.get(x_col, "").strip() == str(erk).strip()), None)
+            if tri is None: tri = next((i for i, rw in enumerate(target_bp.table.rows) if _num_keys_equal(rw.get(x_col, ""), str(erk))), None)
+            if tri is None and re.fullmatch(r"r\d+", str(erk).strip(), re.I): tri = next((i for i, rw in enumerate(target_bp.table.rows) if f"r{rw.get('_row_idx', str(i + 1))}" == str(erk).strip().lower()), None)
+            if tri is None: return _fail(f"exact row {erk!r} present in table", f"requested row_key {erk!r} not found in table keys {[r.get(x_col, '') for r in target_bp.table.rows]}")
+        uk, ov = target_bp.table.rows[tri].get(x_col, ""), _parse_float(target_bp.table.rows[tri].get(uc, ""))
+        if ov is None: return _fail("numeric target cell", f"cell ({uk}, {uc}) is non-numeric")
+        oe = _parse_float(target_bp.table.rows[tri].get(uec, "")) if uec else None
+        une = abs(float(ene)) if (ene is not None and uec) else None
+        prev = targets_by_cell.get((tri, uc))
+        if prev is not None:
+            if env is not None: prev["after_value"] = float(env); mut_table.rows[tri][uc] = str(float(env))
+            if une is not None and uec:
+                prev.update({"error_column": uec, "before_error": oe if prev["before_error"] is None else prev["before_error"], "after_error": une, "err_mutated": True})
+                mut_table.rows[tri][uec] = str(une)
             continue
+        un = float(env) if env is not None else (ov if (ene is not None and uec) else round(ov * 1.15 + 0.25, 2))
+        mut_table.rows[tri][uc] = str(un)
+        if une is not None and uec: mut_table.rows[tri][uec] = str(une)
+        rt = {"row_idx": tri, "row_key": uk, "column": uc, "error_column": uec, "before_value": ov, "after_value": un, "before_error": oe, "after_error": une if une is not None else oe, "err_mutated": une is not None}
+        resolved_targets.append(rt); targets_by_cell[(tri, uc)] = rt
 
-        if e_nv is not None:
-            use_new = float(e_nv)
-        elif e_ne is not None and use_err_col:
-            use_new = old_val
-        else:
-            use_new = round(old_val * 1.15 + 0.25, 2)
+    svg_b = render_svg(layout_base, extra_panel_svgs=base_svgs)
+    gb, gbr = _extract_geometry_impl(svg_b); eb, ebr = _extract_error_bar_impl(svg_b)
+    mut_svgs, mut_bound, mut_errs = build_data_panels(layout_base, input_dir=input_dir, work_dir=work_dir, table_overrides={target_bp.data_spec.id: mut_table})
+    if mut_errs: return _fail("clean rebuild on mutated table", "; ".join(mut_errs))
+    svg_a = render_svg(layout_base, extra_panel_svgs=mut_svgs)
+    ga, gar = _extract_geometry_impl(svg_a); ea, ear = _extract_error_bar_impl(svg_a)
 
-        mut_table.rows[target_row_idx][use_col] = str(use_new)
-        if use_new_err is not None and use_err_col:
-            mut_table.rows[target_row_idx][use_err_col] = str(use_new_err)
-        rt_entry = {
-            "row_idx": target_row_idx,
-            "row_key": use_key,
-            "column": use_col,
-            "error_column": use_err_col,
-            "before_value": old_val,
-            "after_value": use_new,
-            "before_error": old_err,
-            "after_error": use_new_err if use_new_err is not None else old_err,
-            "err_mutated": use_new_err is not None,
-        }
-        resolved_targets.append(rt_entry)
-        targets_by_cell[cell_k] = rt_entry
-
-    svg_before = render_svg(layout_base, extra_panel_svgs=base_svgs)
-    geo_before = extract_geometry_values(svg_before, panel_letter=None)
-    err_before = extract_error_bar_endpoints(svg_before, panel_letter=None)
-
-    mut_svgs, mut_bound, mut_errs = build_data_panels(
-        layout_base,
-        input_dir=input_dir,
-        work_dir=work_dir,
-        table_overrides={target_bp.data_spec.id: mut_table},
-    )
-    if mut_errs:
-        return {
-            "id": "DT5",
-            "target": "single-cell data change propagation",
-            "method": "copy_mutate_rebuild_geom_diff",
-            "expected": "clean rebuild on mutated table",
-            "observed": "; ".join(mut_errs),
-            "verdict": "fail",
-        }
-
-    svg_after = render_svg(layout_base, extra_panel_svgs=mut_svgs)
-    geo_after = extract_geometry_values(svg_after, panel_letter=None)
-    err_after = extract_error_bar_endpoints(svg_after, panel_letter=None)
-
-    mut_bp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
-    panel_tols: dict[str, float] = {}
-    for b_p in base_bound:
-        m_p = next((mb for mb in mut_bound if mb.panel.letter == b_p.panel.letter), b_p)
-        sp_p = max(abs(b_p.y_max - b_p.y_min), abs(m_p.y_max - m_p.y_min), 1.0)
-        panel_tols[b_p.panel.letter] = max(0.03, 0.005 * sp_p)
-    drift_tol = panel_tols.get(target_bp.panel.letter, max(0.03, 0.005 * max(abs(target_bp.y_max - target_bp.y_min), abs(mut_bp.y_max - mut_bp.y_min), 1.0)))
-    problems: list[str] = []
-    target_keys: set[tuple[str, str, str]] = set()
-
+    mbp = next((b for b in mut_bound if b.panel.letter == target_bp.panel.letter), mut_bound[0])
+    bp_map = {b.panel.letter: b for b in mut_bound}
+    ptols = {bp0.panel.letter: max(0.03, 0.005 * max(abs(bp0.y_max - bp0.y_min), abs(bp_map.get(bp0.panel.letter, bp0).y_max - bp_map.get(bp0.panel.letter, bp0).y_min), 1.0)) for bp0 in base_bound}
+    dtol = ptols.get(target_bp.panel.letter, 0.03)
+    tch = (mbp.panel.spec.chart or "bar").lower(); tlg = (mbp.x_scale == "log") if tch == "hbar" else (mbp.y_scale == "log")
+    probs: list[str] = []; tkeys: set[tuple[str, str, str]] = set(); trkeys: set[tuple[str, str, str]] = set()
     for rt in resolved_targets:
-        use_key = rt["row_key"]
-        use_col = rt["column"]
-        use_err_col = rt["error_column"]
-        old_val = rt["before_value"]
-        use_new = rt["after_value"]
-        target_k = (target_bp.panel.letter, use_key, use_col)
-        target_keys.add(target_k)
-        v_before = geo_before.get(target_k)
-        v_after = geo_after.get(target_k)
-        rt["v_before"] = v_before
-        rt["v_after"] = v_after
-        tol = max(drift_tol, 0.015 * abs(use_new - old_val))
-        if v_after is None or abs(v_after - use_new) > tol:
-            problems.append(f"target {target_k} geom={v_after} != expected {use_new}")
-        val_delta = abs(use_new - old_val)
-        if val_delta > 1e-9:
-            move_eps = min(1e-3, 0.1 * val_delta)
-            if v_before is not None and v_after is not None and abs(v_after - v_before) < move_eps:
-                problems.append(f"target {target_k} did not move ({v_before} -> {v_after})")
+        uk, uc, uec, ov, un = rt["row_key"], rt["column"], rt["error_column"], rt["before_value"], rt["after_value"]
+        rtag = f"r{mut_table.rows[rt['row_idx']].get('_row_idx', str(rt['row_idx'] + 1))}"
+        tk, trk = (target_bp.panel.letter, uk, uc), (target_bp.panel.letter, rtag, uc)
+        tkeys.add(tk); trkeys.add(trk)
+        vb, va = gbr.get(trk, gb.get(tk)), gar.get(trk, ga.get(tk)); rt["v_before"], rt["v_after"] = vb, va
+        tol = max(dtol, 0.015 * abs(un - ov)); etol = 0.025 if tlg else tol
+        if not _val_matches(va, un, mbp.y_min, mbp.y_max, tlg, extra_tol=etol): probs.append(f"target {tk} geom={va} != expected {un}")
+        if abs(un - ov) > 1e-9:
+            if vb is not None and va is not None and abs(va - vb) < min(1e-3, 0.1 * abs(un - ov)): probs.append(f"target {tk} did not move ({vb} -> {va})")
         elif rt["err_mutated"]:
-            ep_b = err_before.get(target_k)
-            ep_a = err_after.get(target_k)
-            b_err = rt.get("before_error")
-            a_err = rt.get("after_error")
-            err_delta = abs(float(a_err) - float(b_err)) if (b_err is not None and a_err is not None) else 0.0
-            err_eps = min(1e-3, 0.1 * err_delta) if err_delta > 1e-12 else 1e-3
-            if ep_b is not None and ep_a is not None and err_delta > 1e-12 and abs(ep_a[0] - ep_b[0]) < err_eps and abs(ep_a[1] - ep_b[1]) < err_eps:
-                problems.append(f"target error bar {target_k} did not move ({ep_b} -> {ep_a})")
-
-        if use_err_col:
-            ev_raw = _parse_float(mut_table.rows[rt["row_idx"]].get(use_err_col, ""))
-            ev_target = abs(ev_raw) if ev_raw is not None else None
-            if ev_target is not None and ev_target > 0:
-                ep_after = err_after.get(target_k)
-                exp_hi = min(mut_bp.y_max, use_new + ev_target)
-                exp_lo = max(mut_bp.y_min, use_new - ev_target)
-                if ep_after is None or abs(ep_after[0] - exp_hi) > tol or abs(ep_after[1] - exp_lo) > tol:
-                    problems.append(f"target error-bar endpoints={ep_after} != expected=({exp_lo:.3f},{exp_hi:.3f})")
-
-    unchanged_count = 0
-    for k, orig_v in geo_before.items():
-        if k in target_keys:
-            continue
-        k_tol = panel_tols.get(k[0], drift_tol)
-        new_v = geo_after.get(k)
-        if new_v is None or abs(new_v - orig_v) > k_tol:
-            problems.append(f"non-target {k} drifted ({orig_v:.3f} -> {new_v})")
-        else:
-            unchanged_count += 1
-        if k in err_before:
-            ep0 = err_before[k]
-            ep1 = err_after.get(k)
-            if ep1 is None or abs(ep1[0] - ep0[0]) > k_tol or abs(ep1[1] - ep0[1]) > k_tol:
-                problems.append(f"non-target error-bar {k} drifted ({ep0} -> {ep1})")
-
-    dt_after = verify_data_svg(svg_after, mut_bound)
-    for c in dt_after:
-        if c["verdict"] == "fail":
-            problems.append(f"post-edit {c['id']} failed: {c['observed']}")
-
+            epb, epa = ebr.get(trk, eb.get(tk)), ear.get(trk, ea.get(tk)); ed = abs(float(rt["after_error"]) - float(rt["before_error"])) if (rt.get("before_error") is not None and rt.get("after_error") is not None) else 0.0
+            if epb and epa and ed > 1e-12 and abs(epa[0] - epb[0]) < min(1e-3, 0.1 * ed) and abs(epa[1] - epb[1]) < min(1e-3, 0.1 * ed): probs.append(f"target error bar {tk} did not move ({epb} -> {epa})")
+        if uec and tch in ("bar", "hbar", "line"):
+            evr = _parse_float(mut_table.rows[rt["row_idx"]].get(uec, ""))
+            if evr is not None and abs(evr) > 0:
+                epa = ear.get(trk, ea.get(tk)); oke, ele, ehe = _ep_matches(epa, un, abs(evr), mbp.y_min, mbp.y_max, tlg, extra_tol=etol)
+                if not oke: probs.append(f"target error-bar endpoints={epa} != expected=({ele:.4g},{ehe:.4g})")
+    unch = 0
+    cb, ca, sks = (gbr, gar, trkeys) if len(gbr) >= len(gb) else (gb, ga, tkeys)
+    for k, ov in cb.items():
+        if k in sks: continue
+        pb = bp_map.get(k[0], mbp); plg = (pb.x_scale == "log") if (pb.panel.spec.chart or "bar").lower() == "hbar" else (pb.y_scale == "log")
+        nv = ca.get(k)
+        if not _val_matches(nv, ov, pb.y_min, pb.y_max, plg, rel_lin=0.005, extra_tol=(0.025 if plg else ptols.get(k[0], dtol))): probs.append(f"non-target {k} drifted ({ov:.4g} -> {nv})")
+        else: unch += 1
+    ceb, cea, esks = (ebr, ear, trkeys) if len(ebr) >= len(eb) else (eb, ea, tkeys)
+    for ek, ep0 in ceb.items():
+        if ek in esks: continue
+        pb = bp_map.get(ek[0], mbp); plg = (pb.x_scale == "log") if (pb.panel.spec.chart or "bar").lower() == "hbar" else (pb.y_scale == "log")
+        ep1 = cea.get(ek); xt = 0.025 if plg else ptols.get(ek[0], dtol)
+        if ep1 is None or not _val_matches(ep1[0], ep0[0], pb.y_min, pb.y_max, plg, rel_lin=0.005, extra_tol=xt) or not _val_matches(ep1[1], ep0[1], pb.y_min, pb.y_max, plg, rel_lin=0.005, extra_tol=xt):
+            probs.append(f"non-target error-bar {ek} drifted ({ep0} -> {ep1})")
+    for c in verify_data_svg(svg_a, mut_bound):
+        if c["verdict"] == "fail": probs.append(f"post-edit {c['id']} failed: {c['observed']}")
     rt0 = resolved_targets[0]
-    exp_parts = [
-        f"{rt['row_key']}.{rt['column']}: {rt['before_value']} -> {rt['after_value']}"
-        + (f" (err {rt['before_error']}->{rt['after_error']})" if rt["err_mutated"] else "")
-        for rt in resolved_targets
-    ]
-    obs_parts = [
-        f"{rt['row_key']}.{rt['column']} geom {rt['v_before']:.2f}->{rt['v_after']:.2f}"
-        + (f" err={rt['after_error']}" if rt["err_mutated"] else "")
-        for rt in resolved_targets
-        if rt.get("v_before") is not None and rt.get("v_after") is not None
-    ]
-    edits_public = [
-        {
-            "row_key": rt["row_key"],
-            "column": rt["column"],
-            "error_column": rt["error_column"],
-            "before_value": rt["before_value"],
-            "after_value": rt["after_value"],
-            "before_error": rt["before_error"],
-            "after_error": rt["after_error"],
-        }
-        for rt in resolved_targets
-    ]
-    res_dt5: dict[str, Any] = {
-        "id": "DT5",
-        "target": "single-cell data change propagation",
-        "method": "copy_mutate_rebuild_geom_diff",
-        "expected": "; ".join(exp_parts) + f"; {unchanged_count} others unchanged",
-        "observed": (
-            "; ".join(obs_parts) + f"; {unchanged_count} other marks & error bars unchanged"
-            if not problems and len(obs_parts) == len(resolved_targets)
-            else "; ".join(problems)
-        ),
-        "verdict": "pass" if not problems else "fail",
-        "row_key": rt0["row_key"],
-        "column": rt0["column"],
-        "error_column": rt0["error_column"],
-        "before_value": rt0["before_value"],
-        "after_value": rt0["after_value"],
-        "before_error": rt0["before_error"],
-        "after_error": rt0["after_error"],
-        "edits": edits_public,
-        "svg_after": svg_after,
+    ep_s = [f"{r['row_key']}.{r['column']}: {r['before_value']} -> {r['after_value']}" + (f" (err {r['before_error']}->{r['after_error']})" if r["err_mutated"] else "") for r in resolved_targets]
+    ob_s = [f"{r['row_key']}.{r['column']} geom {r['v_before']:.2f}->{r['v_after']:.2f}" + (f" err={r['after_error']}" if r["err_mutated"] else "") for r in resolved_targets if r.get("v_before") is not None and r.get("v_after") is not None]
+    res: dict[str, Any] = {
+        "id": "DT5", "target": "single-cell data change propagation", "method": "copy_mutate_rebuild_geom_diff",
+        "expected": "; ".join(ep_s) + f"; {unch} others unchanged",
+        "observed": ("; ".join(ob_s) + f"; {unch} other marks & error bars unchanged") if (not probs and len(ob_s) == len(resolved_targets)) else "; ".join(probs),
+        "verdict": "pass" if not probs else "fail",
+        "row_key": rt0["row_key"], "column": rt0["column"], "error_column": rt0["error_column"],
+        "before_value": rt0["before_value"], "after_value": rt0["after_value"], "before_error": rt0["before_error"], "after_error": rt0["after_error"],
+        "edits": [{k: r[k] for k in ("row_key", "column", "error_column", "before_value", "after_value", "before_error", "after_error")} for r in resolved_targets],
+        "svg_after": svg_a,
     }
-    if include_layout:
-        res_dt5["_layout_after"] = layout_base
-        res_dt5["_bound_panels_after"] = mut_bound
-    return res_dt5
+    if include_layout: res["_layout_after"] = layout_base; res["_bound_panels_after"] = mut_bound
+    return res

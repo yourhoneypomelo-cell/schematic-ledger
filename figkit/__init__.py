@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
 
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept")
+CHART_KINDS = ("bar", "hbar", "line", "scatter", "box", "stacked_bar")
 BASIS_VALUES = ("direct", "perturbation", "hedged", "figure", "workorder")
 GAP_KINDS = ("missing", "conflict", "undecidable")
 

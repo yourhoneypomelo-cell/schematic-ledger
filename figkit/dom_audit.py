@@ -10,7 +10,7 @@ from .svgin import (
 )
 
 _SUP = re.compile(r"^(?:[+-−–]?\d{1,2}|[+*δ−-])$")
-_EXW = re.compile(r"^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-)")
+_EXW = re.compile(r"^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-)")
 _TKA = re.compile(r"^(?:xtick_|ytick_|xtick-|ytick-|tick-|matplotlib\.axis)", re.I)
 _TFR = re.compile(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)", re.I)
 _NMR = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
@@ -34,7 +34,7 @@ for(const t of Q('text')){if(D(t)||H(t))continue;const w=(t.textContent||'').rep
 for(const g of Q('g[id^="rel-"]')){if(E.length>=160||D(g)||H(g))continue;const e=g.querySelector('polyline,path')||g.querySelector('line'),ep=e&&!D(e)?EP(e):null;if(!ep)continue;const tps=[],ht=[];for(const pl of g.querySelectorAll('polygon'))if(pl.points&&pl.points.numberOfItems){const pm=pl.getScreenCTM()?I.multiply(pl.getScreenCTM()):null,q=pl.points.getItem(0);tps.push(pm?T(q.x,q.y,pm):[q.x,q.y]);}for(const ln of g.querySelectorAll('line'))if(ln!==e&&!D(ln)){const lm=ln.getScreenCTM()?I.multiply(ln.getScreenCTM()):null;ht.push(lm?T(((parseFloat(A(ln,'x1'))||0)+(parseFloat(A(ln,'x2'))||0))/2,((parseFloat(A(ln,'y1'))||0)+(parseFloat(A(ln,'y2'))||0))/2,lm):[0,0]);}const z=G(e),[ms,msOk]=UM(z.markerStart),[me,meOk]=UM(z.markerEnd);E.push({id:g.id.slice(4),s:A(g,'data-from')||A(g,'data-src'),d:A(g,'data-to')||A(g,'data-dst'),p0:ep[0],p1:ep[1],tps,ht,ms,me,msOk,meOk});}
 for(const e of Q('line[id],polyline[id],path[id]')){if(C.length>=160||D(e)||H(e))continue;const tg=L(e),z=G(e),[ms,msOk]=UM(z.markerStart),[me,meOk]=UM(z.markerEnd);if(tg==='path'&&/[Zz]\s*$/.test(A(e,'d').trim())&&!ms&&!me)continue;const ep=EP(e);if(ep)C.push({id:e.id,tag:tg,p0:ep[0],p1:ep[1],ms,me,msOk,meOk,ctm:M(e)});}
 for(const e of Q('rect[id],circle[id],ellipse[id],polygon[id],g[id]')){if(SH.length>=200||D(e)||H(e))continue;const b=B(e);if(b)SH.push({id:e.id,tag:L(e),b,ctm:M(e),pctm:e.parentElement&&e.parentElement!==s?M(e.parentElement):[1,0,0,1,0,0]});}
-let mS=null;for(const e of Q('path,line,polyline,polygon,rect,circle,ellipse')){if(D(e)||H(e)||/^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-)/.test(e.id||''))continue;const z=G(e),sw=parseFloat(z.strokeWidth||'0');if(parseFloat(z.opacity||'1')>=.35&&z.stroke&&z.stroke!=='none'&&sw>0){const u=sw*S(e);if(mS===null||u<mS)mS=u;}}
+let mS=null;for(const e of Q('path,line,polyline,polygon,rect,circle,ellipse')){if(D(e)||H(e)||/^(?:canvas-bg$|fill-group-|header-group-|accent-|legend-swatch-|labelbg-|box-legend-|grid-|hatch-|tick-minor-|mtick-|fit-bg-|hline-bg-|vline-bg-|sig-)/.test(e.id||''))continue;const z=G(e),sw=parseFloat(z.strokeWidth||'0');if(parseFloat(z.opacity||'1')>=.35&&z.stroke&&z.stroke!=='none'&&sw>0){const u=sw*S(e);if(mS===null||u<mS)mS=u;}}
 return{vb:V,N,G:GR,X,E,C,SH,ms:mS};}"""
 
 def _mm(a, b): return [a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1], a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3], a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5]]

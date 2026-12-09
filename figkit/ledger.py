@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import BASIS_VALUES, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS
+from . import BASIS_VALUES, CHART_KINDS, EDGE_OPERATORS, FIGURE_KINDS, GAP_KINDS
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _AT_RE = re.compile(r"^r?(\d+)(?:-r?(\d+))?,c?(\d+)(?:-c?(\d+))?$", re.IGNORECASE)
@@ -65,6 +65,7 @@ class FigureSpec:
     scale: str = "none"
     journal: str = "default"
     width_mm: Optional[float] = None
+    panels: str = ""
     line_no: int = 0
     source_file: str = "ledger.txt"
     sources: list[str] = field(default_factory=list)
@@ -137,6 +138,7 @@ class DataSpec:
     err: str = ""
     unit: str = ""
     map_target: str = "fill"
+    explicit_map: bool = False
     legend: str = ""
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -173,6 +175,15 @@ class PanelSpec:
     err: str = ""
     unit: str = ""
     title: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
+    scale: str = ""
+    fit: str = ""
+    color_by: str = ""
+    hline: str = ""
+    vline: str = ""
+    sig: str = ""
+    show: str = ""
     at: Optional[GridHint] = None
     sources: list[str] = field(default_factory=list)
     line_no: int = 0
@@ -454,7 +465,19 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                             raw_line=raw,
                         )
                     )
-            known = {"kind", "size", "font", "title", "subtitle", "scale", "journal", "width_mm"}
+            known = {"kind", "size", "font", "title", "subtitle", "scale", "journal", "width_mm", "panels"}
+            panels_s = kv.get("panels", ledger.figure.panels).strip()
+            if panels_s and (panels_s.count("(") != panels_s.count(")") or not re.fullmatch(r"[A-Za-z0-9_|/:.()\s]+", panels_s)):
+                ledger.errors.append(
+                    LedgerError(
+                        line_no=line_no,
+                        code="INVALID_PANELS",
+                        message=f"Invalid panels={panels_s!r}; expected e.g. 'a/(b|c)' or 'a|b'",
+                        source_file=source_name,
+                        raw_line=raw,
+                    )
+                )
+                panels_s = ""
             ledger.figure = FigureSpec(
                 kind=kind,
                 size=kv.get("size", ledger.figure.size).lower(),
@@ -464,6 +487,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 scale=kv.get("scale", ledger.figure.scale).lower(),
                 journal=kv.get("journal", ledger.figure.journal),
                 width_mm=width_mm,
+                panels=panels_s,
                 line_no=line_no,
                 source_file=source_name,
                 sources=sources,
@@ -722,6 +746,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     err=kv.get("err", ""),
                     unit=kv.get("unit", ""),
                     map_target=kv.get("map", "fill"),
+                    explicit_map=("map" in kv and kv.get("map", "").strip().lower() == "fill"),
                     legend=kv.get("legend", ""),
                     sources=sources,
                     line_no=line_no,
@@ -819,13 +844,14 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     )
                 )
                 continue
-            chart_t = kv.get("chart", "bar").lower()
-            if chart_t not in ("bar", "line"):
+            chart_raw = kv.get("chart", "bar").strip().lower()
+            chart_t = {"boxplot": "box", "box_plot": "box", "stacked": "stacked_bar", "horizontal_bar": "hbar", "barh": "hbar"}.get(chart_raw, chart_raw)
+            if chart_t not in CHART_KINDS:
                 ledger.errors.append(
                     LedgerError(
                         line_no=line_no,
                         code="INVALID_CHART",
-                        message=f"panel {pid!r} unsupported chart {chart_t!r}; expected bar|line",
+                        message=f"panel {pid!r} unsupported chart {chart_raw!r}; expected {'|'.join(CHART_KINDS)}",
                         source_file=source_name,
                         raw_line=raw,
                     )
@@ -833,7 +859,7 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                 continue
             at_hint = parse_grid_hint(kv["at"]) if "at" in kv else None
             seen_panels.add(pid)
-            known = {"chart", "data", "x", "y", "err", "unit", "title", "at"}
+            known = {"chart", "data", "x", "y", "err", "unit", "title", "at", "xlabel", "ylabel", "scale", "fit", "color_by", "hline", "vline", "sig", "show"}
             ledger.panels.append(
                 PanelSpec(
                     id=pid,
@@ -844,6 +870,15 @@ def _parse_into_ledger(ledger: Ledger, text: str, source_name: str) -> None:
                     err=kv.get("err", ""),
                     unit=kv.get("unit", ""),
                     title=kv.get("title", ""),
+                    xlabel=kv.get("xlabel", kv.get("x_label", "")),
+                    ylabel=kv.get("ylabel", kv.get("y_label", "")),
+                    scale=kv.get("scale", "").strip().lower(),
+                    fit=kv.get("fit", "").strip().lower(),
+                    color_by=kv.get("color_by", "").strip(),
+                    hline=kv.get("hline", "").strip(),
+                    vline=kv.get("vline", "").strip(),
+                    sig=kv.get("sig", "").strip(),
+                    show=kv.get("show", "").strip().lower(),
                     at=at_hint,
                     sources=sources,
                     line_no=line_no,

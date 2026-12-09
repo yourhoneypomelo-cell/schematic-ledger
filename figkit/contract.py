@@ -484,6 +484,9 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                     it["sentence"] = tv[:97] + "..."
     if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
         return trimmed
+    # 0.8 Try compact multi-line indent=1 BEFORE slicing content_map to 12 (keeps full rows + multi-line readability)
+    if len(json.dumps(trimmed, ensure_ascii=False, indent=1).encode("utf-8")) <= cap:
+        return trimmed
 
     def _stratified_cm_slice(rows: list[Any], limit: int) -> list[Any]:
         """Keep edges, groups, and nodes balanced when trimming content_map so edges are NEVER wiped to 0."""
@@ -497,7 +500,15 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         keep_o = max(0, limit - keep_e)
         return others[:keep_o] + edges[:keep_e]
 
-    # 1. Trim bulky list fields FIRST while preserving 100% full-schema compliance_checks (D62) & compact top-level sources
+    # 1. Trim bulky list fields progressively (24 -> 12) while preserving 100% full-schema compliance_checks (D62) & compact sources
+    cm_v = trimmed.get("content_map")
+    if isinstance(cm_v, list) and len(cm_v) > 24:
+        tot_cm = trimmed.get("_truncated", {}).get("content_map", {}).get("total", len(cm_v))
+        trimmed["content_map"] = _stratified_cm_slice(cm_v, 24)
+        trimmed.setdefault("_truncated", {})["content_map"] = {"shown": len(trimmed["content_map"]), "total": tot_cm, "full_file": "content_map.json"}
+        if len(json.dumps(trimmed, ensure_ascii=False, indent=1).encode("utf-8")) <= cap:
+            return trimmed
+
     trim_targets = (
         ("content_map", "content_map.json", 12),
         ("sources", "REPORT.md", 12),
@@ -517,7 +528,7 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
                 "total": total_prev,
                 "full_file": ptr,
             }
-            if len(json.dumps(trimmed, ensure_ascii=False, indent=2).encode("utf-8")) <= cap:
+            if len(json.dumps(trimmed, ensure_ascii=False, indent=1).encode("utf-8")) <= cap:
                 return trimmed
 
     # 1.5 Try compact JSON before slicing compact sources or slashing lists down to 4 entries
@@ -591,7 +602,11 @@ def write_result_json(
     if len(raw_pretty.encode("utf-8")) <= max_bytes:
         text = raw_pretty
     else:
-        text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
+        raw_ind1 = json.dumps(bounded, ensure_ascii=False, indent=1) + "\n"
+        if len(raw_ind1.encode("utf-8")) <= max_bytes:
+            text = raw_ind1
+        else:
+            text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
 
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_path.write_bytes(text.encode("utf-8"))

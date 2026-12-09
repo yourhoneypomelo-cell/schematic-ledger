@@ -514,19 +514,28 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
                 locked_positions=layout_v1.node_positions(),
                 locked_canvas_w=layout_v1.width_pt,
                 locked_schematic_y2=layout_v1.schematic_rect.y2,
+                locked_schematic_rect=layout_v1.schematic_rect,
+                locked_node_lines=layout_v1.node_line_specs(),
             )
             extra_panel_svgs_v2, bound_panels, _ = build_data_panels(
                 layout_v2, input_dir=data_in_dir, work_dir=work_dir
             )
+            if not layout_v2.panels and layout_v2.height_pt < layout_v1.height_pt - 0.1:
+                if layout_v2.caption_rect and layout_v1.caption_rect and layout_v2.caption_rect.y < layout_v1.caption_rect.y:
+                    c2 = layout_v2.caption_rect; layout_v2.caption_rect = type(c2)(c2.x, layout_v1.caption_rect.y, c2.w, c2.h)
+                layout_v2.height_pt, layout_v2.height_mm = layout_v1.height_pt, layout_v1.height_mm
             v2_svg = versions_dir / "v2.svg"
             write_svg(layout_v2, v2_svg, extra_panel_svgs=extra_panel_svgs_v2)
             diff_res = diff_svgs(v1_svg, v2_svg)
             unexpected = []
+            has_exp_fill = any(getattr(d, "explicit_map", False) and d.map_target.lower() == "fill" for d in draw_ledger.data)
             for ch in diff_res["changed"]:
                 cid = ch["id"]
                 if cid in allowed_ids:
                     continue
                 if any(cid.startswith(aid) or aid in cid for aid in allowed_ids):
+                    continue
+                if has_exp_fill and (cid == "legend-grammar" or cid.startswith(("legend-swatch-fill-", "legend-label-", "box-legend"))):
                     continue
                 unexpected.append(cid)
             ve_checks = [
@@ -615,6 +624,7 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
             edits=er_resolved.get("edits") or None,
             error_reason=str(er_resolved.get("error") or ""),
             include_layout=True,
+            base_layout=layout,
         )
         dt5_svg_after = str(dt5_raw.pop("svg_after", "") or "")
         dt5_layout_after = dt5_raw.pop("_layout_after", None)
@@ -939,6 +949,8 @@ def cmd_build(args: argparse.Namespace, t0: float) -> int:
     budget_map = 4 if (failed_items or ledger.errors) else max(4, 34 - len(out_lines) - len(fail_lines))
     out_lines.extend(tmap_lines[:budget_map])
     out_lines.append(f"Build: status={status} pass={passes_n} warn={warns_n} fail={fails_n} | Exports: {exp_str}")
+    if dt5_record and dt5_record.get("verdict") == "pass":
+        out_lines.append(f"DATA_EDIT_PROOF: versions/v2_data_update.svg + before_after.png verified ({dt5_record.get('observed', '')}); keep figure.svg bound to original table")
     out_lines.append(format_dom_audit_line(dom_b))
     out_lines.extend(fail_lines)
     nxt = "fix FAIL lines and re-run `fig.py build`" if (ledger.errors or fails_n > 0) else "run `fig.py check`"
@@ -1225,6 +1237,12 @@ def cmd_patch(args: argparse.Namespace, t0: float) -> int:
             },
             "artifact_hashes": art_hashes_p,
         },
+        "sources": sorted(
+            {s for a in pres.applied for s in (a.get("sources") or []) if s}
+            | {str(orig_svg.name)}
+            | ({"workorder"} if contract.workorder else set())
+        ),
+        "uncertainty": [],
     }
     for ck, cpath in mirrored_patch.items():
         if ck not in payload:
@@ -1346,27 +1364,6 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
     ).strip()
     chk_target_source = str(exp_targets.get("target_source") or ("workorder" if (wo_exp or wo_j_chk) else "default"))
 
-    live_overrides: dict[str, dict[str, Any]] = {}
-    meas_live, _ = build_compliance_checks(
-        svg_info=svg_live,
-        png_info=png_live,
-        pdf_info=pdf_live,
-        layout=None,
-        requested_formats=req_formats,
-        target_dpi=target_dpi,
-        target_width_mm=target_width_mm,
-        target_source=chk_target_source,
-        format_paths=live_paths,
-    )
-    for mc in meas_live:
-        cid = mc["id"]
-        if cid in ("ED1", "ED2", "ED3", "ED4", "EX7"):
-            live_overrides[cid] = mc
-        elif cid in ("EX1", "EX2") and png_dirty:
-            live_overrides[cid] = mc
-        elif cid in ("EX3", "EX4", "EX4b", "EX5") and pdf_dirty:
-            live_overrides[cid] = mc
-
     saved_ledger: Optional[Ledger] = None
     for cand_lp in (out_dir / "figure.ledger.txt", work_dir / "ledger.txt"):
         if cand_lp.is_file():
@@ -1382,6 +1379,30 @@ def cmd_check(args: argparse.Namespace, t0: float) -> int:
             saved_ledger.figure.journal = wo_j_chk
         if target_width_mm is not None and saved_ledger.figure.width_mm is None:
             saved_ledger.figure.width_mm = target_width_mm
+    chk_jp = resolve_journal_preset(wo_j_chk or (saved_ledger.figure.journal if saved_ledger else ""), saved_ledger.figure.size if saved_ledger else "double")
+    chk_max_h = float(chk_jp["max_height_mm"]) if (chk_jp and chk_jp.get("max_height_mm")) else None
+
+    live_overrides: dict[str, dict[str, Any]] = {}
+    meas_live, _ = build_compliance_checks(
+        svg_info=svg_live,
+        png_info=png_live,
+        pdf_info=pdf_live,
+        layout=None,
+        requested_formats=req_formats,
+        target_dpi=target_dpi,
+        target_width_mm=target_width_mm,
+        max_height_mm=chk_max_h,
+        target_source=chk_target_source,
+        format_paths=live_paths,
+    )
+    for mc in meas_live:
+        cid = mc["id"]
+        if cid in ("ED1", "ED2", "ED3", "ED4", "EX7"):
+            live_overrides[cid] = mc
+        elif cid in ("EX1", "EX2") and png_dirty:
+            live_overrides[cid] = mc
+        elif cid in ("EX3", "EX4", "EX4b", "EX5") and pdf_dirty:
+            live_overrides[cid] = mc
 
     for rlc in verify_svg_relations_and_legend(svg_p, ledger=saved_ledger):
         live_overrides[rlc["id"]] = rlc

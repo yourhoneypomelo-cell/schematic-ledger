@@ -1,10 +1,14 @@
 # Changelog
 
+## 0.7.0 - Publication Charts, 2D Multi-Panel Layout & Visual/Evidence Craft
+
+- Added `hbar`, `scatter` (`fit=ols`, `color_by`), `box` (IQR + dots), `stacked_bar`, `scale=log` (`_f_exact` read-back + minor ticks), `hline`/`vline` halos, `sig` brackets, 2D `panels="a/(b|c)"` + auto-pairing + locked `v2`, explicit `map=fill` legend, 4-shape markers, `—●—` swatches, thinned X-ticks, flat bars, and 3-route Chromium/PyMuPDF/Matplotlib parity.
+- Fixed legend wording, inline `A->B`/unbraced `^`/Unicode `−`/`Ag/I-` scripts, bold wrapped titles, tangent `--` dots, `LY8`/`EX3` warns, `indent=1` `< 32 KB` `result.json`, `cmd_patch` `sources`/`uncertainty`, and computational `"infer"`/sink `=>`/CJK `PR2`.
+
 ## 0.6.2 - Regression Cures, Precision Read-Back & Lean Telemetry
 
-- **`figkit/ingest.py`, `SKILL.md`**: explicit target-figure regex early exit (preventing wrong-page ranking), restored 5-row top Excel previews & `reserve_ev_b=1100` SVG-ID headroom, removed `brief.md` route/DOM_AUDIT noise, and restored anchor `SKILL.md` inspection/patch phrasing.
-- **`figkit/patch.py`, `report.py`, `data.py`**: Unicode arrow normalization & delimiter-safe multi-`<tspan>` `CP5` read-back; `CP1` pre-verb negation, chemical-only transfer cargo, `cond`/`caption` numeric shifts, and nominalized binding verbs; 1-ULP `Decimal` `DT6` & `%`/`pp` `diff` calibration.
-- **`figkit/dom_audit.py`, `export.py`, `fig.py`, `contract.py`**: `<switch>` active-branch & `cm`/`in`/`px` scaling in XML DOM fallback, non-white hollow `<marker>` expansion in PyMuPDF, and `result.json` payload slimming keeping top-level `sources` intact under 32 KB.
+- Target-figure regex early exit, 5-row Excel previews, `reserve_ev_b=1100` SVG-ID headroom, and restored anchor `SKILL.md` phrasing.
+- Unicode arrow + delimiter-safe `CP5`, `CP1` negation/cargo/`num_shift`/binding fixes, 1-ULP `Decimal` `DT6`, `<switch>`/`cm`/`in`/`px` XML DOM audit, non-white hollow `<marker>` PyMuPDF expansion, and `< 32 KB` `result.json` `sources` preservation.
 
 ## 0.6.1 - Paired-SD Data Edit Parser, Clean Raster Rebuild Previews & Starter Hints
 

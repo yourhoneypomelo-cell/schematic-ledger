@@ -23,10 +23,11 @@ Each route's output is measured before acceptance; failures automatically fall t
 | Priority | Route | Supports | Output Characteristics |
 | --- | --- | --- | --- |
 | 1 | `chromium` (Playwright / system Chromium CLI) | Any SVG (generated or provided) | Exact 300 DPI PNG (`pHYs` chunk injected) + vector PDF with embedded TrueType fonts and selectable Unicode text. Launches with Linux container flags (`--no-sandbox`, `--disable-setuid-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`) and falls back to system `chromium`/`google-chrome` CLI if Playwright is absent. SVG XML is inlined into HTML so local rendering never fails on `file://` restrictions. |
-| 2 | `pymupdf` (`fitz`) | Any SVG | High-speed 300 DPI PNG (`pHYs` injected) + SVG-to-PDF conversion. |
-| 3 | `matplotlib` | Generated `FigureLayout` | Direct vector rendering (`pdf.fonttype=42`, `ps.fonttype=42`) producing embedded-font PDF, 300 DPI PNG, and optional TIFF/EPS. |
-| 4 | `fallback` (Python stdlib) | Generated `FigureLayout` | Degraded PDF 1.4 (selectable Base14 Helvetica text, honestly flagged `EX4=fail`, `degraded=true`) and pure-Python `zlib` PNG with 5x7 bitmap labels (`degraded=true`). |
-| 5 | `none` | Any SVG | Editable SVG still delivered; missing exports recorded under `exceptions.run_failure`; dependent checks marked `not_run`; status `partial`. |
+| 2 | `cairosvg` / `rsvg-convert` | Any SVG | Fast headless vector rasterizer/PDF exporter when installed and Chromium is unavailable. |
+| 3 | `pymupdf` (`fitz`) | Any SVG | High-speed 300 DPI PNG (`pHYs` injected) + SVG-to-PDF conversion with inline `<tspan>`/dash/`<marker>` expansion. |
+| 4 | `matplotlib` | Generated `FigureLayout` | Direct vector rendering (`pdf.fonttype=42`, `ps.fonttype=42`) producing embedded-font PDF, 300 DPI PNG, and optional TIFF/EPS across all 6 chart types. |
+| 5 | `fallback` (Python stdlib) | Generated `FigureLayout` | Degraded PDF 1.4 (selectable Base14 Helvetica text, honestly flagged `EX4=fail`, `degraded=true`) and pure-Python `zlib` PNG with 5x7 bitmap labels (`degraded=true`). |
+| 6 | `none` | Any SVG | Editable SVG still delivered; missing exports recorded under `exceptions.run_failure`; dependent checks marked `not_run`; status `partial`. |
 
 ## Color Mode Policy
 
@@ -34,7 +35,7 @@ All routes deliver **RGB** artwork (`EX6=pass`). CMYK separation is out of scope
 
 ## Font Probing & Installation on Linux Sandboxes
 
-`fig.py scan` probes installed fonts via `fc-list` (Linux/macOS) or system font directories (Windows) and saves the result to `/app/work/tools.json`. SVG output uses the fallback stack `<requested>, Arial, Helvetica, DejaVu Sans, sans-serif`.
+`fig.py scan` probes installed fonts via `fc-list` (Linux/macOS) or system font directories (Windows) and saves the result to `/app/work/tools.json`. SVG output uses the fallback stack `<requested>, Liberation Sans, Helvetica, DejaVu Sans, sans-serif` (Arial-first with metric-identical Linux Liberation Sans).
 
 If Arial or Liberation Sans is missing in a Linux container, install metric-compatible sans-serif fonts and refresh fontconfig:
 

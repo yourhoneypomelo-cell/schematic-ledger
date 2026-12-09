@@ -742,6 +742,7 @@ def build_compliance_checks(
     requested_color_mode: str = "RGB",
     target_dpi: int = 300,
     target_width_mm: Optional[float] = None,
+    max_height_mm: Optional[float] = None,
     target_min_font_pt: float = 5.0,
     target_min_stroke_pt: float = 0.5,
     target_source: str = "default",
@@ -823,11 +824,18 @@ def build_compliance_checks(
             "observed": stroke_obs,
             "verdict": "pass" if eff_min_stroke >= target_min_stroke_pt - 0.01 else "fail",
         })
+        grp_orph = list(getattr(m, "grouped_orphan_ids", []) or [])
+        ly8_vd = "fail" if m.orphan_nodes > 0 else ("warn" if grp_orph else "pass")
+        ly8_obs = (
+            f"orphan_nodes={m.orphan_nodes}: {m.orphan_node_ids[:6]}"
+            if m.orphan_nodes > 0
+            else (f"0 ungrouped orphans; grouped_unlinked={len(grp_orph)}: {grp_orph[:6]}" if grp_orph else "0 orphans")
+        )
         checks.append({
-            "id": "LY8", "target": "zero disconnected orphan nodes in mechanism/workflow diagram", "target_source": target_source,
-            "method": "layout_connectivity_audit", "expected": "0 orphan nodes",
-            "observed": "0 orphans" if m.orphan_nodes == 0 else f"orphan_nodes={m.orphan_nodes}: {m.orphan_node_ids[:6]}",
-            "verdict": "pass" if m.orphan_nodes == 0 else "fail",
+            "id": "LY8", "target": "zero disconnected ungrouped orphan nodes in mechanism/workflow diagram", "target_source": target_source,
+            "method": "layout_connectivity_audit", "expected": "0 ungrouped orphan nodes",
+            "observed": ly8_obs,
+            "verdict": ly8_vd,
         })
         checks.append({
             "id": "LY9", "target": "zero edges crossing group header text", "target_source": target_source,
@@ -960,12 +968,23 @@ def build_compliance_checks(
                 size_ok = size_ok and abs(ph - h_mm_ref) <= max(5.0, h_mm_ref * 0.08)
         elif w_mm_ref and h_mm_ref:
             size_ok = size_ok and abs(pw - w_mm_ref) <= max(4.0, w_mm_ref * 0.06) and abs(ph - h_mm_ref) <= max(4.0, h_mm_ref * 0.06)
+        max_h_mm = float(max_height_mm) if (max_height_mm is not None and max_height_mm > 50.0) else 0.0
+        if max_h_mm <= 0.0 and layout is not None:
+            from . import resolve_journal_preset
+            jp = resolve_journal_preset(layout.ledger.figure.journal, layout.ledger.figure.size)
+            if jp and jp.get("max_height_mm"):
+                max_h_mm = float(jp["max_height_mm"])
+        height_over = bool(size_ok and max_h_mm > 50.0 and ph > max_h_mm + 2.0)
         checks.append({
             "id": "EX3", "target": "PDF page dimensions match workorder/figure width", "target_source": target_source,
             "method": f"pdf_mediabox({pdf_info.get('inspector')})",
             "expected": f"{w_mm_ref:.1f}x{h_mm_ref:.1f} mm" if (w_mm_ref and h_mm_ref) else ">10x10 mm",
-            "observed": f"{pw:.1f}x{ph:.1f} mm",
-            "verdict": "pass" if size_ok else "fail",
+            "observed": (
+                f"{pw:.1f}x{ph:.1f} mm (exceeds preset max_height_mm={max_h_mm:.0f}; consider panels=\"a/(b|c)\")"
+                if height_over
+                else f"{pw:.1f}x{ph:.1f} mm"
+            ),
+            "verdict": ("warn" if height_over else "pass") if size_ok else "fail",
         })
         unemb = pdf_info.get("unembedded_fonts") or []
         fonts_present = len(pdf_info.get("fonts") or []) > 0

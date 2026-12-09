@@ -1,13 +1,4 @@
-"""Multi-route publication export engine (W4 / T15, AC3, AC10, D11).
-
-Routes (probed at runtime, validated by measurement before acceptance):
-  1. chromium   - Playwright Chromium (inline SVG -> 300 DPI PNG + vector embedded-font PDF)
-  2. pymupdf    - PyMuPDF (fitz) SVG -> PNG & PDF
-  3. matplotlib - Direct vector rendering from FigureLayout (PDF TrueType embedded, PNG, TIFF, EPS)
-  4. fallback   - Pure Python stdlib degraded PDF 1.4 & zlib PNG writers (layout figures only)
-
-Disable routes for Gate F testing via `disabled_routes` arg or env `FIG_DISABLE_ROUTES=chromium,pymupdf`.
-"""
+"""Multi-route export engine (Chromium, PyMuPDF, matplotlib, stdlib fallback)."""
 from __future__ import annotations
 
 import math
@@ -461,11 +452,7 @@ def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
 
 
 def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
-    """Merge inline sub/superscript <tspan>s into their line's anchored <tspan> with Unicode scripts (in memory only).
-
-    Prevents MuPDF from stacking centered inline <tspan>s on top of each other while preserving
-    legible subscripts/superscripts (CO₂, C₂H₄, Fe²⁺, cm⁻², *CHₓ, FE_Oxygenates).
-    """
+    """Merge inline sub/superscript <tspan>s into anchored line tspans for MuPDF."""
     def _fix_text_el(m: re.Match[str]) -> str:
         open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
         if "<tspan" not in body.lower():
@@ -499,7 +486,7 @@ def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
                 cur_line_fs = ts_fs if ts_fs is not None else parent_fs
                 lines_out.append((attrs, [content]))
             else:
-                is_small = (ts_fs is not None) and (ts_fs < cur_line_fs * 0.86)
+                is_small = (ts_fs is not None) and (ts_fs < cur_line_fs * 0.92)
                 if is_small and dy_val > 0.35:
                     if content and all(ch in "0123456789+-=()x" for ch in content):
                         conv = content.translate(_UNI_SUB_MAP)
@@ -510,6 +497,8 @@ def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
                 elif is_small and dy_val < -0.35:
                     if content and all(ch in "0123456789+-−=()n*" for ch in content):
                         conv = content.translate(_UNI_SUP_MAP)
+                    elif len(content) >= 2 and all(ch.isascii() for ch in content) and any(ch.isalpha() for ch in content):
+                        conv = "^" + content
                     else:
                         conv = content
                 else:
@@ -1221,7 +1210,8 @@ def _export_matplotlib(
         matplotlib.use("Agg")
         logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
         import matplotlib.pyplot as plt  # type: ignore
-        from matplotlib.patches import Circle, FancyBboxPatch, Polygon  # type: ignore
+        from matplotlib.colors import to_rgba  # type: ignore
+        from matplotlib.patches import Circle, FancyBboxPatch, Polygon, Rectangle  # type: ignore
 
         from .layout import measure_text_pt
 
@@ -1262,412 +1252,294 @@ def _export_matplotlib(
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
-        if layout.schematic_letter:
-            sr = layout.schematic_rect
-            ax.add_patch(FancyBboxPatch(
-                (sr.x, sr.y), sr.w, sr.h,
-                boxstyle="round,pad=0,rounding_size=4",
-                facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=0,
-            ))
+        def _tx(x: float, y: float, s: str, sz: float, col: str = "#1E293B", ha: str = "center", va: str = "center", b: bool = False, z: float = 6, msz: float = 4.6, **kw: Any) -> None:
+            ax.text(x, y, s, fontsize=max(msz, sz * fs), fontweight="bold" if b else "normal", color=col, ha=ha, va=va, zorder=z, **kw)
+        def _ln(xs: list[float], ys: list[float], col: str = "#334155", lw: float = 0.8, z: float = 5, ls: str = "-") -> None:
+            ax.plot(xs, ys, color=col, linewidth=lw * fs, linestyle=ls, zorder=z)
+        def _fb(x: float, y: float, w: float, h: float, rd: float, fc: str, ec: str = "none", lw: float = 0.0, z: float = 1, al: float = 1.0, ls: str = "-") -> None:
+            ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rd:.1f}", facecolor=fc, alpha=al, edgecolor=ec, linewidth=lw * fs, linestyle=ls, zorder=z))
 
-        # 1. Groups
+        if layout.schematic_letter:
+            sr = layout.schematic_rect; _fb(sr.x, sr.y, sr.w, sr.h, 4.0, "#FFFFFF", z=0)
         for g in layout.groups:
-            r = g.rect
-            ax.add_patch(FancyBboxPatch(
-                (r.x, r.y), r.w, r.h,
-                boxstyle="round,pad=0,rounding_size=7",
-                facecolor=g.fill, alpha=0.72, edgecolor="none", zorder=1,
-            ))
-            hr = g.header_rect
-            ax.add_patch(FancyBboxPatch(
-                (hr.x + 0.6, hr.y + 0.6), max(1.0, hr.w - 1.2), max(1.0, hr.h - 0.6),
-                boxstyle="round,pad=0,rounding_size=4",
-                facecolor=g.header_bg, edgecolor="none", zorder=2,
-            ))
-            g_ls = "--" if g.spec.gtype == "compartment" else "-"
-            ax.add_patch(FancyBboxPatch(
-                (r.x, r.y), r.w, r.h,
-                boxstyle="round,pad=0,rounding_size=7",
-                facecolor="none", edgecolor=g.stroke, linewidth=1.0 * fs, linestyle=g_ls, zorder=3,
-            ))
+            r, hr = g.rect, g.header_rect
+            _fb(r.x, r.y, r.w, r.h, 7.0, g.fill, z=1, al=0.72)
+            _fb(hr.x + 0.6, hr.y + 0.6, max(1.0, hr.w - 1.2), max(1.0, hr.h - 0.6), 4.0, g.header_bg, z=2)
+            _fb(r.x, r.y, r.w, r.h, 7.0, "none", g.stroke, 1.0, 3, ls=("--" if g.spec.gtype == "compartment" else "-"))
             ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
             tx = hr.x + 8.0 if ha == "left" else (hr.x2 - 8.0 if ha == "right" else hr.cx)
-            hdr_txt = _to_mpl_mathtext("\n".join(g.label_lines))
-            ax.text(
-                tx, hr.cy, hdr_txt,
-                fontsize=max(5.0, g.font_size * 0.94 * fs), fontweight="bold", color=g.header_text,
-                ha=ha, va="center", zorder=4,
-            )
-
+            _tx(tx, hr.cy, _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size * 0.94, g.header_text, ha, "center", True, 4, 5.0)
         for n in layout.nodes:
-            r = n.rect
-            ax.add_patch(FancyBboxPatch(
-                (r.x, r.y), r.w, r.h,
-                boxstyle=f"round,pad=0,rounding_size={min(n.rx, r.h * 0.45):.1f}",
-                facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05 * fs, zorder=4,
-            ))
-            if n.show_accent_bar:
-                ax.add_patch(FancyBboxPatch(
-                    (r.x + 1.2, r.y + 2.5), 2.8, max(4.0, r.h - 5.0),
-                    boxstyle="round,pad=0,rounding_size=1.2",
-                    facecolor=n.accent, edgecolor="none", zorder=4.5,
-                ))
-            n_lines = n.lines or [n.spec.label]
-            total_h = len(n_lines) * n.line_height
-            y_start = r.y + (r.h - total_h) * 0.5 + n.line_height * 0.5
-            cx_txt = r.cx + (1.4 if n.show_accent_bar else 0.0)
-            avail_w = max(16.0, r.w - (10.0 if n.show_accent_bar else 8.0))
-            for l_idx, ln in enumerate(n_lines):
-                disp_ln = _to_mpl_mathtext(ln)
-                is_first = (l_idx == 0)
-                base_sz = n.font_size if is_first else n.detail_font_size
-                est_w = measure_text_pt(ln, base_sz, bold=is_first) * 1.14
-                fit_scale = min(1.0, avail_w / est_w) if est_w > avail_w else 1.0
-                ax.text(
-                    cx_txt, y_start + l_idx * n.line_height, disp_ln,
-                    fontsize=max(4.6, base_sz * 0.94 * fit_scale * fs),
-                    fontweight="bold" if is_first else "normal",
-                    color=n.text_color if is_first else "#374151",
-                    ha="center", va="center", zorder=5,
-                )
-
-        # 3. Edges + explicit heads + label pills
+            r = n.rect; _fb(r.x, r.y, r.w, r.h, min(n.rx, r.h * 0.45), n.fill, n.stroke, 1.05, 4)
+            if n.show_accent_bar: _fb(r.x + 1.2, r.y + 2.5, 2.8, max(4.0, r.h - 5.0), 1.2, n.accent, z=4.5)
+            nls = n.lines or [n.spec.label]; ys0 = r.y + (r.h - len(nls) * n.line_height) * 0.5 + n.line_height * 0.5
+            cxt, aw, tlc = r.cx + (1.4 if n.show_accent_bar else 0.0), max(16.0, r.w - (10.0 if n.show_accent_bar else 8.0)), getattr(n, "title_line_count", 1)
+            for li, ln in enumerate(nls):
+                isf = li < tlc; bsz = n.font_size if isf else n.detail_font_size; ew = measure_text_pt(ln, bsz, bold=isf) * 1.14
+                _tx(cxt, ys0 + li * n.line_height, _to_mpl_mathtext(ln), bsz * 0.94 * (min(1.0, aw / ew) if ew > aw else 1.0), n.text_color if isf else "#374151", b=isf, z=5)
         for e in layout.edges:
-            if len(e.points) < 2:
-                continue
-            xs = [pt[0] for pt in e.points]
-            ys = [pt[1] for pt in e.points]
-            x1, y1 = e.points[-2]
-            x2, y2 = e.points[-1]
-            dx, dy = x2 - x1, y2 - y1
-            seg = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / seg, dy / seg
-            px, py = -uy, ux
-            plot_xs, plot_ys = list(xs), list(ys)
-            if e.spec.op == "..>" and seg > 6.5:
-                plot_xs[-1] = x2 - ux * 6.5
-                plot_ys[-1] = y2 - uy * 6.5
-            ls = "--" if e.dash else "-"
-            ax.plot(plot_xs, plot_ys, color=e.stroke, linewidth=e.stroke_width * fs, linestyle=ls, zorder=6)
+            if len(e.points) < 2: continue
+            xs, ys = [p[0] for p in e.points], [p[1] for p in e.points]
+            x1, y1 = e.points[-2]; x2, y2 = e.points[-1]; seg = math.hypot(x2 - x1, y2 - y1) or 1.0
+            ux, uy = (x2 - x1) / seg, (y2 - y1) / seg; px, py = -uy, ux
+            if e.spec.op == "..>" and seg > 6.5: xs[-1], ys[-1] = x2 - ux * 6.5, y2 - uy * 6.5
+            _ln(xs, ys, e.stroke, e.stroke_width, 6, "--" if e.dash else "-")
             if e.spec.op in ("->", "=>", "..>", "<->"):
-                h_len, h_w = 7.0, 3.2
-                bx, by = x2 - ux * h_len, y2 - uy * h_len
-                tri = [(x2, y2), (bx + px * h_w, by + py * h_w), (bx - px * h_w, by - py * h_w)]
-                fc = "#FFFFFF" if e.spec.op == "..>" else e.stroke
-                ax.add_patch(Polygon(tri, closed=True, facecolor=fc, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
+                bx, by = x2 - ux * 7.0, y2 - uy * 7.0
+                ax.add_patch(Polygon([(x2, y2), (bx + px * 3.2, by + py * 3.2), (bx - px * 3.2, by - py * 3.2)], closed=True, facecolor="#FFFFFF" if e.spec.op == "..>" else e.stroke, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
                 if e.spec.op == "<->":
-                    sx0, sy0 = e.points[0]
-                    sx1, sy1 = e.points[1]
-                    sdx, sdy = sx0 - sx1, sy0 - sy1
-                    sseg = math.hypot(sdx, sdy) or 1.0
-                    sux, suy = sdx / sseg, sdy / sseg
-                    spx, spy = -suy, sux
-                    sbx, sby = sx0 - sux * h_len, sy0 - suy * h_len
-                    stri = [(sx0, sy0), (sbx + spx * h_w, sby + spy * h_w), (sbx - spx * h_w, sby - spy * h_w)]
-                    ax.add_patch(Polygon(stri, closed=True, facecolor=e.stroke, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
+                    sx0, sy0 = e.points[0]; sx1, sy1 = e.points[1]; sg = math.hypot(sx0 - sx1, sy0 - sy1) or 1.0
+                    sux, suy = (sx0 - sx1) / sg, (sy0 - sy1) / sg; spx, spy = -suy, sux; sbx, sby = sx0 - sux * 7.0, sy0 - suy * 7.0
+                    ax.add_patch(Polygon([(sx0, sy0), (sbx + spx * 3.2, sby + spy * 3.2), (sbx - spx * 3.2, sby - spy * 3.2)], closed=True, facecolor=e.stroke, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
             elif e.spec.op == "-|":
-                bx, by = x2 - ux * 1.4, y2 - uy * 1.4
-                ax.plot([bx + px * 4.6, bx - px * 4.6], [by + py * 4.6, by - py * 4.6],
-                        color=e.stroke, linewidth=max(1.8, e.stroke_width * 1.3) * fs, zorder=7)
+                bx, by = x2 - ux * 1.4, y2 - uy * 1.4; _ln([bx + px * 4.6, bx - px * 4.6], [by + py * 4.6, by - py * 4.6], e.stroke, max(1.8, e.stroke_width * 1.3), 7)
             elif e.spec.op == "--":
-                ax.add_patch(Circle((x2, y2), radius=2.2, facecolor=e.stroke, edgecolor="none", zorder=7))
-                ax.add_patch(Circle(e.points[0], radius=2.2, facecolor=e.stroke, edgecolor="none", zorder=7))
+                s0x, s0y = e.points[0]; s1x, s1y = e.points[1]; s0l = math.hypot(s1x - s0x, s1y - s0y) or 1.0
+                ax.add_patch(Circle((s0x + (s1x - s0x) / s0l * 2.0, s0y + (s1y - s0y) / s0l * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
+                ax.add_patch(Circle((x2 - ux * 2.0, y2 - uy * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
             if e.label_rect and e.label_text:
-                lr = e.label_rect
-                ax.add_patch(FancyBboxPatch(
-                    (lr.x, lr.y), lr.w, lr.h,
-                    boxstyle="round,pad=0,rounding_size=2.5",
-                    facecolor="#FFFFFF", alpha=0.94, edgecolor="#E2E8F0", linewidth=0.55 * fs, zorder=8,
-                ))
-                lbl_disp = _to_mpl_mathtext("\n".join(e.label_lines))
-                ax.text(
-                    lr.cx, lr.cy, lbl_disp,
-                    fontsize=max(4.8, e.label_font_size * 0.90 * fs), color="#1F2937",
-                    ha="center", va="center", zorder=9,
-                )
+                lr = e.label_rect; _fb(lr.x, lr.y, lr.w, lr.h, 2.5, "#FFFFFF", "#E2E8F0", 0.55, 8, 0.94)
+                _tx(lr.cx, lr.cy, _to_mpl_mathtext("\n".join(e.label_lines)), e.label_font_size * 0.90, "#1F2937", z=9, msz=4.8)
 
         if bound_panels:
-            from .data import _format_num, _format_sci_label, _nice_axis_bounds, _resolve_col_selector
+            from .data import _clip_line_to_box, _format_sci_label, _format_tick_val, _nice_axis_bounds, _parse_float, _quantile, _resolve_col_selector
+            _MK = ("o", "s", "D", "^")
+            def _xtk(cx: float, y1v: float, lbl: str, rot: bool) -> None:
+                _ln([cx, cx], [y1v, y1v + 3.0])
+                if rot: _tx(cx + 1.5, y1v + 5.0, _to_mpl_mathtext(lbl), 5.5, "#1E293B", "right", "top", b=True, rotation=28, rotation_mode="anchor")
+                else: _tx(cx, y1v + 5.5, _to_mpl_mathtext(lbl), 6.2, "#1E293B", "center", "top", b=True)
+            def _eb(cp: float, p1: float, p2: float, col: str, cap: float, hz: bool = False) -> None:
+                if hz: _ln([p1, p2], [cp, cp], col, 0.9, 6); _ln([p1, p1], [cp - cap, cp + cap], col, 0.9, 6); _ln([p2, p2], [cp - cap, cp + cap], col, 0.9, 6)
+                else: _ln([cp, cp], [p1, p2], col, 0.9, 6); _ln([cp - cap, cp + cap], [p1, p1], col, 0.9, 6); _ln([cp - cap, cp + cap], [p2, p2], col, 0.9, 6)
+            def _mtks(v0: float, v1: float, fp: float, fn: Any, horiz: bool) -> None:
+                for d in range(int(round(math.log10(max(v0, 1e-12)))), int(round(math.log10(max(v1, 1e-11))))):
+                    for m in range(2, 10):
+                        mv = m * (10.0 ** d)
+                        if v0 < mv < v1:
+                            p = fn(mv)
+                            if horiz: _ln([p, p], [fp, fp + 1.6], "#64748B", 0.45, 5)
+                            else: _ln([fp - 1.6, fp], [p, p], "#64748B", 0.45, 5)
             for bp in bound_panels:
-                pr = bp.panel.rect
-                pspec = bp.panel.spec
-                ax.add_patch(FancyBboxPatch(
-                    (pr.x, pr.y), pr.w, pr.h,
-                    boxstyle="round,pad=0,rounding_size=4",
-                    facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=3,
-                ))
-                x_col = _resolve_col_selector(pspec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
-                y_spec = pspec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
-                y_cols = [_resolve_col_selector(c.strip(), bp.table) for c in y_spec.split(",") if c.strip()]
-                err_spec = pspec.err or bp.data_spec.err or ""
-                err_cols = [_resolve_col_selector(c.strip(), bp.table) for c in err_spec.split(",") if c.strip()] if err_spec else []
-                explicit_ylabel = (pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
-                explicit_xlabel = (pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
-                title_raw = pspec.title or (
-                    f"{_format_sci_label(explicit_ylabel or pspec.unit or y_spec)} by {_format_sci_label(explicit_xlabel or x_col)}"
-                    if (explicit_ylabel or pspec.unit or y_spec)
-                    else bp.panel.title
-                )
-                y_axis_lbl = _to_mpl_mathtext(_format_sci_label(explicit_ylabel or pspec.unit or bp.data_spec.unit or (y_cols[0] if y_cols else "")))
-                x_lbl_plain = _format_sci_label(explicit_xlabel) if explicit_xlabel else (
-                    _format_sci_label(x_col).capitalize()
-                    if (x_col.islower() and not re.search(r"\d", x_col))
-                    else _format_sci_label(x_col)
-                )
-                x_axis_lbl = _to_mpl_mathtext(x_lbl_plain)
-                ax.text(pr.x + 8.0, pr.y + 11.5, bp.panel.letter,
-                        fontsize=max(6.0, 10.2 * fs), fontweight="bold", color="#0F172A", ha="left", va="center", zorder=4)
-                ax.text(pr.x + 22.0, pr.y + 11.5, _to_mpl_mathtext(title_raw),
-                        fontsize=max(5.5, 7.6 * fs), fontweight="bold", color="#1E293B", ha="left", va="center", zorder=4)
-
-                pl = bp.plot_rect
-                x0, x1 = pl.x, pl.x2
-                y0, y1 = pl.y, pl.y2
-                rows = bp.table.rows
-                ymin_v, ymax_v = bp.y_min, bp.y_max
-                yspan = (ymax_v - ymin_v) or 1.0
-
-                def _ypt(val: float) -> float:
-                    return y1 - ((val - ymin_v) / yspan) * (y1 - y0)
-
-                chart_kind = pspec.chart.lower()
-                # Data legend strip above plot area
-                if chart_kind == "bar" and len(y_cols) == 1:
-                    categories = [row.get(x_col, "") for row in rows if row.get(x_col, "")]
+                pr, pspec = bp.panel.rect, bp.panel.spec; ck = (pspec.chart or "bar").lower()
+                ax.add_patch(FancyBboxPatch((pr.x, pr.y), pr.w, pr.h, boxstyle="round,pad=0,rounding_size=4", facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=3))
+                xc = _resolve_col_selector(pspec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
+                ys = pspec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
+                ycs = [_resolve_col_selector(c.strip(), bp.table) for c in ys.split(",") if c.strip()]
+                es = pspec.err or bp.data_spec.err or ""; ecs = [_resolve_col_selector(c.strip(), bp.table) for c in es.split(",") if c.strip()] if es else []
+                cbr = (getattr(pspec, "color_by", "") or pspec.extra.get("color_by") or "").strip(); cbc = _resolve_col_selector(cbr, bp.table) if cbr else ""
+                eyl = (getattr(pspec, "ylabel", "") or pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
+                exl = (getattr(pspec, "xlabel", "") or pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
+                traw = pspec.title or (f"{_format_sci_label(eyl or pspec.unit or ys)} by {_format_sci_label(exl or xc)}" if (eyl or pspec.unit or ys) else bp.panel.title)
+                if ck == "hbar": xal, yal = _to_mpl_mathtext(_format_sci_label(exl or pspec.unit or bp.data_spec.unit or (ycs[0] if ycs else ""))), ""
                 else:
-                    categories = list(y_cols)
-                if categories:
-                    leg_title = (bp.data_spec.legend or "").strip()
-                    cx_probe = x0 + (measure_text_pt(f"{leg_title}:", 6.2, bold=True) + 8.0 if leg_title else 0.0)
-                    multi_leg = False
-                    for cat in categories:
-                        dc_p = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
-                        iw_p = 10.0 + measure_text_pt(dc_p, 6.2) + 11.0
-                        if cx_probe > x0 + 1.0 and cx_probe + iw_p > pr.x2 - 8.0:
-                            multi_leg = True
-                            break
-                        cx_probe += iw_p
-                    leg_y = pr.y + (22.5 if multi_leg else 24.5)
-                    leg_step = 8.5 if multi_leg else 9.5
-                    cur_x = x0
-                    if leg_title:
-                        ax.text(cur_x, leg_y, f"{leg_title}:", fontsize=max(4.8, 6.0 * fs),
-                                fontweight="bold", color="#475569", ha="left", va="center", zorder=6)
-                        cur_x += measure_text_pt(f"{leg_title}:", 6.2, bold=True) + 8.0
-                    for cat in categories:
-                        col_hex = bp.color_map.get(cat, "#0072B2")
-                        disp_cat_plain = _format_sci_label(cat) if (chart_kind != "bar" or len(y_cols) > 1) else cat
-                        disp_cat = _to_mpl_mathtext(disp_cat_plain)
-                        item_w = 10.0 + measure_text_pt(disp_cat_plain, 6.2) + 11.0
-                        if cur_x > x0 + 1.0 and cur_x + item_w > pr.x2 - 8.0:
-                            cur_x = x0
-                            leg_y += leg_step
-                        ax.add_patch(FancyBboxPatch(
-                            (cur_x, leg_y - 3.0), 7.5, 6.0, boxstyle="round,pad=0,rounding_size=1.0",
-                            facecolor=col_hex, edgecolor="#334155", linewidth=0.45 * fs, zorder=6,
-                        ))
-                        ax.text(cur_x + 10.0, leg_y, disp_cat, fontsize=max(4.8, 6.0 * fs),
-                                color="#1E293B", ha="left", va="center", zorder=6)
-                        cur_x += item_w
-
-                if getattr(bp, "y_ticks", None):
-                    ticks = list(bp.y_ticks)
+                    yal = _to_mpl_mathtext(_format_sci_label(eyl or pspec.unit or bp.data_spec.unit or (ycs[0] if ycs else "")))
+                    xal = _to_mpl_mathtext(_format_sci_label(exl) if exl else (_format_sci_label(xc).capitalize() if (xc.islower() and not re.search(r"\d", xc)) else _format_sci_label(xc)))
+                _tx(pr.x + 8.0, pr.y + 11.5, bp.panel.letter, 10.2, "#0F172A", "left", b=True, z=4)
+                _tx(pr.x + 22.0, pr.y + 11.5, _to_mpl_mathtext(traw), 7.6, "#1E293B", "left", b=True, z=4)
+                pl = bp.plot_rect; x0, x1, y0, y1, rows = pl.x, pl.x2, pl.y, pl.y2, bp.table.rows
+                ymn, ymx = bp.y_min, bp.y_max; ysp = (ymx - ymn) or 1.0
+                ylg, xlg = (getattr(bp, "y_scale", "linear") == "log"), (getattr(bp, "x_scale", "linear") == "log")
+                vlg = xlg if ck == "hbar" else ylg
+                ly0 = math.log10(max(ymn, 1e-12)) if vlg else 0.0; lysp = (math.log10(max(ymx, 1e-11)) - ly0) or 1.0 if vlg else 1.0
+                _ypt = (lambda v: y1 - ((math.log10(max(v, ymn)) - ly0) / lysp) * (y1 - y0)) if ylg else (lambda v: y1 - ((v - ymn) / ysp) * (y1 - y0))
+                _hxpt = (lambda v: x0 + ((math.log10(max(v, ymn)) - ly0) / lysp) * (x1 - x0)) if xlg else (lambda v: x0 + ((v - ymn) / ysp) * (x1 - x0))
+                blg = bool(ck == "box" and len(ycs) == 1); _ry = lambda rw: any(_parse_float(rw.get(yc, "")) is not None for yc in ycs)
+                if ck in ("bar", "hbar") and len(ycs) == 1: cats = list(dict.fromkeys(rw.get(xc, "") for rw in rows if rw.get(xc, "") and _ry(rw)))
+                elif blg: cats = list(dict.fromkeys(rw.get(xc, "") for rw in rows if rw.get(xc, "") and _ry(rw)))
+                elif ck == "scatter" and cbc: cats = list(dict.fromkeys(rw.get(cbc, "") for rw in rows if rw.get(cbc, "") and _ry(rw)))
+                else: cats = list(ycs)
+                lcats = [] if getattr(bp, "hide_legend", False) else list(cats)
+                if lcats:
+                    lt, sww = (bp.data_spec.legend or "").strip(), (13.0 if ck == "line" else 10.0)
+                    cxp = x0 + (measure_text_pt(f"{lt}:", 6.2, bold=True) + 8.0 if lt else 0.0); ml = False
+                    for c in lcats:
+                        iw = sww + measure_text_pt(_format_sci_label(c) if (ck not in ("bar", "hbar") or len(ycs) > 1) else c, 6.2) + 11.0
+                        if cxp > x0 + 1.0 and cxp + iw > pr.x2 - 8.0: ml = True; break
+                        cxp += iw
+                    ly_m, ls_m, cx = pr.y + (22.5 if ml else 24.5), (8.5 if ml else 9.5), x0
+                    if lt: _tx(cx, ly_m, f"{lt}:", 6.0, "#475569", "left", b=True); cx += measure_text_pt(f"{lt}:", 6.2, bold=True) + 8.0
+                    for ci, c in enumerate(lcats):
+                        ch = bp.color_map.get(c, "#0072B2"); dp = _format_sci_label(c) if (ck not in ("bar", "hbar") or len(ycs) > 1) else c
+                        iw = sww + measure_text_pt(dp, 6.2) + 11.0
+                        if cx > x0 + 1.0 and cx + iw > pr.x2 - 8.0: cx, ly_m = x0, ly_m + ls_m
+                        if ck == "line": _ln([cx, cx + 11.0], [ly_m, ly_m], ch, 1.3, 6); ax.plot([cx + 5.5], [ly_m], color=ch, marker=_MK[ci % 4], markersize=3.4 * fs, markeredgewidth=0.0, zorder=7)
+                        elif ck == "scatter": ax.plot([cx + 4.0], [ly_m], color=ch, marker=_MK[ci % 4], markersize=3.8 * fs, markeredgewidth=0.0, linestyle="none", zorder=7)
+                        else: ax.add_patch(Rectangle((cx, ly_m - 3.0), 7.5, 6.0, facecolor=ch, edgecolor="#334155", linewidth=0.45 * fs, zorder=6))
+                        _tx(cx + sww, ly_m, _to_mpl_mathtext(dp), 6.0, "#1E293B", "left"); cx += iw
+                tks = list(bp.y_ticks) if getattr(bp, "y_ticks", None) else _nice_axis_bounds(ymn, ymx, include_zero=(ck in ("bar", "hbar", "stacked_bar")))[2]
+                vtks = [tv for tv in tks if ymn - 1e-6 <= tv <= ymx + 1e-6] or [ymn + i * ysp / 4.0 for i in range(5)]
+                mytw = max((measure_text_pt(_format_tick_val(tv, vlg), 6.2) for tv in vtks), default=12.0)
+                if ck != "hbar":
+                    for tv in vtks: ty = _ypt(tv); _ln([x0 - 3.0, x0], [ty, ty], "#334155", 0.7); _tx(x0 - 5.5, ty, _to_mpl_mathtext(_format_tick_val(tv, ylg)), 6.0, "#334155", "right")
+                    if ylg: _mtks(ymn, ymx, x0, _ypt, False)
                 else:
-                    _, _, ticks = _nice_axis_bounds(ymin_v, ymax_v, include_zero=(chart_kind == "bar"))
-                vis_ticks = [tv for tv in ticks if ymin_v - 1e-6 <= tv <= ymax_v + 1e-6]
-                if len(vis_ticks) < 2:
-                    vis_ticks = [ymin_v + i * (yspan / 4.0) for i in range(5)]
-                max_yt_w = max((measure_text_pt(_format_num(tv), 6.2) for tv in vis_ticks), default=10.0)
-                for tv in vis_ticks:
-                    ty = _ypt(tv)
-                    ax.plot([x0 - 3.0, x0], [ty, ty], color="#334155", linewidth=0.70 * fs, zorder=5)
-                    ax.text(x0 - 5.5, ty, _format_num(tv), fontsize=max(4.8, 6.0 * fs),
-                            color="#334155", ha="right", va="center", zorder=6)
-
-                ax.plot([x0, x0, x1], [y0, y1, y1], color="#334155", linewidth=0.75 * fs, zorder=5)
-                if ymin_v < 0 < ymax_v:
-                    zy = _ypt(0.0)
-                    ax.plot([x0, x1], [zy, zy], color="#475569", linewidth=0.70 * fs, zorder=5)
-
-                # Rotated Y-axis title & X-axis title
-                if y_axis_lbl:
-                    yl_x = max(pr.x + 10.5, x0 - 5.5 - max_yt_w - 8.5)
-                    ax.text(yl_x, 0.5 * (y0 + y1), y_axis_lbl, fontsize=max(4.8, 6.1 * fs),
-                            fontweight="bold", color="#1E293B", ha="center", va="center", rotation=90, zorder=6)
-                if x_axis_lbl:
-                    ax.text(0.5 * (x0 + x1), pr.y2 - 5.5, x_axis_lbl, fontsize=max(4.8, 6.2 * fs),
-                            fontweight="bold", color="#1E293B", ha="center", va="center", zorder=6)
-
-                n_m = max(1, len(rows))
-                slot = (x1 - x0) / n_m
-                if chart_kind == "line":
-                    x_nums_m: list[Optional[float]] = []
-                    for rw in rows:
-                        try:
-                            xv_f = float(str(rw.get(x_col, "")).replace(",", ""))
-                            x_nums_m.append(None if (math.isnan(xv_f) or math.isinf(xv_f)) else xv_f)
-                        except ValueError:
-                            x_nums_m.append(None)
-                    if all(v is not None for v in x_nums_m) and len(set(x_nums_m)) > 1:
-                        xm_lo = min(v for v in x_nums_m if v is not None)
-                        xm_hi = max(v for v in x_nums_m if v is not None)
-                        pad_m = (x1 - x0) * 0.06
-                        if xm_lo > 0.0 and (xm_hi / xm_lo) >= 100.0:
-                            lxm_lo = math.log10(xm_lo)
-                            lxm_sp = (math.log10(xm_hi) - lxm_lo) or 1.0
-                            _lxpt = lambda i_m: x0 + pad_m + ((math.log10(x_nums_m[i_m]) - lxm_lo) / lxm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[arg-type]
-                        else:
-                            xm_sp = (xm_hi - xm_lo) or 1.0
-                            _lxpt = lambda i_m: x0 + pad_m + ((x_nums_m[i_m] - xm_lo) / xm_sp) * ((x1 - x0) - 2.0 * pad_m)  # type: ignore[operator]
+                    for tv in vtks: tx = _hxpt(tv); _ln([tx, tx], [y1, y1 + 3.0], "#334155", 0.7); _tx(tx, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#334155", "center", "top")
+                    if xlg: _mtks(ymn, ymx, y1, _hxpt, True)
+                _ln([x0, x0, x1], [y0, y1, y1], "#334155", 0.75)
+                hlm, vlm = list(getattr(bp, "hlines_meta", None) or []), list(getattr(bp, "vlines_meta", None) or [])
+                if ck != "hbar" and not ylg and ymn < 0 < ymx and not any(abs(v) < 1e-9 for v, _ in hlm): zy = _ypt(0.0); _ln([x0, x1], [zy, zy], "#475569", 0.7)
+                if ck == "hbar" and not xlg and ymn < 0 < ymx and not any(abs(v) < 1e-9 for v, _ in vlm): zx = _hxpt(0.0); _ln([zx, zx], [y0, y1], "#475569", 0.7)
+                if yal: _tx(max(pr.x + 10.5, x0 - 5.5 - mytw - 9.0), 0.5 * (y0 + y1), yal, 7.0, "#1E293B", b=True, rotation=90)
+                if xal: _tx(0.5 * (x0 + x1), pr.y2 - 5.5, xal, 7.0, "#1E293B", b=True)
+                nm = max(1, len(rows)); sl = (x1 - x0) / nm; ccx: dict[str, float] = {}; ctp: dict[str, float] = {}
+                _vb = dict(facecolor="#FFFFFF", alpha=0.9, edgecolor="none", pad=0.5) if (hlm or vlm) else None
+                xml, xmh = getattr(bp, "x_min", None), getattr(bp, "x_max", None)
+                xpm = (x1 - x0) * (0.04 if xlg else 0.05) if ck in ("line", "scatter") else 0.0
+                lxm0 = math.log10(max(xml, 1e-12)) if (xlg and xml is not None) else 0.0
+                lxmsp = (math.log10(max(xmh, 1e-11)) - lxm0) or 1.0 if (xlg and xmh is not None) else 1.0
+                def _nx(xv: float) -> float:
+                    assert xml is not None and xmh is not None
+                    us = max(10.0, (x1 - x0) - 2.0 * xpm)
+                    return (x0 + xpm + ((math.log10(max(xv, xml)) - lxm0) / lxmsp) * us) if xlg else (x0 + xpm + ((xv - xml) / ((xmh - xml) or 1.0)) * us)
+                if ck in ("line", "scatter"):
+                    xns = [_parse_float(rw.get(xc, "")) for rw in rows]; hnx = (xml is not None and xmh is not None and all(v is not None for v in xns))
+                    _lx = (lambda i: _nx(xns[i])) if hnx else (lambda i: x0 + (i + 0.5) * sl)  # type: ignore[arg-type]
+                    xts = list(getattr(bp, "x_ticks", None) or [])
+                    if hnx and xts:
+                        for tv in xts: px = _nx(tv); _ln([px, px], [y1, y1 + 3.0]); _tx(px, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#1E293B", "center", "top")
+                        if xlg and xml is not None and xmh is not None: _mtks(xml, xmh, y1, _nx, True)
                     else:
-                        _lxpt = lambda i_m: x0 + (i_m + 0.5) * slot
-                    for s_i, yc in enumerate(y_cols):
-                        col = bp.color_map.get(yc, "#0072B2")
-                        use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and len(y_cols) == 1 else "")
-                        lxs, lys = [], []
-                        for idx_m, rw in enumerate(rows):
-                            try:
-                                yv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
-                                continue
-                            cx = _lxpt(idx_m)
-                            cy = _ypt(yv)
-                            lxs.append(cx)
-                            lys.append(cy)
-                            if use_ec:
-                                try:
-                                    ev = abs(float(str(rw.get(use_ec, "")).replace(",", "")))
-                                except ValueError:
-                                    ev = 0.0
-                                if ev > 0:
-                                    ey_hi = _ypt(min(ymax_v, yv + ev))
-                                    ey_lo = _ypt(max(ymin_v, yv - ev))
-                                    ax.plot([cx, cx], [ey_hi, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
-                                    ax.plot([cx - 3.2, cx + 3.2], [ey_hi, ey_hi], color=col, linewidth=0.85 * fs, zorder=5)
-                                    ax.plot([cx - 3.2, cx + 3.2], [ey_lo, ey_lo], color=col, linewidth=0.85 * fs, zorder=5)
-                            if s_i == 0:
-                                ax.plot([cx, cx], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
-                                ax.text(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(x_col, ""))),
-                                        fontsize=max(4.8, 6.0 * fs), fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
-                        if lxs:
-                            ax.plot(
-                                lxs, lys, color=col, linewidth=1.4 * fs,
-                                marker="o", markersize=3.6 * fs, markeredgewidth=0.0, zorder=6,
-                            )
-                else:
-                    n_s = max(1, len(y_cols))
-                    bw = min(42.0, (slot * 0.62) / n_s)
-                    zero_y = _ypt(min(max(ymin_v, 0.0), ymax_v))
-                    max_xt_m = max((measure_text_pt(str(rw.get(x_col, "")), 6.4, bold=True) for rw in rows), default=0.0)
-                    rot_xt_m = bool(n_m > 1 and max_xt_m > slot - 2.5)
-                    for idx_m, rw in enumerate(rows):
-                        xlbl = str(rw.get(x_col, ""))
-                        cx = x0 + (idx_m + 0.5) * slot
-                        ax.plot([cx, cx], [y1, y1 + 3.0], color="#334155", linewidth=0.80 * fs, zorder=5)
-                        if rot_xt_m:
-                            ax.text(cx + 1.5, y1 + 5.0, _to_mpl_mathtext(xlbl), fontsize=max(4.5, 5.5 * fs),
-                                    fontweight="bold", color="#1E293B", ha="right", va="top", rotation=28,
-                                    rotation_mode="anchor", zorder=6)
+                        for im, rw in enumerate(rows): cx = _lx(im); _ln([cx, cx], [y1, y1 + 3.0]); _tx(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(xc, ""))), 6.0, "#1E293B", "center", "top")
+                    for si, yc in enumerate(ycs):
+                        col = bp.color_map.get(yc, "#0072B2"); uec = ecs[si] if (ck == "line" and si < len(ecs)) else ""; lxs, lys = [], []
+                        for im, rw in enumerate(rows):
+                            yv = _parse_float(rw.get(yc, ""))
+                            if yv is None: continue
+                            cx, cy = _lx(im), _ypt(yv); lxs.append(cx); lys.append(cy)
+                            cp = bp.color_map.get(rw.get(cbc, ""), col) if (ck == "scatter" and cbc) else col
+                            shi = cats.index(rw.get(cbc, "")) if (ck == "scatter" and cbc and rw.get(cbc, "") in cats) else si
+                            if uec:
+                                ev = abs(_parse_float(rw.get(uec, "")) or 0.0)
+                                if ev > 0: _eb(cx, _ypt(min(ymx, yv + ev)), _ypt(max((ymn * 1.001) if ylg else ymn, yv - ev)), cp, 3.2)
+                            if ck == "scatter": ax.plot([cx], [cy], color=cp, marker=_MK[shi % 4], markersize=3.8 * fs, markeredgewidth=0.0, linestyle="none", zorder=6)
+                        if ck == "line" and lxs: ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker=_MK[si % 4], markersize=3.7 * fs, markeredgewidth=0.0, zorder=6)
+                    ols = getattr(bp, "ols_meta", None)
+                    if ck == "scatter" and ols and hnx and xml is not None and xmh is not None:
+                        if not xlg and not ylg:
+                            cl = _clip_line_to_box(ols["slope"], ols["intercept"], xml, xmh, ymn, ymx)
+                            if cl: _ln([_nx(cl[0]), _nx(cl[2])], [_ypt(cl[1]), _ypt(cl[3])], "#334155", 1.0, 7, "--")
                         else:
-                            ax.text(cx, y1 + 5.5, _to_mpl_mathtext(xlbl), fontsize=max(4.8, 6.2 * fs),
-                                    fontweight="bold", color="#1E293B", ha="center", va="top", zorder=6)
-                        for s_i, yc in enumerate(y_cols):
-                            try:
-                                yv = float(str(rw.get(yc, "")).replace(",", ""))
-                            except ValueError:
-                                continue
-                            vy = _ypt(yv)
-                            by = min(vy, zero_y)
-                            bh = max(0.8, abs(zero_y - vy))
-                            bx = cx - (bw * n_s) * 0.5 + s_i * bw
-                            cat = xlbl if n_s == 1 else yc
-                            col = bp.color_map.get(cat, "#0072B2")
-                            ax.add_patch(FancyBboxPatch(
-                                (bx, by), bw, bh,
-                                boxstyle="round,pad=0,rounding_size=1.4",
-                                facecolor=col, alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5,
-                            ))
-                            ev = 0.0
-                            use_ec = err_cols[s_i] if s_i < len(err_cols) else (err_cols[0] if len(err_cols) == 1 and n_s == 1 else "")
-                            if use_ec:
-                                try:
-                                    ev = abs(float(str(rw.get(use_ec, "")).replace(",", "")))
-                                except ValueError:
-                                    ev = 0.0
-                            ex = bx + bw * 0.5
-                            val_top_y = by
-                            val_bot_y = by + bh
-                            if ev > 0:
-                                ey_hi = _ypt(min(ymax_v, yv + ev))
-                                ey_lo = _ypt(max(ymin_v, yv - ev))
-                                ax.plot([ex, ex], [ey_hi, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                ax.plot([ex - 3.8, ex + 3.8], [ey_hi, ey_hi], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                ax.plot([ex - 3.8, ex + 3.8], [ey_lo, ey_lo], color="#1E293B", linewidth=0.90 * fs, zorder=6)
-                                val_top_y = min(ey_hi, by)
-                                val_bot_y = max(ey_lo, by + bh)
-                            if n_m * n_s <= 14:
-                                if yv < 0:
-                                    ax.text(ex, val_bot_y + 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
-                                            fontweight="bold", color="#0F172A", ha="center", va="top", zorder=7)
-                                else:
-                                    ax.text(ex, val_top_y - 3.0, _format_num(yv), fontsize=max(4.6, 5.9 * fs),
-                                            fontweight="bold", color="#0F172A", ha="center", va="bottom", zorder=7)
+                            fxs, fys = [], []
+                            for k in range(25):
+                                xf = (10.0 ** (lxm0 + k / 24.0 * lxmsp)) if xlg else (xml + k / 24.0 * (xmh - xml)); yf = ols["slope"] * xf + ols["intercept"]
+                                if ymn <= yf <= ymx: fxs.append(_nx(xf)); fys.append(_ypt(yf))
+                            if len(fxs) >= 2: _ln(fxs, fys, "#334155", 1.0, 7, "--")
+                        _tx((x0 + 5.0) if ols["slope"] >= 0 else max(x0 + 5.0, x1 - 46.0), y0 + 9.0, _to_mpl_mathtext(f"R^2 = {ols['r2']:.3f}"), 5.9, "#1E293B", "left", b=True, z=8, bbox=dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="#CBD5E1", boxstyle="round,pad=0.2", linewidth=0.5 * fs))
+                elif ck == "hbar":
+                    ns = max(1, len(ycs)); n_vl = sum(1 for _, l in vlm if l)
+                    hbt = min((y1 - y0) * 0.30, 13.0 if n_vl == 1 else 21.5) if n_vl else 0.0
+                    sh = (y1 - y0 - hbt) / nm; bh = min(22.0, (sh * 0.64) / ns); zx = _hxpt(ymn if xlg else min(max(ymn, 0.0), ymx))
+                    for im, rw in enumerate(rows):
+                        kl, cy = str(rw.get(xc, "")), y0 + hbt + (im + 0.5) * sh; _ln([x0 - 3.0, x0], [cy, cy]); _tx(x0 - 5.5, cy, _to_mpl_mathtext(kl), 6.0, "#1E293B", "right", b=True)
+                        for si, yc in enumerate(ycs):
+                            yv = _parse_float(rw.get(yc, ""))
+                            if yv is None: continue
+                            vx = _hxpt(yv); bx, bw, by = min(vx, zx), (0.0 if abs(vx - zx) < 1e-6 else max(0.5, abs(vx - zx))), cy - (bh * ns) * 0.5 + si * bh
+                            ax.add_patch(Rectangle((bx, by), bw, bh, facecolor=bp.color_map.get(kl if ns == 1 else yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5))
+                            ev = abs(_parse_float(rw.get(ecs[si], "")) or 0.0) if si < len(ecs) else 0.0; ex, exl = bx + bw, bx
+                            if ev > 0: ex1, ex2 = _hxpt(max((ymn * 1.001) if xlg else ymn, yv - ev)), _hxpt(min(ymx, yv + ev)); _eb(by + bh * 0.5, ex1, ex2, "#1E293B", 3.0, True); ex, exl = max(ex, ex2), min(exl, ex1)
+                            if nm * ns <= 14: _tx((ex + 3.5) if yv >= 0 else max(x0 + 3.0, exl - 3.5), by + bh * 0.5, _format_tick_val(yv, False), 5.8, "#0F172A", "left" if yv >= 0 else "right", b=True, z=7, bbox=_vb)
+                elif ck == "stacked_bar":
+                    bw = min(40.0, sl * 0.58)
+                    has_ps = any(sum(1 for yc in ycs if (_parse_float(rw.get(yc, "")) or 0.0) > 1e-12) >= 2 for rw in rows)
+                    has_ns = any(sum(1 for yc in ycs if (_parse_float(rw.get(yc, "")) or 0.0) < -1e-12) >= 2 for rw in rows)
+                    rotm = bool(nm > 1 and max((measure_text_pt(str(rw.get(xc, "")), 6.4, bold=True) for rw in rows), default=0.0) > sl - 2.5)
+                    for im, rw in enumerate(rows):
+                        xl, cx = str(rw.get(xc, "")), x0 + (im + 0.5) * sl; ccx[xl], ctp[xl] = cx, y1; _xtk(cx, y1, xl, rotm)
+                        pa = na = 0.0; npc = nnc = 0
+                        for yc in ycs:
+                            yv = _parse_float(rw.get(yc, ""))
+                            if yv is None: continue
+                            if yv >= 0: yt, yb = _ypt(pa + yv), _ypt(pa); pa += yv; npc += (1 if abs(yv) > 1e-12 else 0); ctp[xl] = min(ctp[xl], yt)
+                            else: yt, yb = _ypt(na), _ypt(na + yv); na += yv; nnc += 1
+                            ax.add_patch(Rectangle((cx - bw * 0.5, yt), bw, max(0.0, yb - yt), facecolor=bp.color_map.get(yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5))
+                        if has_ps and npc >= 1: tp_y = max(y0 + 6.0, _ypt(pa) - 3.0); ctp[xl] = min(ctp[xl], tp_y - 6.0); _tx(cx, tp_y, _format_tick_val(pa, False), 5.8, "#0F172A", "center", "bottom", b=True, z=7, bbox=_vb)
+                        if has_ns and nnc >= 1: _tx(cx, min(y1 - 2.0, _ypt(na) + 3.0), _format_tick_val(na, False), 5.8, "#0F172A", "center", "top", b=True, z=7, bbox=_vb)
+                elif ck == "box":
+                    glst = [(c, [v for rw in rows if rw.get(xc, "") == c for v in [_parse_float(rw.get(ycs[0], ""))] if v is not None]) for c in cats] if blg else [(yc, [v for rw in rows for v in [_parse_float(rw.get(yc, ""))] if v is not None]) for yc in ycs]
+                    slb = (x1 - x0) / max(1, len(glst)); bw = min(34.0, slb * 0.46)
+                    rotm = bool(len(glst) > 1 and max((measure_text_pt(gl, 6.4, bold=True) for gl, _ in glst), default=0.0) > slb - 2.5)
+                    for gi, (gl, vs) in enumerate(glst):
+                        cx, col = x0 + (gi + 0.5) * slb, bp.color_map.get(gl, "#0072B2"); ccx[gl], ctp[gl] = cx, y1; _xtk(cx, y1, gl, rotm)
+                        if vs:
+                            q1, med, q3 = _quantile(vs, 0.25), _quantile(vs, 0.5), _quantile(vs, 0.75); iqr = q3 - q1
+                            wl, wh = min((v for v in vs if v >= q1 - 1.5 * iqr), default=min(vs)), max((v for v in vs if v <= q3 + 1.5 * iqr), default=max(vs))
+                            yq1, ym, yq3, ywl, ywh = _ypt(q1), _ypt(med), _ypt(q3), _ypt(wl), _ypt(wh); cap = bw * 0.30; ctp[gl] = min(ywh, _ypt(max(vs)) - 3.0)
+                            _ln([cx, cx], [ywh, yq3], "#334155", 0.85); _ln([cx, cx], [yq1, ywl], "#334155", 0.85)
+                            _ln([cx - cap, cx + cap], [ywh, ywh], "#334155", 0.85); _ln([cx - cap, cx + cap], [ywl, ywl], "#334155", 0.85)
+                            ax.add_patch(Rectangle((cx - bw * 0.5, yq3), bw, max(0.8, yq1 - yq3), facecolor=to_rgba(col, 0.24), edgecolor=col, linewidth=1.05 * fs, zorder=5))
+                            _ln([cx - bw * 0.5, cx + bw * 0.5], [ym, ym], "#0F172A", 1.35, 6)
+                            for pi, v in enumerate(vs): ax.plot([cx + (0.0 if len(vs) <= 1 else (((pi % 5) - 2.0) / 2.0) * (bw * 0.24))], [_ypt(v)], color=col, marker="o", markersize=3.4 * fs, markeredgewidth=0.0, linestyle="none", zorder=7)
+                else:
+                    ns = max(1, len(ycs)); bw = min(42.0, (sl * 0.62) / ns); zy = _ypt(ymn if ylg else min(max(ymn, 0.0), ymx))
+                    rotm = bool(nm > 1 and max((measure_text_pt(str(rw.get(xc, "")), 6.4, bold=True) for rw in rows), default=0.0) > sl - 2.5)
+                    for im, rw in enumerate(rows):
+                        xl, cx = str(rw.get(xc, "")), x0 + (im + 0.5) * sl; ccx[xl], ctp[xl] = cx, y1; _xtk(cx, y1, xl, rotm)
+                        for si, yc in enumerate(ycs):
+                            yv = _parse_float(rw.get(yc, ""))
+                            if yv is None: continue
+                            vy = _ypt(yv); by, bh, bx = min(vy, zy), max(0.8, abs(zy - vy)), cx - (bw * ns) * 0.5 + si * bw
+                            ax.add_patch(Rectangle((bx, by), bw, bh, facecolor=bp.color_map.get(xl if ns == 1 else yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5))
+                            ev = abs(_parse_float(rw.get(ecs[si], "")) or 0.0) if si < len(ecs) else 0.0; ex = bx + bw * 0.5; vt, vb = by, by + bh
+                            if ev > 0: eh, el = _ypt(min(ymx, yv + ev)), _ypt(max((ymn * 1.001) if ylg else ymn, yv - ev)); _eb(ex, eh, el, "#1E293B", 3.8); vt, vb = min(eh, by), max(el, by + bh)
+                            ctp[xl] = min(ctp[xl], vt)
+                            if nm * ns <= 14:
+                                vly = (vb + 3.0) if yv < 0 else max(y0 + 6.0, vt - 3.0)
+                                if yv >= 0: ctp[xl] = min(ctp[xl], vly - 6.0)
+                                _tx(ex, vly, _format_tick_val(yv, False), 5.9, "#0F172A", "center", "top" if yv < 0 else "bottom", b=True, z=7, bbox=_vb)
+                for si, (ca, cb, slb) in enumerate(getattr(bp, "sig_meta", None) or []):
+                    xa, xb = ccx.get(ca), ccx.get(cb)
+                    if xa is None or xb is None or abs(xb - xa) < 1.0: continue
+                    lx, hx = min(xa, xb), max(xa, xb); bys = max(y0 + 8.0, min((v for k, v in ctp.items() if lx - 1 <= ccx.get(k, -1e9) <= hx + 1), default=y0 + 20.0) - 4.0)
+                    _ln([lx, lx, hx, hx], [bys + 3.0, bys, bys, bys + 3.0], "#1E293B", 0.75, 8); _tx(0.5 * (lx + hx), bys - 2.0, slb, 6.0, "#0F172A", "center", "bottom", b=True, z=8)
+                    for ck2 in list(ctp):
+                        if lx - 1 <= ccx.get(ck2, -1e9) <= hx + 1: ctp[ck2] = min(ctp[ck2], bys - 8.5)
+                _hb = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="none", pad=1.0)
+                for hv, hl in hlm:
+                    if ck != "hbar" and ymn - 1e-9 <= hv <= ymx + 1e-9:
+                        hy = _ypt(hv); _ln([x0, x1], [hy, hy], "#64748B", 0.8, 5.5, "--")
+                        if hl: below = (hy - 4.0 < y0 + 6.0); _tx(x1 - 3.0, hy + 4.0 if below else hy - 3.0, _to_mpl_mathtext(hl), 5.6, "#334155", "right", "top" if below else "bottom", z=9, bbox=_hb)
+                vux: list[tuple[float, float, float]] = []
+                for vv, vl in vlm:
+                    vx = (_hxpt(vv) if (ck == "hbar" and ymn - 1e-9 <= vv <= ymx + 1e-9) else (_nx(vv) if (ck in ("line", "scatter") and xml is not None and xmh is not None and xml - 1e-9 <= vv <= xmh + 1e-9) else None))
+                    if vx is not None:
+                        _ln([vx, vx], [y0, y1], "#64748B", 0.8, 5.5, "--")
+                        if vl:
+                            tw = measure_text_pt(vl, 5.8) * 1.12 + 1.5; lx = min(x1 - tw - 3.0, max(x0 + 3.0, vx + 3.0)); ly = y0 + 6.5
+                            while any(lx < ox2 + 2.0 and lx + tw > ox1 - 2.0 and abs(ly - oy) < 8.5 for ox1, ox2, oy in vux): ly += 9.5
+                            vux.append((lx, lx + tw, ly)); _tx(lx, ly, _to_mpl_mathtext(vl), 5.6, "#334155", "left", z=9, bbox=_hb)
 
         if layout.title_rect and layout.title_lines:
-            ax.text(
-                layout.title_rect.x, layout.title_rect.cy, _to_mpl_mathtext("\n".join(layout.title_lines)),
-                fontsize=max(6.0, layout.title_font_size * 0.96 * fs), fontweight="bold", color="#0F172A",
-                ha="left", va="center", zorder=10,
-            )
+            _tx(layout.title_rect.x, layout.title_rect.cy, _to_mpl_mathtext("\n".join(layout.title_lines)), layout.title_font_size * 0.96, "#0F172A", "left", "center", True, 10, 6.0)
         if layout.schematic_letter:
-            sr = layout.schematic_rect
-            ax.text(
-                sr.x + 8.0, sr.y + 11.5, layout.schematic_letter,
-                fontsize=max(6.0, 10.2 * fs), fontweight="bold", color="#0F172A",
-                ha="left", va="center", zorder=10,
-            )
+            sr = layout.schematic_rect; _tx(sr.x + 8.0, sr.y + 11.5, layout.schematic_letter, 10.2, "#0F172A", "left", "center", True, 10, 6.0)
         if layout.legend_rect and layout.legend_items:
-            lr = layout.legend_rect
-            ax.add_patch(FancyBboxPatch(
-                (lr.x, lr.y), lr.w, lr.h,
-                boxstyle="round,pad=0,rounding_size=4",
-                facecolor="#FFFFFF", edgecolor="#E2E8F0", linewidth=0.60 * fs, zorder=8,
-            ))
-            leg_fs = 6.5 if layout.width_mm <= 105.0 else 7.0
+            lr = layout.legend_rect; _fb(lr.x, lr.y, lr.w, lr.h, 4.0, "#FFFFFF", "#E2E8F0", 0.60, 8)
+            lfs = 6.5 if layout.width_mm <= 105.0 else 7.0
             for li in layout.legend_items:
                 ym = li.rect.cy
                 if li.kind == "edge":
                     lx1, lx2 = li.rect.x + 2.0, li.rect.x + 20.0
-                    lx_end = (lx2 - 5.2) if li.op == "..>" else (lx2 - 2.0)
-                    ax.plot([lx1, lx_end], [ym, ym], color=li.stroke, linewidth=1.30 * fs,
-                            linestyle="--" if li.dash else "-", zorder=9)
-                    if li.op in ("->", "=>"):
-                        tri = [(lx2, ym), (lx2 - 5.2, ym + 2.5), (lx2 - 5.2, ym - 2.5)]
-                        ax.add_patch(Polygon(tri, closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
-                    elif li.op == "..>":
-                        tri = [(lx2, ym), (lx2 - 5.2, ym + 2.5), (lx2 - 5.2, ym - 2.5)]
-                        ax.add_patch(Polygon(tri, closed=True, facecolor="#FFFFFF", edgecolor=li.stroke, linewidth=1.0 * fs, zorder=10))
-                    elif li.op == "-|":
-                        ax.plot([lx2 - 1.2, lx2 - 1.2], [ym - 3.6, ym + 3.6], color=li.stroke, linewidth=1.85 * fs, zorder=10)
+                    _ln([lx1, (lx2 - 5.2) if li.op == "..>" else (lx2 - 2.0)], [ym, ym], li.stroke, 1.30, 9, "--" if li.dash else "-")
+                    if li.op in ("->", "=>", "..>"):
+                        ax.add_patch(Polygon([(lx2, ym), (lx2 - 5.2, ym + 2.5), (lx2 - 5.2, ym - 2.5)], closed=True, facecolor="#FFFFFF" if li.op == "..>" else li.stroke, edgecolor=li.stroke if li.op == "..>" else "none", linewidth=1.0 * fs, zorder=10))
+                    elif li.op == "-|": _ln([lx2 - 1.2, lx2 - 1.2], [ym - 3.6, ym + 3.6], li.stroke, 1.85, 10)
                     elif li.op == "--":
                         ax.add_patch(Circle((lx1, ym), radius=1.8, facecolor=li.stroke, edgecolor="none", zorder=10))
                         ax.add_patch(Circle((lx2 - 2.0, ym), radius=1.8, facecolor=li.stroke, edgecolor="none", zorder=10))
                     elif li.op == "<->":
-                        t_l = [(lx1, ym), (lx1 + 4.6, ym + 2.2), (lx1 + 4.6, ym - 2.2)]
-                        t_r = [(lx2, ym), (lx2 - 4.6, ym + 2.2), (lx2 - 4.6, ym - 2.2)]
-                        ax.add_patch(Polygon(t_l, closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
-                        ax.add_patch(Polygon(t_r, closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
+                        ax.add_patch(Polygon([(lx1, ym), (lx1 + 4.6, ym + 2.2), (lx1 + 4.6, ym - 2.2)], closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
+                        ax.add_patch(Polygon([(lx2, ym), (lx2 - 4.6, ym + 2.2), (lx2 - 4.6, ym - 2.2)], closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
                     tx = li.rect.x + 24.0
+                elif li.kind == "swatch_title":
+                    _tx(li.rect.x + 2.0, ym, _to_mpl_mathtext(li.label), lfs, "#475569", "left", "center", True, 9, 4.8); continue
+                elif li.kind == "swatch":
+                    ax.add_patch(Rectangle((li.rect.x + 1.5, ym - 3.0), 8.0, 6.0, facecolor=(li.fill or li.stroke), edgecolor=li.stroke, linewidth=0.80 * fs, zorder=10)); tx = li.rect.x + 12.5
                 else:
-                    ax.add_patch(Circle((li.rect.x + 4.0, ym), radius=2.2, facecolor=li.stroke, edgecolor="none", zorder=10))
-                    tx = li.rect.x + 10.0
-                ax.text(tx, ym, _to_mpl_mathtext(li.label), fontsize=max(4.8, leg_fs * fs),
-                        color="#334155", ha="left", va="center", zorder=9)
+                    ax.add_patch(Circle((li.rect.x + 4.0, ym), radius=2.2, facecolor=li.stroke, edgecolor="none", zorder=10)); tx = li.rect.x + 10.0
+                _tx(tx, ym, _to_mpl_mathtext(li.label), lfs, "#334155", "left", "center", False, 9, 4.8)
         if layout.caption_rect and layout.caption_lines:
-            ax.text(
-                layout.caption_rect.x, layout.caption_rect.y + 2.0, _to_mpl_mathtext("\n".join(layout.caption_lines)),
-                fontsize=max(4.8, layout.caption_font_size * 0.94 * fs), color="#334155", ha="left", va="top", zorder=10,
-            )
+            _tx(layout.caption_rect.x, layout.caption_rect.y + 2.0, _to_mpl_mathtext("\n".join(layout.caption_lines)), layout.caption_font_size * 0.94, "#334155", "left", "top", False, 10, 4.8)
 
         for fmt, out_p in targets.items():
             out_p.parent.mkdir(parents=True, exist_ok=True)

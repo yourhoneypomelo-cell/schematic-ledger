@@ -55,7 +55,7 @@ _SIMPLE_ION_RE = re.compile(
 )
 _CARBON_ION_RE = re.compile(r"^(C)(\d[+\-−]|δ[+\-−])$")
 _POLY_ION_RE = re.compile(
-    r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO|PF6|BF4)(\d?[+\-−])$"
+    r"^(OH|NO3|NO2|SO4|SO3|CO3|HCO3|PO4|NH4|ClO4|MnO4|Cr2O7|CH3COO|PF6|BF4|I3)(\d?[+\-−])$"
 )
 _PAREN_CHEM_RE = re.compile(
     rf"^({_ELEMENTS_2}|H|C|N|O|P|S|K)\(([A-Za-z0-9]+)\)(\d{{1,2}}|x)$"
@@ -189,6 +189,18 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
     if body in ("->", "=>", "<->"):
         runs.append(({"->": "\u2192", "=>": "\u2192", "<->": "\u2194"}[body], ""))
         return runs
+    # Inline arrows without surrounding spaces e.g. CO2->CO, A->B
+    if any(ar in body for ar in ("<->", "->", "=>")):
+        for ap in re.split(r"(<->|->|=>)", body):
+            if ap:
+                runs.extend(_tokenize_ascii_token(ap))
+        return runs
+    # Unbraced scientific superscripts e.g. 10^-5, 10^+3, Fe^2+, R^2, SCF^TRCP
+    m_caret = re.match(r"^([A-Za-z0-9]+)\^([+\-−]?\d+[+\-−]?|[A-Za-z][A-Za-z0-9]{1,10})$", body)
+    if m_caret:
+        runs.append((m_caret.group(1), ""))
+        runs.append((m_caret.group(2), "sup"))
+        return runs
     # Unit exponent e.g. cm-2, cm−2, min-1, s-1, cm-3, m2 (protects K63/S655/H3)
     m_unit = _UNIT_EXP_RE.match(body)
     if m_unit:
@@ -216,7 +228,7 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
         runs.extend(_split_chemical_part(m_pion.group(1)))
         runs.append((m_pion.group(2), "sup"))
         return runs
-    # Simple monatomic ions e.g. Fe2+, Cu2+, Ca2+, H+, Na+, Cl-, O2-, Auδ+, C2+
+    # Simple monatomic ions e.g. Fe2+, Cu2+, Ca2+, H+, Na+, Cl-, O2-, I-, Auδ+, C2+
     m_ion = _SIMPLE_ION_RE.match(body) or _CARBON_ION_RE.match(body)
     if m_ion:
         runs.append((m_ion.group(1), ""))
@@ -241,14 +253,19 @@ def _tokenize_ascii_token(body: str) -> list[tuple[str, str]]:
         runs.append(("*", "sup"))
     elif body.startswith("*") and len(body) >= 2 and _is_chemical_formula_part(body):
         runs.extend(_split_chemical_part(body))
-    # Hyphenated or slash-separated chemical composites e.g. SnO2-Ti3C2, ITO/SnO2-Ti3C2/CH3NH3PbI3/...
-    # Guard biological phosphorylation/site tokens such as p-PHF2(S655) and K63-linked
-    elif any(sep in body for sep in ("-", "/", "–")):
-        subparts = re.split(r"([-–/])", body)
+    # Slash-separated chemical composites first so ions like Ag/I- or H+/OH- stay intact before splitting '-'
+    elif "/" in body:
+        for sp in re.split(r"(/)", body):
+            if not sp: continue
+            if sp == "/": runs.append(("/", ""))
+            else: runs.extend(_tokenize_ascii_token(sp))
+    # Hyphenated chemical composites e.g. SnO2-Ti3C2 (guard p-Kinase(S655) and K63-linked)
+    elif any(sep in body for sep in ("-", "–")):
+        subparts = re.split(r"([-–])", body)
         for sp in subparts:
             if not sp:
                 continue
-            if sp in ("-", "–", "/"):
+            if sp in ("-", "–"):
                 runs.append((sp, ""))
             elif (
                 _UNIT_EXP_RE.match(sp)
@@ -388,6 +405,8 @@ def _render_multiline_text(
     anchor: str = "middle",
     first_bold: bool = False,
     all_bold: bool = False,
+    bold_lines: int = 1,
+    min_sub_pt: float = 4.4,
     detail_font_size: Optional[float] = None,
     css_class: str = "",
     data_attrs: Optional[dict[str, str]] = None,
@@ -408,14 +427,15 @@ def _render_multiline_text(
     ]
     for idx, ln in enumerate(lines):
         ly = y_first_baseline + idx * line_height
-        line_sz = detail_font_size if (first_bold and not all_bold and idx > 0 and detail_font_size is not None) else font_size
-        line_weight = "700" if (all_bold or (first_bold and idx == 0)) else "400"
-        line_fill = "#374151" if (first_bold and not all_bold and idx > 0 and detail_font_size is not None) else fill
+        is_title_ln = (all_bold or (first_bold and idx < bold_lines))
+        line_sz = detail_font_size if (first_bold and not all_bold and not is_title_ln and detail_font_size is not None) else font_size
+        line_weight = "700" if is_title_ln else "400"
+        line_fill = "#374151" if (first_bold and not all_bold and not is_title_ln and detail_font_size is not None) else fill
 
         # Keep trailing space on non-final lines so PDF/SVG text concatenation preserves word separation
         txt = ln + (" " if idx < len(lines) - 1 else "")
         runs = _tokenize_sci_scripts(txt)
-        sub_sz = max(4.4, line_sz * 0.72)
+        sub_sz = max(min_sub_pt, line_sz * 0.72)
         sub_dy = line_sz * 0.27
         sup_dy = line_sz * 0.34
 
@@ -443,7 +463,8 @@ def _render_multiline_text(
                 if line_fill != fill:
                     t_attrs.append(f'fill="{_esc(line_fill)}"')
             attr_str = (" " + " ".join(t_attrs)) if t_attrs else ""
-            parts.append(f"<tspan{attr_str}>{_esc(seg)}</tspan>")
+            disp_seg = seg.replace("-", "\u2212") if script == "sup" else seg
+            parts.append(f"<tspan{attr_str}>{_esc(disp_seg)}</tspan>")
 
     parts.append("</text>")
     return "".join(parts)
@@ -553,6 +574,7 @@ def _render_node(n: PlacedNode, font_stack: str) -> list[str]:
             n.text_color,
             anchor="middle",
             first_bold=True,
+            bold_lines=getattr(n, "title_line_count", 1),
             detail_font_size=n.detail_font_size,
             css_class="node-label",
         )
@@ -608,14 +630,19 @@ def _render_edge(e: PlacedEdge, font_stack: str) -> list[str]:
             f'stroke="{_esc(e.stroke)}" stroke-width="2.10" stroke-linecap="round"/>'
         )
     elif op == "--":
+        # Offset binding dots cleanly tangent outside node borders (M2)
+        sd_out = _unit_vec(pts[0], pts[1])
+        ed_in = _unit_vec(pts[-1], pts[-2])
+        ba = (p_start[0] + sd_out[0] * 2.0, p_start[1] + sd_out[1] * 2.0)
+        bb = (p_end[0] + ed_in[0] * 2.0, p_end[1] + ed_in[1] * 2.0)
         out.append(
             f'      <circle id="head-rel-{_esc(eid)}-a" class="edge-head head-bind" '
-            f'data-head="bind" cx="{_f(p_start[0])}" cy="{_f(p_start[1])}" r="2.20" '
+            f'data-head="bind" cx="{_f(ba[0])}" cy="{_f(ba[1])}" r="2.00" '
             f'fill="{_esc(e.stroke)}" stroke="none"/>'
         )
         out.append(
             f'      <circle id="head-rel-{_esc(eid)}-b" class="edge-head head-bind" '
-            f'data-head="bind" cx="{_f(p_end[0])}" cy="{_f(p_end[1])}" r="2.20" '
+            f'data-head="bind" cx="{_f(bb[0])}" cy="{_f(bb[1])}" r="2.00" '
             f'fill="{_esc(e.stroke)}" stroke="none"/>'
         )
     elif op == "..>":
@@ -713,6 +740,31 @@ def _render_legend(layout: FigureLayout, font_stack: str) -> list[str]:
                 out.append(f'      <polygon id="legend-head-{idx}a" points="{p_l}" fill="{_esc(item.stroke)}"/>')
                 out.append(f'      <polygon id="legend-head-{idx}b" points="{p_r}" fill="{_esc(item.stroke)}"/>')
             tx = r.x + 24.0
+        elif item.kind == "swatch_title":
+            out.append(
+                "      "
+                + _render_multiline_text(
+                    f"legend-fill-title-{idx}",
+                    [item.label],
+                    r.x,
+                    ym + font_sz * 0.34,
+                    font_sz * 1.2,
+                    font_stack,
+                    font_sz,
+                    "#475569",
+                    anchor="start",
+                    all_bold=True,
+                    css_class="legend-label",
+                )
+            )
+            continue
+        elif item.kind == "swatch":
+            sw_fill = getattr(item, "fill", "") or "#F1F5F9"
+            out.append(
+                f'      <rect id="legend-swatch-fill-{idx}" x="{_f(r.x + 1.0)}" y="{_f(ym - 3.6)}" '
+                f'width="8.50" height="7.20" rx="1.50" fill="{_esc(sw_fill)}" stroke="{_esc(item.stroke)}" stroke-width="0.90"/>'
+            )
+            tx = r.x + 12.5
         else:
             out.append(
                 f'      <circle id="legend-dot-{idx}" cx="{_f(r.x + 4.0)}" cy="{_f(ym)}" r="2.20" fill="{_esc(item.stroke)}"/>'

@@ -3,9 +3,9 @@
 ## Package Structure
 
 - `fig.py`: CLI entry point (`scan`, `find`, `build`, `svg`, `patch`, `check`, `selftest`), elapsed-time guidance, and output line caps.
-- `figkit/`: 13 single-purpose pure-Python-core modules (`contract`, `ingest`, `evidence`, `ledger`, `layout`, `data`, `svgout`, `svgin`, `patch`, `export`, `measure`, `report`, `selfcheck`).
+- `figkit/`: 14 single-purpose pure-Python-core modules (`contract`, `ingest`, `evidence`, `ledger`, `layout`, `data`, `svgout`, `svgin`, `patch`, `export`, `measure`, `dom_audit`, `report`, `selfcheck`).
 - `presets/`: declarative JSON configurations (`journals.json`, `palettes.json`, `grammar.json`, `lexicon.json`).
-- `templates/`: ready-to-edit starters for mechanism, workflow, structure, and SVG patch tasks.
+- `templates/`: 5 ready-to-edit starters (`mechanism`, `workflow`, `structure`, `chart`, and `patch`).
 - `examples/`: `minimal/` runnable walkthrough and `caseset/` synthetic gold-ledger suite.
 
 ## Extending Declarative Resources
@@ -26,7 +26,7 @@
 ## Scope Boundaries & Current Limits
 
 1. **Python compatibility**: core logic runs on Python 3.8+ standard library with zero mandatory third-party dependencies.
-2. **Chart types**: data panels currently support vertical bar charts and line charts with optional table-supplied error bars. Scatter plots and grouped multi-series bars are deferred until validated by a benchmark case.
-3. **Move patches with connectors**: `move` detects and reports dangling connectors (`dangling_connectors`) rather than silently guessing new Bezier control points on arbitrary third-party SVGs.
+2. **Chart types**: data panels support `bar` (single/grouped multi-series), `hbar`, `line`, `scatter` (`fit=ols`, `color_by`), `box` (IQR + raw replicate dots), and `stacked_bar` with `scale=log`, `hline`/`vline`, `sig` brackets, and 2D multi-panel grids.
+3. **Move patches with connectors**: `move` supports `reattach=true` (shifting attached line, polyline, and cubic Bezier endpoints while skipping internal group connectors) and detects/reports remaining dangling connectors (`dangling_connectors`).
 4. **Color space**: RGB only; CMYK prepress conversion remains out of scope and is flagged honestly via `EX6=warn`.
-5. **Statistical computation**: strictly out of scope; tables are plotted verbatim.
+5. **Statistical inference**: hypothesis testing is out of scope; raw tables are plotted verbatim (with optional descriptive quantiles for `box` and OLS trendline for `scatter fit=ols`).

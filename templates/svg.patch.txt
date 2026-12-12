@@ -1,9 +1,16 @@
-# Starter template: Byte-Preserving Patch Operations for a Provided SVG
-# First run `python /skills/weekly-skill/fig.py svg <provided.svg>` to inspect exact element IDs, CSS classes, and text.
-# Ops: protect, set, style, style-rule, attr, move [reattach=true], swap-marker [sync-color=true], rebar, add, add-box, add-arrow, remove. Always cite @.
-protect id_keep_1 id_keep_2 @W:/protected_ids
-set     text_id_1 old="Exact Current Text" new="Updated Label" reason="Source justification" @W:/required_edits/0
-style   text_id_2 fill=#B91C1C reason="Highlight target pathway" @W:/required_edits/1
-# style-rule .cls-1 fill=#2563EB @W:/required_edits/2
-# add-box new_box text="New Node" x=40 y=40 w=96 h=34 shape=pill @W:/required_edits/3
-# add-arrow new_arr from=box_1 to=new_box op=-> @W:/required_edits/3
+# Provided SVG byte-preserving patch template (/app/work/patch.txt)
+# Protect unchanged element IDs (verified with ET.canonicalize() C14N hash):
+protect title_main panel_a_border
+
+# Text replacement (use fit=shrink when replacing text inside a tight box):
+set label_1 old="Old Label" new="Updated Label" fit=shrink @A:p1.s1,W:/required_edits
+
+# Styling and attributes (inline or <style> CSS rule):
+style box_1 fill=#DCECF7 stroke=#1E5582 @W:/required_edits
+style-rule .cls_accent fill=#B91C1C @W:/required_edits
+attr line_1 stroke-dasharray=4,3 @W:/required_edits
+
+# Explicit opt-in geometry & marker edits:
+move box_2 dx=12 dy=0 reattach=true @W:/required_edits
+swap-marker arrow_1 from=#arrow_act to=#arrow_inh sync-color=true @W:/required_edits
+rebar bar_1 ticks="0:0,50:50,100:100" value=78.5 @B:r1,W:/required_edits

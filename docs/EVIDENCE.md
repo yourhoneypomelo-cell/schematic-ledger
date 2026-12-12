@@ -1,51 +1,38 @@
-# Verification Evidence & Defect-Detection Protocol
+# Evidence Grounding & Verification Checks
 
-All measurements documented here were collected locally on synthetic and open-access benchmark cases during development. They are **local engineering checks**, not platform evaluation grades. Every live case run also produces its own in-run evidence (`build_history`, `rework_record`, `compliance_checks`, and `selfcheck`).
+## Evidence Indexing (`figkit/ingest.py`, `figkit/tableio.py`)
 
-## In-Run Evidence Produced Automatically
+`fig.py scan` extracts normalized evidence units into `/app/work/evidence_units.json` with stable IDs:
+- Text / PDF / DOCX sentences (`A:p<page>.s<idx>`, `T:s<idx>`)
+- Multi-block Excel / CSV / TSV / JSON table previews (`B:r<row>`) with exact sheet, block range, header row, and cell coordinates
+- Work-order JSON pointers (`W:/...`) with SHA-256 tamper-detection hash in `scan_state.json`
+- Provided SVG text, shape, connector, and `<marker>` inventories (`S:#<id>`, `svg_inventory.json`)
 
-1. **`build_history`**: appends every `build` / `patch` invocation within a run, recording `pass_count`, `warn_count`, `fail_count`, `failed_checks`, and `fixed_since_prev` so iterative error resolution is directly verifiable without self-reported scores.
-2. **`rework_record`**: records the human-confirmation item count, the ratio of edited elements to total elements (`redrawn: false` for locked-layout edits, data propagation updates, and byte-preserving patches), and the single-command rebuild path (`DT5` data propagation when a table is bound).
-3. **`selfcheck` (`fig.py check`)**: runs inside a temporary directory in the live sandbox (`< 10 s`), verifies a clean synthetic baseline passes all checks, then injects all 20 defects below and records exact observed verdicts into `selfcheck_record.json`.
+## The 16 Universal Verification Checks (`figkit/verify.py`)
 
-## 20-Defect Injection Matrix (Local & In-Run Self-Check)
+Every verification run executes all 16 full-schema checks (`id`, `target`, `method`, `expected`, `observed`, `verdict`) with `0 not_run`:
 
-| # | Injected Defect | Injection Point | Check ID(s) | Expected | Local Result |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Inverted sign | Ledger `->` vs `"inhibits"`; drawn head vs `-|` | `JD2`, `RL4` | `fail` | Detected |
-| 2 | Reversed direction | Passive `"is activated by"`; reversed `<polyline>` | `JD3`, `RL3` | `fail` | Detected |
-| 3 | Containment as edge | Edge with verb `"located in"` | `RL2` | `fail` | Detected |
-| 4 | Arrow off target | `<polyline>` endpoints shifted off node perimeter | `RL3` | `fail` | Detected |
-| 5 | Node overlap | Two node boxes shifted to intersect | `LY1` | `fail` | Detected |
-| 6 | Text overflow | Unwrapped label wider than its containing box | `LY2` | `fail` | Detected |
-| 7 | Legend/data mismatch | SVG legend category mutated relative to table | `DT1` | `fail` | Detected |
-| 8 | Color count mismatch | Two distinct categories assigned same fill color | `DT3` | `fail` | Detected |
-| 9 | Raster-only output | SVG containing only `<image>` and 0 live `<text>` | `ED4` | `fail` | Detected |
-| 10 | Font not embedded | PDF using unembedded Base14 Helvetica | `EX4` | `fail` | Detected |
-| 11 | Low DPI | PNG rasterized at 72 DPI for 300 DPI target | `EX1` | `fail` | Detected |
-| 12 | Blank PNG | All-white 300 DPI PNG with zero label ink | `EX2` | `fail` | Detected |
-| 13 | Condition-value swap | Paired condition & metric from different sentences | `PR5` | `fail` | Detected |
-| 14 | Negated positive edge | `"does not activate"` drawn as solid `->` | `JD4` | `fail` | Detected |
-| 15 | Perturbation mismatch | LOF perturbation cue left unmarked as `direct` | `JD6` | `fail` | Detected |
-| 16 | Unmarked hedged claim | `"may activate"` drawn as solid `->` | `JD5` | `fail` | Detected |
-| 17 | Mismatched error col | Value column paired with another series' error col | `DT4` | `fail` | Detected |
-| 18 | Unresolved row key | Data edit request targeting nonexistent row key | `DT5` | `fail` | Detected |
-| 19 | Wrong derived calc | `calc` value contradicting source arithmetic | `DT6` | `fail` | Detected |
-| 20 | Protected SVG edit | Patch targeting an ID listed in `protect` | `VE1` | `fail` | Detected |
-
-## Local Verification Gates Summary
-
-| Gate | Scope | Local Observed Result |
+| ID | Scope | Failure Condition |
 | --- | --- | --- |
-| **Read-back stress** | 200 seeded ledgers (4 figure kinds, 6 operators, 25% auto causal-rank) | 200/200 passed `LY1=0`, `LY2=0`, `LY5=0`, `RL3`-`RL5=pass` |
-| **40-node stress** | Dense 40-node graph | 0 node/group overlaps, 0 text overflows, 0 bounds errors |
-| **Defect injection** | All 20 defects above + clean baseline | 20/20 detected in `< 2 s` locally |
-| **Data propagation** | CSV/XLSX bar & line panels; multi-cell & paired-SD mutation | Geometry & error bars match cells; only target marks move |
-| **SVG patch** | Real Inkscape SVG (`Signal_transduction_pathways.svg`) | 100% untouched bytes preserved; wrong `old=` & protected IDs refused |
-| **Route degradation** | Disable Chromium -> PyMuPDF -> matplotlib -> stdlib -> none | Valid `result.json` at every step; absent exports marked `not_run` |
+| `PR1` | Citation & locator validity | Nonexistent unit ID or uncited scientific edge/calc |
+| `PR2` | Visible quantity grounding | Quantitative number+unit in visible SVG absent from inputs/calcs |
+| `JD1` | Scientific judgement | Polarity inversion, passive/active direction reversal (EN+CN), LOF double-negation error, perturbation-target mismatch, negated relation |
+| `RL1` | Disk SVG relation readback | Visible arrowhead/dash mismatch vs `data-op`/`data-basis`, or containment drawn as an edge |
+| `CP1` | Work-order completeness | Missing `required_elements`, broken causal chain step, or missing numeric transition |
+| `DT1` | Data-table cell & calc fidelity | Plotted value/error disagrees with live exact row key, mismatched paired error column, or wrong `Decimal` calc |
+| `DT2` | `v2_data_update` propagation | Data edit script fails, target mark does not reach new value, or non-target marks drift |
+| `ED1` | Provided-SVG patch integrity | Parse/refused patch op, unmet `required_edits`, dangling connector, or C14N protected-ID mutation |
+| `LY1` | DOM `getScreenCTM()` layout | Broken `url(#...)` marker, detached port, text overflow/squish, overlap, or canvas clip |
+| `LG1` | Legend consistency | Phantom `[LOF]` badge or dashed edge missing a dashed legend swatch |
+| `EX1` | Multi-format export audit | Invalid SVG / dup ID, blank/low-DPI PNG, unreadable PDF or `gid==0` missing glyph |
+| `WO1` | Work-order integrity & gaps | Post-scan work-order SHA-256 mismatch (or `warn` on declared `missing` gap) |
+| `CT1` | Deliverable existence | Required contract deliverable file missing on disk |
+| `CT2` | `result.json` contract cap | Invalid JSON or exceeds 32 KB cap |
+| `CT3` | `content_map` coverage | Empty element-to-source mapping |
+| `SC1` | Self-check / guard coverage | In-run 15-defect `selfcheck` guard failure |
 
-## Comparison Protocol (With vs. Without Skill)
+## Audit Deliverables
 
-1. Run each benchmark case multiple times under identical model and prompt budgets.
-2. Score relation precision/recall (exact sign and direction), cross-run agreement, evidence recall, out-of-material labels, request count, and elapsed seconds against spot-checked gold ledgers.
-3. Compare error counts per named failure mode (inverted sign, reversed direction, containment-as-edge, ungrounded labels, missing exports, layout overlaps, non-source-preserving redraws).
+- `result.json` (`<= 32 KB`): Summary first, top-level `sources`, unclipped `content_map`, all 16 full-schema `compliance_checks`, `dom_audit`, and `exceptions`.
+- `content_map.json`: Full element/mark/edit-to-source provenance array.
+- `REPORT.md` (`<= 120` lines): Deliverables table, 16-row verification matrix, clean OCR-filtered Source-to-SVG provenance table, and exceptions list.

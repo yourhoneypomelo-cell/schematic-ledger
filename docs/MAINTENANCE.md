@@ -1,32 +1,27 @@
-# Maintenance, Extension & Limits
+# Maintenance & Extension Guide
 
-## Package Structure
+## Module Boundaries (`submission/figkit/`)
 
-- `fig.py`: CLI entry point (`scan`, `find`, `build`, `svg`, `patch`, `check`, `selftest`), elapsed-time guidance, and output line caps.
-- `figkit/`: 14 single-purpose pure-Python-core modules (`contract`, `ingest`, `evidence`, `ledger`, `layout`, `data`, `svgout`, `svgin`, `patch`, `export`, `measure`, `dom_audit`, `report`, `selfcheck`).
-- `presets/`: declarative JSON configurations (`journals.json`, `palettes.json`, `grammar.json`, `lexicon.json`).
-- `templates/`: 5 ready-to-edit starters (`mechanism`, `workflow`, `structure`, `chart`, and `patch`).
-- `examples/`: `minimal/` runnable walkthrough and `caseset/` synthetic gold-ledger suite.
+| Module | Responsibility |
+| --- | --- |
+| `__init__.py` | Version, preset hydration (`journals.json`, `palettes.json`, `grammar.json`, `lexicon.json`), shared constants |
+| `contract.py` | `case.json` / work-order loader, status computation, contract deliverable mirroring, atomic `<= 32 KB` `result.json` writer |
+| `tableio.py` | Pure multi-block `.xlsx`/CSV/TSV/JSON loader, paired error-column validator, exact row-key matching, `edit_request` override resolver |
+| `ingest.py` | PDF/DOCX/text/SVG/table evidence extraction, stratified retrieval, `brief.md`, bounded-DPI `source_pages/`, starter script emission |
+| `svgkit.py` | Free-coordinate layered SVG authoring (`Canvas`), chemical/unit `<tspan>`, perimeter anchoring, domain primitives, `claims.json` export |
+| `plotkit.py` | Native editable-vector Matplotlib (`svg.fonttype='none'`) helpers, `data-*` XML provenance injection, `FIG_DATA_OVERRIDE` support |
+| `svgin.py` | Provided-SVG DOM/CSS/connector inspector, disk relation readback, `ET.canonicalize()` C14N protected-ID hashing |
+| `patch.py` | Byte-preserving raw-span SVG patcher (`set` + `fit=shrink`, `style`, `style-rule`, `attr`, `move`, `swap-marker`, `rebar`, `add-box`, `add-arrow`, `remove`) |
+| `dom_audit.py` | Single-pass Chromium `getScreenCTM()` + pure-Python XML fallback layout/overlap/port/marker auditor |
+| `measure.py` | Live disk SVG, PNG (`IHDR`/`pHYs`/ink), and PDF (`EX4b` missing-glyph) measurement |
+| `export.py` | Multi-route SVG -> PNG/PDF/TIFF/EPS export ladder + same-DPI `before_after.png` and `difference.png` |
+| `verify.py` | Universal 16-check scientific/data/SVG/export verifier, `v2_data_update` script re-execution, `REPORT.md` + `result.json` writer |
+| `fallback_grid.py` | Compact `ledger.txt` -> `svgkit.Canvas` emergency/compatibility builder |
+| `selfcheck.py` | Fast (`< 1 s`) 15-defect verification self-check suite |
 
-## Extending Declarative Resources
+## Compatibility & Packaging Invariants
 
-### Adding Relation Verbs or Bilingual Cues (`presets/lexicon.json`)
-- Add English stem prefixes (e.g., `"acetyla"`, `"ubiquitinat"`) or Chinese phrases under `polarity_stems.positive`, `negative`, `binding`, `conversion`, or `containment`.
-- Avoid overly broad reporting verbs (`indicate`, `show`, `demonstrate`) in `hedge_cues`, and avoid epigenetic mechanism words (`silencing`) in `perturbation_loss_cues`.
-- Run `python fig.py selftest` after any lexicon edit.
-
-### Adding a Journal Preset (`presets/journals.json`)
-- Look up official author guidelines directly from the publisher's site before adding any numeric values; never enter widths or DPIs from memory.
-- Record `width_mm`, `max_height_mm`, `font`, `min_font_pt`, `min_stroke_pt`, `dpi_raster`, `formats`, `color_mode`, and `source_url`, and update `verified_date`.
-
-### Adding a New Export Route or Compliance Check
-- Any new route in `figkit/export.py` MUST pass post-export measurement (`measure_png` / `measure_pdf`) before acceptance and support disabling via `FIG_DISABLE_ROUTES` for Gate F testing.
-- Any new compliance check MUST follow the `{id, target, target_source, method, expected, observed, verdict}` schema (`pass | warn | fail | not_run`) and NEVER emit `pass` without running.
-
-## Scope Boundaries & Current Limits
-
-1. **Python compatibility**: core logic runs on Python 3.8+ standard library with zero mandatory third-party dependencies.
-2. **Chart types**: data panels support `bar` (single/grouped multi-series), `hbar`, `line`, `scatter` (`fit=ols`, `color_by`), `box` (IQR + raw replicate dots), and `stacked_bar` with `scale=log`, `hline`/`vline`, `sig` brackets, and 2D multi-panel grids.
-3. **Move patches with connectors**: `move` supports `reattach=true` (shifting attached line, polyline, and cubic Bezier endpoints while skipping internal group connectors) and detects/reports remaining dangling connectors (`dangling_connectors`).
-4. **Color space**: RGB only; CMYK prepress conversion remains out of scope and is flagged honestly via `EX6=warn`.
-5. **Statistical inference**: hypothesis testing is out of scope; raw tables are plotted verbatim (with optional descriptive quantiles for `box` and OLS trendline for `scatter fit=ols`).
+- **Python 3.8+ compatibility**: Always use `from __future__ import annotations`; avoid Python 3.9+ string methods (`removeprefix`/`removesuffix`) and 3.10+ `match/case` or runtime `X | Y` unions.
+- **No `__pycache__` or artifacts in package**: Run Python with `-B` (`PYTHONDONTWRITEBYTECODE=1`) and keep all `.md` files LF-only (`< 8,192 B`) and UTF-8.
+- **Adding new domain primitives**: Add pure-SVG helpers onto `svgkit.Canvas` using `layer-structures` or `layer-nodes`, unique element IDs, and Arial/Liberation font stack; verify across Chromium, PyMuPDF, and Matplotlib fallback exports.
+- **Adding new verification checks**: Extend `verify.py` and add a matching positive + negative defect probe to `selfcheck.py` so `fig.py selftest` confirms zero regressions in under 1 second.

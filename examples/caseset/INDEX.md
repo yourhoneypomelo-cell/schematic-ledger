@@ -1,32 +1,32 @@
 # Synthetic Verification Case Set (`examples/caseset/`)
 
-Five self-contained synthetic benchmark cases covering every figure category in the workflow: experimental workflow, layered device structure, epigenetic signaling mechanism with perturbation sign reversal and locked-layout v2 edit, data-table-bound multi-panel chart, and byte-preserving patch of a provided SVG.
+Five self-contained synthetic benchmark cases plus the minimal example covering workflow, structure, signaling mechanism with perturbation sign reversal, data-bound multi-panel chart, and byte-preserving patch of a provided SVG.
 
-All figures rebuild **byte-identically** from their gold ledgers/patches using `fig.py`.
+All figures rebuild **byte-identically** using `fig.py`.
 
-## Deterministic SVG Checksums (Verified Locally)
+## Deterministic SVG Checksums
 
 | File | Case ID | Kind | Mode | Expected SVG Bytes | Expected SVG SHA-256 |
 | --- | --- | --- | --- | ---: | --- |
-| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 13801 | `acc9b3041cbd00b2b8d8935f9e21eabc1877fd724768d54f61cdd7eab9136f94` |
-| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 13138 | `4745f21ce27ade62f0966c5ae1480a2b07c6d3dbb1bf948a21311827623d2355` |
-| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure (`not to scale`) | `build` | 17007 | `ad199401ba5137e04f1828d48a1f6e5c4fb88921f39bf0df4ecfe49c02013e1c` |
-| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism + perturbation + v2 edit | `build` | 21012 | `0ce056cb85904bfcb445dda8022a162072d6d31643d149d566fa1e1bc5fbed48` |
-| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism + CSV bar panel | `build` | 22978 | `1583c1282c4fcd40febb367c1e7e34e33b0f4f9d55095fd04a8e5311c2e66b95` |
-| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | provided SVG patch | `patch` | 1191 | `8590140e0a00d99c7b4d0caad5ab6ed4f9baf01423493e2915e205d73e39b9e4` |
+| `../minimal/` | `EXAMPLE-MINIMAL-01` | mechanism + v2 edit | `build` | 9684 | `71b126ca639188f60203beb17f83729c669636e7d63217f5464f8d0ac461b48a` |
+| `case01_workflow.json` | `SYN-CASE01-WORKFLOW` | workflow | `build` | 9671 | `dfaf198b21e794f188fe5224c1a6bf8dadfc129e1d5dcebc4b3b0b2d1475c3ff` |
+| `case02_structure.json` | `SYN-CASE02-STRUCTURE` | structure | `build` | 12687 | `5ece56278c599d6ca9578d95ccbbd4a53b044b8311033c57a7d0e99903eedc1b` |
+| `case03_mechanism.json` | `SYN-CASE03-MECHANISM` | mechanism | `build` | 15192 | `25374107ab3f890a0212c2d780604685317852f12522e3d9bbf8bd6320210d1e` |
+| `case04_chart.json` | `SYN-CASE04-CHART` | mechanism | `build` | 22151 | `1f61c754ac8986f6f3084ddf482d1e850e3d2c897f4aed756d73769d2017816d` |
+| `case05_svg_edit.json` | `SYN-CASE05-SVGEDIT` | svg_edit | `patch` | 1191 | `8590140e0a00d99c7b4d0caad5ab6ed4f9baf01423493e2915e205d73e39b9e4` |
 
 ## How to Rebuild Any Case
 
-Unpack the JSON case's `materials` and `workorder` into a temporary input directory (with a `case.json`), write `gold_ledger` to `$FIG_WORK/ledger.txt` (or `gold_patch` to `$FIG_WORK/patch.txt`), and run:
+Unpack the JSON case `materials` and `workorder` into a temporary input directory (with `case.json`), write `gold_ledger` to `$FIG_WORK/ledger.txt` (or `gold_patch` to `$FIG_WORK/patch.txt`), and run:
 
 ```bash
-FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python fig.py scan
-FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python fig.py build   # or `patch` for case05
-FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python fig.py check
+FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python3 fig.py scan
+FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python3 fig.py build   # or `patch` for case05
+FIG_INPUT=/tmp/in FIG_WORK=/tmp/work FIG_OUT=/tmp/out python3 fig.py check
 ```
 
-Or run the built-in self-test command from the package root:
+Or run the fast built-in verification self-check:
 
 ```bash
-python fig.py selftest
+python3 fig.py selftest
 ```

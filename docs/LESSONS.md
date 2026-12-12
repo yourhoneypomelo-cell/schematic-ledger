@@ -1,27 +1,12 @@
-# Engineering Lessons & Reusable Practices
+# Engineering Lessons Learned
 
-Practical design lessons verified during the construction and testing of `schematic-ledger` that generalize to other scientific figure and document workflows.
+## Key Design Principles Distilled From Practice
 
-## 1. Cite by Sentence ID — Never Ask an LLM to Retype PDF Quotes
-Verbatim string matching on model-typed quotes breaks constantly on PDF ligatures (`fi`, `fl`), hyphenated line breaks, Greek symbols (`α`, `β`, `χ`), and whitespace differences, causing false drops of valid scientific entities. Slicing every input file into deterministic sentence IDs (`A:p3.s12`) and letting the script extract the verbatim text guarantees exact traceability while keeping ledger authoring fast and error-free.
-
-## 2. Check Perturbation Cues Locally Near the Source Entity
-In multi-panel figure captions, a loss-of-function construct (`DN-AMPKα2`) in Panel `a` often sits inside the same caption block as an unrelated direct activation (`TGF-β stimulated EMT`) in Panel `h`. Scoping loss-of-function cue detection (`JD6`) to a character window around the edge's primary source entity (excluding parenthetical annotations) eliminates false positives while catching genuine unreversed knockout/knockdown sign errors.
-
-## 3. Distinguish Passive Voice from Hyphenated Agent Modifiers
-In English scientific prose, `"X is inhibited by Y"` places the target before the verb and the source after `"by"`, whereas `"Y-induced X"` places the source immediately before `"-induced"` and the target after it. Modeling passive patterns and hyphenated agent-modifier patterns separately prevents inverted direction checks.
-
-## 4. Inline SVG XML in Headless Chromium Instead of `<img src="file://">`
-Rendering local SVGs via `<img src="file://...">` inside Playwright's `page.set_content()` fails silently under Chromium's `about:blank` origin isolation, producing blank PNGs with broken-image icons. Stripping the XML prolog and inlining `<svg>...</svg>` directly into the HTML document yields pixel-exact 300 DPI PNGs and true vector PDFs with embedded TrueType fonts in a single browser launch.
-
-## 5. Use Relative `dy` (Never Absolute `y`) on Centered Inline `<tspan>` Subscripts
-In SVG `<text text-anchor="middle">`, placing an absolute `y="..."` attribute on an inline non-first `<tspan>` starts a new SVG text chunk and re-centers the subscript directly on top of the base text. Setting `x`/`y` only on the first `<tspan>` of each line and using relative `dy` shifts for chemical subscripts and unit superscripts renders clean formulas (`CH3NH3PbI3`, `SnO2-Ti3C2`, `cm-2`) while preserving exact searchable `itertext()`.
-
-## 6. Draw Group Borders Last & Penalize Border Overlap in Edge Routing
-Filling a group header rectangle on top of a dashed outer container border obscures the top-left and top-right rounded corners. Rendering the outer fill, an inset top-rounded header `<path>`, and the outer border `<rect>` last keeps all four corners crisp. Adding group perimeters as high-cost segments during orthogonal routing prevents bypass lines from stacking collinearly on container edges.
-
-## 7. Span-Based Patching Preserves Third-Party Inkscape/Illustrator SVGs
-Re-serializing a third-party SVG through `ElementTree.tostring()` rewrites namespaces, attribute order, whitespace, and Inkscape metadata, breaking diffability and potentially disturbing editor behavior. Locating the exact character span of target element IDs in raw UTF-8 text keeps 100% of bytes outside edited spans bit-identical.
-
-## 8. Keep Tool Output Short with Conclusions & Next Action Last
-Agent harnesses truncate long stdout to its tail. Capping command output to `<= 40` lines (`<= 80` for `scan`), writing detailed tables to disk (`/app/work/brief.md`, `/app/output/REPORT.md`), and printing `Elapsed:` and `Next:` in the final line prevents critical failures from being clipped.
+1. **Separate Authoring Freedom From Verification Strictness**: Closed box-grid DSLs cap diagram expressiveness on physical structures, crystal lattices, bilayers, and multi-panel plots while inflating tool-call overhead. Letting the author compose freely with `svgkit` + native editable-vector Matplotlib (`plotkit`) while verifying the saved SVG independently unlocks publication-grade layout without sacrificing scientific rigor.
+2. **Verify Saved Disk Files, Not In-Memory Claims**: Every relation (`RL1`), data mark (`DT1`), edit (`ED1`), layout collision (`LY1`), and export metric (`EX1`) must be read back from the saved `.svg`, `.png`, and `.pdf` on disk.
+3. **Keep `result.json` Lean Enough to Never Clip `content_map`**: Inflating `compliance_checks` to 50+ redundant rows forces truncation of `content_map` and `sources` inside the 32 KB cap. Sixteen orthogonal, full-schema checks preserve 100% of provenance rows and top-level `sources`.
+4. **Never Guess Table Roles Heuristically**: Multi-block publisher `.xlsx` workbooks contain side-by-side panels and multiple error columns (`MetricA_sd` vs `MetricB_sd`). Expose exact sheet/block/header previews in `brief.md`, enforce exact row-key matching (`Alloy-A/30B` never hits `Alloy-A`), and validate paired value/error column qualifiers.
+5. **Prevent Silent Side Effects in Provided-SVG Patching**: `move` and `swap-marker` must never silently shift unrelated connectors or recolor shafts unless `reattach=true` or `sync-color=true` is explicitly requested. For longer replacement text inside tight containers, provide explicit `fit=shrink` proportional font fitting and compare numeric clip deltas rather than raw formatted strings.
+6. **Guard Bilingual Scientific Parsing Against False Positives**: Chinese passive constructions (`被/由/受/经/依赖`) invert agent/target order while Chinese nominalizations (`生成率`, `功能抑制`, `的稳定`) are not active verbs; similarly, English post-translational modifications (`phosphorylates`) are polarity-neutral and `-mediated`/`-induced` modifiers are not perturbation targets.
+7. **Keep Caches Out of Deliverable Directories**: Store temporary preview PNGs used for `before_after.png` and `difference.png` under `/app/work/`, keeping `/app/output/versions/` clean and deterministic.
+8. **Test Every Export Route on Linux**: Headless containers may lack Microsoft Arial or Playwright Chromium; putting Arial first with Liberation Sans + Noto/WenQuanYi CJK fallback and maintaining a generic SVG-driven Matplotlib + stdlib fallback guarantees crisp, tofu-free PNG and PDF deliverables everywhere.

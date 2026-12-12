@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-__version__ = "0.8.0"
+__version__ = "1.0.5"
 
 _PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 _JOURNAL_CACHE: Optional[dict[str, dict[str, Any]]] = None
+_LEXICON_CACHE: Optional[dict[str, Any]] = None
 
 EDGE_OPERATORS = ("->", "-|", "--", "=>", "..>", "<->")
 FIGURE_KINDS = ("workflow", "structure", "mechanism", "concept", "chart")
@@ -47,19 +48,19 @@ NODE_STYLES = {
     "enzyme":       {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B", "rx": 6.0,  "text": "#111827"},
     "phosphatase":  {"fill": "#ECEEF9", "stroke": "#444E91", "accent": "#5762A8", "rx": 6.0,  "text": "#111827"},
     "receptor":     {"fill": "#E7F0F9", "stroke": "#28507D", "accent": "#366598", "rx": 6.0,  "text": "#111827"},
-    "catalyst":     {"fill": "#EAF4F8", "stroke": "#2A6B84", "accent": "#36809B", "rx": 6.0,  "text": "#111827"},
+    "catalyst":     {"fill": "#DCECF7", "stroke": "#1E5582", "accent": "#2C6FA3", "rx": 6.0,  "text": "#111827"},
     # Genes / TFs / pathways
-    "gene":         {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 5.0,  "text": "#111827"},
-    "tf":           {"fill": "#E4F4EB", "stroke": "#24664D", "accent": "#317D60", "rx": 6.0,  "text": "#111827"},
-    "pathway":      {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 5.0,  "text": "#111827"},
+    "gene":         {"fill": "#E6F5EC", "stroke": "#1E6B4B", "accent": "#2B8560", "rx": 5.0,  "text": "#111827"},
+    "tf":           {"fill": "#DEF2E7", "stroke": "#1B5E42", "accent": "#287856", "rx": 6.0,  "text": "#111827"},
+    "pathway":      {"fill": "#E6F5EC", "stroke": "#1E6B4B", "accent": "#2B8560", "rx": 5.0,  "text": "#111827"},
     # Modifications / intermediates
-    "modification": {"fill": "#F4EFF9", "stroke": "#6B4E8E", "accent": "#8162A6", "rx": 9.0,  "text": "#1C2430"},
-    "intermediate": {"fill": "#F4EFF9", "stroke": "#6B4E8E", "accent": "#8162A6", "rx": 9.0,  "text": "#1C2430"},
+    "modification": {"fill": "#F1E8FA", "stroke": "#6B3FA0", "accent": "#7E52B5", "rx": 9.0,  "text": "#1C2430"},
+    "intermediate": {"fill": "#F1E8FA", "stroke": "#6B3FA0", "accent": "#7E52B5", "rx": 9.0,  "text": "#1C2430"},
     # Phenotypes / clinical / outputs / products / metrics
-    "phenotype":    {"fill": "#FBECEE", "stroke": "#9E3645", "accent": "#B54656", "rx": 6.0,  "text": "#111827"},
+    "phenotype":    {"fill": "#FCE8EC", "stroke": "#A62639", "accent": "#BD384B", "rx": 6.0,  "text": "#111827"},
     "clinical":     {"fill": "#FAF0F5", "stroke": "#8A3B62", "accent": "#A34B77", "rx": 6.0,  "text": "#111827"},
-    "output":       {"fill": "#E7F5F2", "stroke": "#256F67", "accent": "#31857C", "rx": 5.0,  "text": "#111827"},
-    "product":      {"fill": "#E7F5F2", "stroke": "#256F67", "accent": "#31857C", "rx": 6.0,  "text": "#111827"},
+    "output":       {"fill": "#E2F4EA", "stroke": "#1E6B4B", "accent": "#2A845E", "rx": 5.0,  "text": "#111827"},
+    "product":      {"fill": "#E2F4EA", "stroke": "#1E6B4B", "accent": "#2A845E", "rx": 6.0,  "text": "#111827"},
     "metric":       {"fill": "#ECF7F1", "stroke": "#2B7257", "accent": "#38886A", "rx": 6.0,  "text": "#111827"},
     # Workflow steps & conditions
     "process":      {"fill": "#EFF5FA", "stroke": "#2C6382", "accent": "#3A799C", "rx": 4.0,  "text": "#111827"},
@@ -117,6 +118,24 @@ DATA_PALETTE = (
     "#332288",  # indigo
     "#882255",  # wine
 )
+
+
+def load_lexicon() -> dict[str, Any]:
+    """Load trigger-word lexicon from presets/lexicon.json (cached)."""
+    global _LEXICON_CACHE
+    if _LEXICON_CACHE is not None:
+        return _LEXICON_CACHE
+    lp = _PRESETS_DIR / "lexicon.json"
+    out: dict[str, Any] = {}
+    if lp.is_file():
+        try:
+            obj = json.loads(lp.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                out = obj
+        except Exception:
+            pass
+    _LEXICON_CACHE = out
+    return out
 
 
 def _hydrate_presets() -> None:

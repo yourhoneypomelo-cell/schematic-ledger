@@ -16,7 +16,7 @@ from typing import Any, Optional
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as _xml_esc
 
-from .layout import FigureLayout, PlacedEdge, PlacedGroup, PlacedNode, Rect
+from .dom_audit import _ctm, _pt
 from .measure import MM_PER_INCH, PT_PER_MM, decode_png_rgb_pure_python, measure_pdf, measure_png, measure_svg
 from .svgin import _split_css_decls, parse_svg_css_classes
 
@@ -115,7 +115,7 @@ def _hex_to_rgb(hx: str, default: tuple[int, int, int] = (30, 41, 59)) -> tuple[
     return default
 
 
-def _svg_dimensions_mm(svg_path: Path, layout: Optional[FigureLayout]) -> tuple[float, float]:
+def _svg_dimensions_mm(svg_path: Path, layout: Optional[Any]) -> tuple[float, float]:
     if layout is not None and layout.width_mm > 0 and layout.height_mm > 0:
         return layout.width_mm, layout.height_mm
     info = measure_svg(svg_path, require_standard_layers=False)
@@ -213,16 +213,26 @@ def _export_chromium(
         pdf_ok = False
         dom_raw: Optional[dict[str, Any]] = None
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=35000)
+            try:
+                browser = p.chromium.launch(args=list(CHROMIUM_LAUNCH_ARGS), timeout=35000)
+            except Exception as exc_launch:
+                sys_bin = _find_chromium_cli()
+                if not sys_bin:
+                    raise exc_launch
+                browser = p.chromium.launch(executable_path=sys_bin, args=list(CHROMIUM_LAUNCH_ARGS), timeout=35000)
             try:
                 page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=scale)
                 page.route(
                     "**/*",
                     lambda route: route.abort()
-                    if route.request.url.startswith(("http://", "https://"))
+                    if route.request.url.startswith(("http://", "https://", "file://"))
                     else route.continue_(),
                 )
                 page.set_content(html, wait_until="load", timeout=30000)
+                try:
+                    page.evaluate("() => (document.fonts && document.fonts.ready) ? document.fonts.ready.then(() => true) : true")
+                except Exception:
+                    pass
                 if dom_eval_js:
                     try:
                         ev = page.evaluate(dom_eval_js)
@@ -329,32 +339,6 @@ _UNI_SUB_MAP = str.maketrans("0123456789+-=()x", "₀₁₂₃₄₅₆₇₈₉
 _UNI_SUP_MAP = str.maketrans("0123456789+-−=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ")
 
 
-def _to_mpl_mathtext(text: str) -> str:
-    """Render scientific sub/superscripts via matplotlib native mathtext (zero missing Unicode glyphs in Arial/Liberation)."""
-    if not text or "$" in text:
-        return text
-    try:
-        from .svgout import _tokenize_sci_scripts
-        runs = _tokenize_sci_scripts(text)
-    except Exception:
-        return text
-    if all(sc == "" for _, sc in runs):
-        return "".join(seg for seg, _ in runs)
-    out_parts: list[str] = []
-    for seg, sc in runs:
-        if sc in ("sub", "sup") and seg:
-            safe = seg.replace("\u2212", "-")
-            if safe and re.match(r"^[A-Za-z0-9.+\-*(),/\s%δ]+$", safe):
-                mt_seg = safe.replace("%", r"\%").replace("δ", r"\delta ")
-                op = "_" if sc == "sub" else "^"
-                out_parts.append(f"$\\mathregular{{{op}{{{mt_seg}}}}}$")
-            else:
-                out_parts.append(seg)
-        else:
-            out_parts.append(seg)
-    return "".join(out_parts)
-
-
 def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
     """Flatten url(#grad-...) fills in memory only so MuPDF never renders SVG gradients jet-black."""
     grad_map: dict[str, str] = {}
@@ -413,63 +397,185 @@ def _flatten_svg_gradients_for_pymupdf(svg_text: str) -> str:
 
 
 def _merge_inline_tspans_for_pymupdf(svg_text: str) -> str:
-    """Merge inline sub/superscript <tspan>s into anchored line tspans for MuPDF."""
+    """Flatten inline sub/superscript <tspan dy> runs (flat or nested inside line <tspan x=...>) to Unicode for MuPDF."""
+    if "<tspan" not in svg_text.lower():
+        return svg_text
+
+    def _parse_fs_units(fs_s: str, ref_fs: float) -> float:
+        s = (fs_s or "").strip().lower()
+        if not s:
+            return ref_fs
+        if s.endswith("%"):
+            return (_svg_num(s[:-1], 100.0) / 100.0) * ref_fs
+        if s.endswith("em"):
+            return _svg_num(s[:-2], 1.0) * ref_fs
+        if s.endswith("pt"):
+            return _svg_num(s[:-2], ref_fs) * (4.0 / 3.0)
+        return _svg_num(s, ref_fs)
+
+    def _parse_dy_units(dy_s: str, ref_fs: float) -> float:
+        s = (dy_s or "").strip().lower()
+        if not s:
+            return 0.0
+        if s.endswith("em"):
+            return _svg_num(s[:-2], 0.0) * ref_fs
+        if s.endswith("%"):
+            return (_svg_num(s[:-1], 0.0) / 100.0) * ref_fs
+        if s.endswith("pt"):
+            return _svg_num(s[:-2], 0.0) * (4.0 / 3.0)
+        return _svg_num(s, 0.0)
+
+    def _fmt_xml_attr(k: str, v: str) -> str:
+        if k.startswith("{"):
+            ns, local = k[1:].split("}", 1)
+            if ns == "http://www.w3.org/XML/1998/namespace":
+                k_out = f"xml:{local}"
+            elif ns == "http://www.w3.org/1999/xlink":
+                k_out = f"xlink:{local}"
+            else:
+                # Drop editor-only namespaced attributes (sodipodi/inkscape) in temporary MuPDF buffer
+                return ""
+        else:
+            k_out = k
+        return f' {k_out}="{_xml_esc(v, {chr(34): "&quot;"})}"'
+
+    # Collect root <svg> xmlns declarations so editor-prefixed attributes (sodipodi:role, xlink:href) parse cleanly
+    _ns_decls = {
+        "xmlns": "http://www.w3.org/2000/svg",
+        "xmlns:xlink": "http://www.w3.org/1999/xlink",
+        "xmlns:sodipodi": "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd",
+        "xmlns:inkscape": "http://www.inkscape.org/namespaces/inkscape",
+    }
+    m_svg_open = re.search(r"<svg\b([^>]*)>", svg_text, flags=re.S | re.I)
+    if m_svg_open:
+        for nm, nv in re.findall(r"""(xmlns(?::[A-Za-z0-9_-]+)?)\s*=\s*["']([^"']+)["']""", m_svg_open.group(1)):
+            _ns_decls[nm] = nv
+    _wrap_ns_attrs = "".join(f' {k}="{_xml_esc(v, {chr(34): "&quot;"})}"' for k, v in _ns_decls.items())
+
+    def _convert_inline_children(el: ET.Element, parent_fs: float) -> Optional[str]:
+        """If el has inline (non-anchored) sub/sup <tspan> children, return flattened XML body string; else None."""
+        kids = list(el)
+        if not kids:
+            return None
+        has_script_inline = False
+        probe_dy = 0.0
+        for ch in kids:
+            if not ch.tag.lower().endswith("tspan"):
+                continue
+            if "x" in ch.attrib or "y" in ch.attrib:
+                return None
+            dy_v = _parse_dy_units(ch.attrib.get("dy") or "", parent_fs)
+            if abs(dy_v) >= parent_fs * 0.65:
+                # Multi-line tspan (e.g. dy="1.2em"): never flatten lines together!
+                return None
+            probe_dy += dy_v
+            fs_s = (ch.attrib.get("font-size") or "").strip()
+            ts_fs = _parse_fs_units(fs_s, parent_fs) if fs_s else parent_fs
+            bshift = (ch.attrib.get("baseline-shift") or "").strip().lower()
+            if (ts_fs < parent_fs * 0.92 and abs(probe_dy) > 0.35) or bshift in ("sub", "super"):
+                has_script_inline = True
+        if not has_script_inline:
+            return None
+
+        buf: list[str] = []
+        if el.text:
+            buf.append(el.text.replace("\u200b", ""))
+        cum_dy = 0.0
+        for ch in kids:
+            if not ch.tag.lower().endswith("tspan"):
+                continue
+            ct = "".join(ch.itertext()).replace("\u200b", "")
+            dy_v = _parse_dy_units(ch.attrib.get("dy") or "", parent_fs)
+            cum_dy += dy_v
+            fs_s = (ch.attrib.get("font-size") or "").strip()
+            ts_fs = _parse_fs_units(fs_s, parent_fs) if fs_s else parent_fs
+            bshift = (ch.attrib.get("baseline-shift") or "").strip().lower()
+            is_small = ts_fs < parent_fs * 0.92
+            if (is_small and cum_dy > 0.35) or bshift == "sub":
+                if ct and all(c in "0123456789+-=()x" for c in ct):
+                    buf.append(ct.translate(_UNI_SUB_MAP))
+                elif len(ct) >= 3 and ct[0].isupper():
+                    buf.append("_" + ct)
+                else:
+                    buf.append(ct)
+            elif (is_small and cum_dy < -0.35) or bshift == "super":
+                if ct and all(c in "0123456789+-−=()n*" for c in ct):
+                    buf.append(ct.translate(_UNI_SUP_MAP))
+                elif len(ct) >= 2 and all(c.isascii() for c in ct) and any(c.isalpha() for c in ct):
+                    buf.append("^" + ct)
+                else:
+                    buf.append(ct)
+            else:
+                buf.append(ct)
+            if ch.tail:
+                buf.append(ch.tail.replace("\u200b", ""))
+        return _xml_esc("".join(buf))
+
+    def _ser_el(node: ET.Element) -> str:
+        tname = node.tag.rsplit("}", 1)[-1] if "}" in node.tag else node.tag
+        attrs_s = "".join(_fmt_xml_attr(k, v) for k, v in node.attrib.items())
+        inner = [_xml_esc(node.text)] if node.text else []
+        for sub in list(node):
+            inner.append(_ser_el(sub))
+            if sub.tail:
+                inner.append(_xml_esc(sub.tail))
+        return f"<{tname}{attrs_s}>{''.join(inner)}</{tname}>"
+
     def _fix_text_el(m: re.Match[str]) -> str:
+        raw_t = m.group(0)
         open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
         if "<tspan" not in body.lower():
-            return m.group(0)
-        m_pfs = re.search(r'\bfont-size=["\']([0-9.]+)', open_tag)
+            return raw_t
+        m_pfs = re.search(r'font-size\s*(?:=\s*["\']|:\s*)([0-9.]+)', open_tag, flags=re.I)
         parent_fs = float(m_pfs.group(1)) if m_pfs else 8.0
-        tspans = list(re.finditer(r"<tspan\b([^>]*)>(.*?)</tspan>", body, flags=re.S | re.I))
-        if len(tspans) <= 1:
-            return m.group(0)
-        outside = re.sub(r"<tspan\b[^>]*>.*?</tspan>", "", body, flags=re.S | re.I)
-        if outside.strip():
-            return m.group(0)
-        if all(re.search(r"\b[xy]\s*=", ts.group(1)) for ts in tspans):
-            return m.group(0)
-        for ts in tspans[1:]:
-            if not re.search(r"\b[xy]\s*=", ts.group(1)):
-                m_dy_chk = re.search(r'\bdy=["\']([-0-9.]+)', ts.group(1))
-                if m_dy_chk and abs(float(m_dy_chk.group(1))) >= parent_fs * 0.65:
-                    return m.group(0)
-
-        lines_out: list[tuple[str, list[str]]] = []
-        cur_line_fs = parent_fs
-        for ts in tspans:
-            attrs, content = ts.group(1), ts.group(2)
-            has_xy = bool(re.search(r"\b[xy]\s*=", attrs))
-            m_fs = re.search(r'\bfont-size=["\']([0-9.]+)', attrs)
-            ts_fs = float(m_fs.group(1)) if m_fs else None
-            m_dy = re.search(r'\bdy=["\']([-0-9.]+)', attrs)
-            dy_val = float(m_dy.group(1)) if m_dy else 0.0
-            if has_xy or not lines_out:
-                cur_line_fs = ts_fs if ts_fs is not None else parent_fs
-                lines_out.append((attrs, [content]))
-            else:
-                is_small = (ts_fs is not None) and (ts_fs < cur_line_fs * 0.92)
-                if is_small and dy_val > 0.35:
-                    if content and all(ch in "0123456789+-=()x" for ch in content):
-                        conv = content.translate(_UNI_SUB_MAP)
-                    elif len(content) >= 3 and content[0].isupper():
-                        conv = "_" + content
-                    else:
-                        conv = content
-                elif is_small and dy_val < -0.35:
-                    if content and all(ch in "0123456789+-−=()n*" for ch in content):
-                        conv = content.translate(_UNI_SUP_MAP)
-                    elif len(content) >= 2 and all(ch.isascii() for ch in content) and any(ch.isalpha() for ch in content):
-                        conv = "^" + content
-                    else:
-                        conv = content
+        try:
+            wrap = ET.fromstring(f"<svg{_wrap_ns_attrs}>{raw_t}</svg>")
+            t_el = wrap[0]
+        except Exception:
+            return raw_t
+        # Case 1: direct inline sub/sup <tspan> children inside <text>
+        direct_flat = _convert_inline_children(t_el, parent_fs)
+        if direct_flat is not None:
+            return open_tag + direct_flat + close_tag
+        # Case 2: line <tspan x=...> children whose own children are inline sub/sup <tspan>s
+        changed = False
+        rebuilt_lines: list[str] = []
+        if t_el.text:
+            rebuilt_lines.append(_xml_esc(t_el.text))
+        for ch in list(t_el):
+            if ch.tag.lower().endswith("tspan"):
+                lfs = _parse_fs_units(ch.attrib.get("font-size") or "", parent_fs)
+                inner_flat = _convert_inline_children(ch, lfs)
+                if inner_flat is not None:
+                    changed = True
+                    attrs_s = "".join(_fmt_xml_attr(k, v) for k, v in ch.attrib.items())
+                    rebuilt_lines.append(f"<tspan{attrs_s}>{inner_flat}</tspan>")
                 else:
-                    conv = content
-                lines_out[-1][1].append(conv)
-
-        rebuilt = "".join(f"<tspan{a}>{''.join(parts)}</tspan>" for a, parts in lines_out)
-        return open_tag + rebuilt + close_tag
+                    rebuilt_lines.append(_ser_el(ch))
+            if ch.tail:
+                rebuilt_lines.append(_xml_esc(ch.tail))
+        if changed:
+            return open_tag + "".join(rebuilt_lines) + close_tag
+        return raw_t
 
     return re.sub(r"(<text\b[^>]*>)(.*?)(</text>)", _fix_text_el, svg_text, flags=re.S | re.I)
+
+
+def _normalize_fonts_for_pymupdf(svg_text: str) -> str:
+    """Normalize numeric bold weights and quoted font-family lists inside style attrs so MuPDF keeps bold sans-serif."""
+    def _fix_st(m: re.Match[str]) -> str:
+        q, body = m.group(1), m.group(2)
+        b2 = re.sub(r"\bfont-weight\s*:\s*[6789]00\b", "font-weight: bold", body, flags=re.I)
+        b2 = re.sub(
+            r"(font-family\s*:\s*)((?:&apos;|&quot;|[^;])+)",
+            lambda fm: fm.group(1) + fm.group(2).replace("'", "").replace("&apos;", "").replace("&quot;", ""),
+            b2,
+            flags=re.I,
+        )
+        return f"style={q}{b2}{q}"
+    out = re.sub(r"""(?<![\w:-])style\s*=\s*(["'])(.*?)\1""", _fix_st, svg_text, flags=re.S | re.I)
+    out = re.sub(r"""font-weight\s*=\s*(["'])[6789]00\1""", r'font-weight="bold"', out, flags=re.I)
+    return out
 
 
 def _dash_polyline_to_path_d(pts: list[tuple[float, float]], pattern: list[float]) -> str:
@@ -572,11 +678,12 @@ def _expand_dasharray_for_pymupdf(svg_text: str) -> str:
             pts = [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
             drop = ("points",)
         elif kind == "rect":
-            has_fill_none = bool(
-                re.search(r'(?<![\w-])fill\s*=\s*["\']none["\']', tag, flags=re.I)
-                or re.search(r'(?<![\w-])fill\s*:\s*none\b', tag, flags=re.I)
+            has_stroke_none = bool(
+                re.search(r'(?<![\w-])stroke\s*=\s*["\']none["\']', tag, flags=re.I)
+                or re.search(r'(?<![\w-])stroke\s*:\s*none\b', tag, flags=re.I)
+                or not re.search(r'(?<![\w-])stroke\s*(?:=|:)', tag, flags=re.I)
             )
-            if not has_fill_none:
+            if has_stroke_none:
                 return tag
             rx = _attr_f(tag, "rx", 0.0)
             ry = _attr_f(tag, "ry", rx)
@@ -585,6 +692,34 @@ def _expand_dasharray_for_pymupdf(svg_text: str) -> str:
                 _attr_f(tag, "width"), _attr_f(tag, "height"),
                 rx, ry,
             )
+            has_fill_none = bool(
+                re.search(r'(?<![\w-])fill\s*=\s*["\']none["\']', tag, flags=re.I)
+                or re.search(r'(?<![\w-])fill\s*:\s*none\b', tag, flags=re.I)
+            )
+            if not has_fill_none:
+                d_str_r = _dash_polyline_to_path_d(pts, pat)
+                if not d_str_r:
+                    return tag
+                # Split filled dashed <rect> into fill-only <rect stroke="none"/> + dashed border <path fill="none"/>
+                open_body_r = re.sub(r"</rect>\s*$", "", tag, flags=re.I).rstrip()
+                open_body_r = open_body_r[:-2] if open_body_r.endswith("/>") else open_body_r[:-1]
+                fill_attrs = open_body_r[5:]
+                fill_attrs = re.sub(r'\s*(?<![\w-])stroke(?:-[a-z-]+)?\s*=\s*["\'][^"\']*["\']', "", fill_attrs, flags=re.I)
+                fill_attrs = re.sub(
+                    r'(style\s*=\s*["\'])([^"\']*)(["\'])',
+                    lambda sm: sm.group(1) + re.sub(r'(?<![\w-])stroke(?:-[a-z-]+)?\s*:\s*[^;"\']+;?', "", sm.group(2), flags=re.I) + sm.group(3),
+                    fill_attrs,
+                    flags=re.I,
+                )
+                fill_rect = f'<rect{fill_attrs} stroke="none"/>'
+                dash_inner = _clean_dash_attrs(open_body_r[5:], ("x", "y", "width", "height", "rx", "ry", "fill", "fill-opacity", "id"))
+                dash_inner = re.sub(
+                    r'(style\s*=\s*["\'])([^"\']*)(["\'])',
+                    lambda sm: sm.group(1) + re.sub(r'(?<![\w-])fill(?:-opacity)?\s*:\s*[^;"\']+;?', "", sm.group(2), flags=re.I) + sm.group(3),
+                    dash_inner,
+                    flags=re.I,
+                )
+                return f'{fill_rect}\n<path d="{d_str_r}"{dash_inner} fill="none"/>'
             drop = ("x", "y", "width", "height", "rx", "ry")
         elif kind == "path":
             md = re.search(r'\bd\s*=\s*["\']([^"\']+)["\']', tag)
@@ -1068,7 +1203,7 @@ def _export_pymupdf(svg_path: Path, png_path: Optional[Path], pdf_path: Optional
         ver_str = str(getattr(fitz, "VersionBind", getattr(fitz, "__doc__", "fitz"))).splitlines()[0][:32]
         raw_svg = svg_path.read_text(encoding="utf-8-sig", errors="replace")
         flat_svg = _flatten_svg_gradients_for_pymupdf(_inline_css_for_pymupdf(_normalize_legacy_svg_css_for_render(raw_svg)))
-        flat_svg = _expand_dasharray_for_pymupdf(_close_polygons_for_pymupdf(_expand_markers_for_pymupdf(_merge_inline_tspans_for_pymupdf(flat_svg))))
+        flat_svg = _normalize_fonts_for_pymupdf(_expand_dasharray_for_pymupdf(_close_polygons_for_pymupdf(_expand_markers_for_pymupdf(_merge_inline_tspans_for_pymupdf(flat_svg)))))
         doc = fitz.open(stream=flat_svg.encode("utf-8"), filetype="svg")
         page = doc[0]; zoom = max(64, int(round((w_mm / MM_PER_INCH) * dpi))) / max(1.0, page.rect.width)
         png_ok = pdf_ok = False
@@ -1118,402 +1253,523 @@ def _select_mpl_font_stack(primary: str, has_cjk: bool) -> list[str]:
     return cjk_found + [f for f in latin_base if f not in cjk_found]
 
 
-def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int, bound_panels: Optional[list[Any]] = None, w_mm: Optional[float] = None, h_mm: Optional[float] = None) -> tuple[dict[str, bool], str, str]:
+def _parse_svg_color_safe(col: str, default: Optional[str] = None) -> Optional[str]:
+    c = (col or "").strip()
+    if not c or c.lower() in ("none", "transparent") or c.lower().startswith("url("):
+        return default
+    return c
+
+
+def _svg_num(val: Optional[str], dflt: float = 0.0) -> float:
+    if not val:
+        return dflt
+    m = re.match(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)", str(val))
+    return float(m.group(1)) if m else dflt
+
+
+def _svg_viewbox(root: ET.Element) -> tuple[float, float, float, float]:
+    vb = [float(x) for x in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)", root.attrib.get("viewBox", ""))]
+    if len(vb) == 4 and vb[2] > 0 and vb[3] > 0:
+        return vb[0], vb[1], vb[2], vb[3]
+    return 0.0, 0.0, max(100.0, _svg_num(root.attrib.get("width"), 510.0)), max(80.0, _svg_num(root.attrib.get("height"), 320.0))
+
+
+def _export_matplotlib(
+    svg_path: Path,
+    targets: dict[str, Path],
+    dpi: int,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+) -> tuple[dict[str, bool], str, str]:
+    """Generic SVG-to-Matplotlib vector/raster fallback renderer (zero layout.py coupling, CJK-safe)."""
     results = {k: False for k in targets}
     try:
         import logging, matplotlib  # type: ignore
-        matplotlib.use("Agg"); logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+
+        matplotlib.use("Agg", force=True)
+        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
         import matplotlib.pyplot as plt  # type: ignore
         from matplotlib.colors import to_rgba  # type: ignore
-        from matplotlib.patches import Circle, Ellipse, FancyBboxPatch, Polygon, Rectangle  # type: ignore
-        from .svgout import _PTM_BADGE_STYLES
-        from .layout import measure_text_pt
-        ver = getattr(matplotlib, "__version__", "unknown")
-        plt.rcParams.update({"pdf.fonttype": 42, "ps.fonttype": 42, "font.family": "sans-serif", "axes.unicode_minus": False})
-        cjk_chunks = list(layout.title_lines or []) + list(layout.caption_lines or []) + [n.spec.label for n in layout.nodes] + [g.spec.label for g in layout.groups] + [e.label_text for e in layout.edges] + [li.label for li in (layout.legend_items or [])]
-        if bound_panels:
-            for bp in bound_panels:
-                cjk_chunks.append(bp.panel.title or "")
-                cjk_chunks.extend(str(c) for c in (bp.table.columns or []))
-                for rw in (bp.table.rows or [])[:20]:
-                    cjk_chunks.extend(str(v) for v in rw.values())
-        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", " ".join(cjk_chunks)))
-        plt.rcParams["font.sans-serif"] = _select_mpl_font_stack(layout.font_family or "Arial", has_cjk=has_cjk)
-        plt.rcParams["mathtext.default"] = "regular"
+        from matplotlib.patches import Circle, Ellipse, FancyBboxPatch, PathPatch, Polygon, Rectangle  # type: ignore
+        from matplotlib.path import Path as MplPath  # type: ignore
+        from .svgin import _DEFS_CONTAINERS, _ltag, _parse_path_points, _parse_polyline_points, _resolve_el_style, extract_svg_element_text
 
-        eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
-        eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
-        fs = eff_w_mm / max(1.0, layout.width_mm)
-        w_in = eff_w_mm / MM_PER_INCH
-        h_in = eff_h_mm / MM_PER_INCH
-        fig = plt.figure(figsize=(w_in, h_in), dpi=dpi)
+        ver = getattr(matplotlib, "__version__", "unknown")
+        # Inline CSS, flatten SVG gradients, and expand external <marker> arrowheads in-memory for faithful Matplotlib fallback
+        raw_svg_s = svg_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw_svg_s = _flatten_svg_gradients_for_pymupdf(_inline_css_for_pymupdf(_normalize_legacy_svg_css_for_render(raw_svg_s)))
+            raw_svg_s = _expand_markers_for_pymupdf(raw_svg_s)
+        except Exception:
+            pass
+        root = ET.fromstring(raw_svg_s)
+        vx, vy, vw, vh = _svg_viewbox(root)
+        css = parse_svg_css_classes(root)
+        pm = {c: pr for pr in root.iter() for c in pr}
+        defs_by_id = {el.attrib["id"]: el for el in root.iter() if el.attrib.get("id")}
+        all_txt = " ".join(extract_svg_element_text(el) for el in root.iter() if _ltag(el.tag) == "text")
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", all_txt))
+        plt.rcParams.update({
+            "pdf.fonttype": 42, "ps.fonttype": 42, "font.family": "sans-serif",
+            "axes.unicode_minus": False, "mathtext.default": "regular",
+            "font.sans-serif": _select_mpl_font_stack("Arial", has_cjk=has_cjk),
+        })
+
+        nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
+        ew = float(w_mm) if (w_mm is not None and w_mm > 10.0) else nat_w
+        eh = float(h_mm) if (h_mm is not None and h_mm > 10.0) else nat_h
+        fig = plt.figure(figsize=(ew / MM_PER_INCH, eh / MM_PER_INCH), dpi=dpi)
         ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
-        ax.set_xlim(0.0, layout.width_pt)
-        ax.set_ylim(layout.height_pt, 0.0)  # Top-down SVG coordinate system
+        ax.set_xlim(vx, vx + vw)
+        ax.set_ylim(vy + vh, vy)
         ax.axis("off")
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
+        pt_scale = (ew * PT_PER_MM) / max(1.0, vw)
 
-        def _tx(x: float, y: float, s: str, sz: float, col: str = "#1E293B", ha: str = "center", va: str = "center", b: bool = False, z: float = 6, msz: float = 4.6, **kw: Any) -> None:
-            ax.text(x, y, s, fontsize=max(msz, sz * fs), fontweight="bold" if b else "normal", color=col, ha=ha, va=va, zorder=z, **kw)
-        def _ln(xs: list[float], ys: list[float], col: str = "#334155", lw: float = 0.8, z: float = 5, ls: str = "-") -> None:
-            ax.plot(xs, ys, color=col, linewidth=lw * fs, linestyle=ls, zorder=z)
-        def _fb(x: float, y: float, w: float, h: float, rd: float, fc: str, ec: str = "none", lw: float = 0.0, z: float = 1, al: float = 1.0, ls: str = "-") -> None:
-            ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rd:.1f}", facecolor=fc, alpha=al, edgecolor=ec, linewidth=lw * fs, linestyle=ls, zorder=z))
+        def _is_hidden(el: ET.Element) -> bool:
+            cur: Optional[ET.Element] = el
+            while cur is not None:
+                if _ltag(cur.tag) in _DEFS_CONTAINERS:
+                    return True
+                st = _resolve_el_style(cur, css)
+                if st.get("display", "").lower() == "none" or st.get("visibility", "").lower() == "hidden" or _svg_num(st.get("opacity"), 1.0) <= 0.01:
+                    return True
+                cur = pm.get(cur)
+            return False
 
-        def _rpxy(pts: list[tuple[float, float]], rad: float = 6.0) -> tuple[list[float], list[float]]:
-            if len(pts) < 3: return [p[0] for p in pts], [p[1] for p in pts]
-            ox, oy = [pts[0][0]], [pts[0][1]]
-            for i in range(1, len(pts) - 1):
-                p0, p1, p2 = pts[i-1], pts[i], pts[i+1]
-                d1, d2 = math.hypot(p1[0]-p0[0], p1[1]-p0[1]), math.hypot(p2[0]-p1[0], p2[1]-p1[1])
-                rr = min(rad, d1*0.42, d2*0.42)
-                if rr < 0.8 or d1 < 1e-3 or d2 < 1e-3: ox.append(p1[0]); oy.append(p1[1]); continue
-                q1x, q1y, q2x, q2y = p1[0]-(p1[0]-p0[0])/d1*rr, p1[1]-(p1[1]-p0[1])/d1*rr, p1[0]+(p2[0]-p1[0])/d2*rr, p1[1]+(p2[1]-p1[1])/d2*rr
-                for k in range(7):
-                    t = k / 6.0; u = 1.0 - t
-                    ox.append(u*u*q1x + 2*u*t*p1[0] + t*t*q2x); oy.append(u*u*q1y + 2*u*t*p1[1] + t*t*q2y)
-            return ox + [pts[-1][0]], oy + [pts[-1][1]]
+        def _eff_style(el: ET.Element) -> dict[str, str]:
+            chain: list[ET.Element] = []
+            cur: Optional[ET.Element] = el
+            while cur is not None:
+                chain.append(cur)
+                cur = pm.get(cur)
+            merged: dict[str, str] = {}
+            for nd in reversed(chain):
+                for k, v in _resolve_el_style(nd, css).items():
+                    if k != "opacity" or nd is el:
+                        merged[k] = v
+            return merged
 
-        if layout.schematic_letter:
-            sr = layout.schematic_rect; _fb(sr.x, sr.y, sr.w, sr.h, 4.0, "#FFFFFF", z=0)
-        for g in layout.groups:
-            r, hr, gs = g.rect, g.header_rect, (getattr(g, "style", "") or "").strip().lower()
-            is_b = gs in ("bilayer", "membrane")
-            rad, hrad = (10.0, 5.0) if gs == "nucleus" else ((5.0, 3.5) if gs == "slab" else (7.0, 4.0))
-            fl, al, hbg, htc = ("#FCFBF7", 0.45, "#F3ECE0", "#5C4930") if is_b else (g.fill, 0.68 if gs == "slab" else 0.72, g.header_bg, g.header_text)
-            bs, blw, bls = ("#B59E82", 0.75, "--") if is_b else ((g.stroke, 1.0, "--") if gs == "nucleus" else ((g.stroke, 1.05, "-") if gs == "slab" else (g.stroke, 1.0, "--" if g.spec.gtype == "compartment" else "-")))
-            _fb(r.x, r.y, r.w, r.h, rad, fl, z=1, al=al)
-            if gs == "nucleus":
-                _fb(hr.x+4.2, hr.y+4.2, max(1.0, hr.w-8.4), max(1.0, hr.h-4.2), hrad, hbg, z=2)
-                _fb(r.x+3.0, r.y+3.0, max(2.0, r.w-6.0), max(2.0, r.h-6.0), 7.5, "none", g.stroke, 0.72, 2.6, al=0.70, ls="--")
-            else:
-                _fb(hr.x+0.6, hr.y+0.6, max(1.0, hr.w-1.2), max(1.0, hr.h-0.6), hrad, hbg, z=2)
-            if is_b:
-                bcy = g.bilayer_cy if g.bilayer_cy is not None else (hr.y2 + (r.y2 - hr.y2) * 0.5)
-                m_obs = [n.rect for n in layout.nodes if n.spec.group == g.spec.id and n.rect.y - 3.0 <= bcy + 8.5 and n.rect.y2 + 3.0 >= bcy - 8.5]
-                _fb(r.x+2.5, bcy-6.5, max(4.0, r.w-5.0), 13.0, 3.0, "#EFE6D5", z=1.4, al=0.72); _ln([r.x+4.0, r.x2-4.0], [bcy, bcy], "#A68B6B", 0.6, 1.5, "--")
-                lx = r.x + 6.0
-                while lx <= r.x2 - 6.0:
-                    if not any(nr.x - 3.5 <= lx <= nr.x2 + 3.5 for nr in m_obs):
-                        for sg in (-1.0, 1.0):
-                            _ln([lx-0.8, lx-1.3, lx-0.7], [bcy+sg*4.8, bcy+sg*2.6, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
-                            _ln([lx+0.8, lx+1.3, lx+0.7], [bcy+sg*4.8, bcy+sg*2.6, bcy+sg*0.8], "#9C8468", 0.6, 1.5)
-                            ax.add_patch(Circle((lx, bcy+sg*6.8), radius=1.95, facecolor="#E6D6BC", edgecolor="#8C7355", linewidth=0.6*fs, zorder=1.6))
-                    lx += 6.2
-            elif gs == "slab":
-                sy = r.y2 - 9.5
-                _fb(r.x+0.6, sy, max(1.0, r.w-1.2), 8.9, 3.5, g.header_bg, z=1.7); _ln([r.x+0.6, r.x2-0.6], [sy, sy], g.stroke, 0.85, 1.8)
-                sx = r.x + 7.0
-                while sx <= r.x2 - 7.0:
-                    ax.add_patch(Circle((sx, sy+3.0), radius=1.25, facecolor=g.stroke, edgecolor="none", alpha=0.45, zorder=1.9))
-                    if sx + 4.0 <= r.x2 - 7.0:
-                        ax.add_patch(Circle((sx+4.0, sy+6.5), radius=1.25, facecolor=g.stroke, edgecolor="none", alpha=0.28, zorder=1.9))
-                    sx += 8.0
-            _fb(r.x, r.y, r.w, r.h, rad, "none", bs, blw, 3, ls=bls)
-            ha = {"start": "left", "end": "right", "middle": "center"}.get(g.header_align, "left")
-            _tx(hr.x+8.5 if ha=="left" else (hr.x2-8.5 if ha=="right" else hr.cx), hr.cy + (1.0 if gs == "nucleus" else 0.0), _to_mpl_mathtext("\n".join(g.label_lines)), g.font_size*0.94, htc, ha, "center", True, 4, 5.0)
-        for n in layout.nodes:
-            r, sh = n.rect, (getattr(n, "shape", "rect") or "rect").lower()
-            if sh == "ellipse": ax.add_patch(Ellipse((r.cx, r.cy), r.w, r.h, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
-            elif sh == "diamond": ax.add_patch(Polygon([(r.cx, r.y), (r.x2, r.cy), (r.cx, r.y2), (r.x, r.cy)], closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
-            elif sh == "hexagon":
-                ch = min(9.0, r.w*0.16, r.h*0.46)
-                ax.add_patch(Polygon([(r.x+ch, r.y), (r.x2-ch, r.y), (r.x2, r.cy), (r.x2-ch, r.y2), (r.x+ch, r.y2), (r.x, r.cy)], closed=True, facecolor=n.fill, edgecolor=n.stroke, linewidth=1.05*fs, zorder=4))
-            else: _fb(r.x, r.y, r.w, r.h, min(r.h*0.5, r.w*0.45) if sh == "pill" else min(n.rx, r.h*0.45), n.fill, n.stroke, 1.05, 4)
-            ab = n.show_accent_bar and sh == "rect"
-            if ab: ax.add_patch(FancyBboxPatch((r.x+0.8, r.y+2.6), 2.8, max(2.0, r.h-5.2), boxstyle="round,pad=0,rounding_size=1.2", facecolor=n.accent, edgecolor="none", zorder=4.5))
-            nls = n.lines or [n.spec.label]; ys0 = r.y + (r.h - len(nls)*n.line_height)*0.5 + n.line_height*0.5
-            cxt, aw, tlc = r.cx + (1.4 if ab else 0.0), max(16.0, r.w*(0.68 if sh == "diamond" else 1.0) - (10.0 if ab else 8.0)), getattr(n, "title_line_count", 1)
-            for li, ln in enumerate(nls):
-                isf = li < tlc; bsz = n.font_size if isf else n.detail_font_size; ew = measure_text_pt(ln, bsz, bold=isf) * 1.14
-                _tx(cxt, ys0 + li*n.line_height, _to_mpl_mathtext(ln), bsz*0.94*(min(1.0, aw/ew) if ew > aw else 1.0), n.text_color if isf else "#374151", b=isf, z=5)
-            if (pr_ := (getattr(n, "ptm", "") or "").strip()):
-                from .svgout import _ptm_rim_y
-                bh = 9.4; bxr = (r.cx+r.w*0.30) if sh == "diamond" else (r.x2-(6.0 if sh in ("ellipse", "pill", "hexagon") else 2.5))
-                tgs = [t.strip() for t in re.split(r"[,;|]+", pr_) if t.strip()][:4]
-                raw_w = [max(10.5, len(tg)*3.8+5.2) for tg in tgs]
-                tot_raw = sum(raw_w) + 2.5 * max(0, len(tgs) - 1)
-                sc_p = min(1.0, max(12.0, bxr - (r.x + 2.0)) / max(1.0, tot_raw))
-                bx = bxr - tot_raw * sc_p
-                for tg, rw_ in zip(tgs, raw_w):
-                    bf, bs, bt = _PTM_BADGE_STYLES.get(tg.lower(), ("#F1F5F9", "#475569", "#1E293B")); bw = rw_*sc_p
-                    byt = _ptm_rim_y(r, sh, bx + bw * 0.5, bh)
-                    _fb(bx, byt, bw, bh, bh*0.5, bf, bs, 0.65, 5.5); _tx(bx+bw*0.5, byt+bh*0.5, tg, max(4.4, 5.4*sc_p), bt, b=True, z=5.8, msz=4.0); bx += bw + 2.5*sc_p
-        for e in layout.edges:
-            if len(e.points) < 2: continue
-            pts_e = list(e.points)
-            x1, y1 = pts_e[-2]; x2, y2 = pts_e[-1]; seg = math.hypot(x2 - x1, y2 - y1) or 1.0
-            ux, uy = (x2 - x1) / seg, (y2 - y1) / seg; px, py = -uy, ux
-            if e.spec.op == "..>" and seg > 6.5: pts_e[-1] = (x2 - ux * 6.5, y2 - uy * 6.5)
-            xs, ys = _rpxy(pts_e, 6.0)
-            _ln(xs, ys, e.stroke, e.stroke_width, 6, "--" if e.dash else "-")
-            if e.spec.op in ("->", "=>", "..>", "<->"):
-                bx, by = x2 - ux * 7.0, y2 - uy * 7.0
-                ax.add_patch(Polygon([(x2, y2), (bx + px * 3.2, by + py * 3.2), (bx - px * 3.2, by - py * 3.2)], closed=True, facecolor="#FFFFFF" if e.spec.op == "..>" else e.stroke, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
-                if e.spec.op == "<->":
-                    sx0, sy0 = e.points[0]; sx1, sy1 = e.points[1]; sg = math.hypot(sx0 - sx1, sy0 - sy1) or 1.0
-                    sux, suy = (sx0 - sx1) / sg, (sy0 - sy1) / sg; spx, spy = -suy, sux; sbx, sby = sx0 - sux * 7.0, sy0 - suy * 7.0
-                    ax.add_patch(Polygon([(sx0, sy0), (sbx + spx * 3.2, sby + spy * 3.2), (sbx - spx * 3.2, sby - spy * 3.2)], closed=True, facecolor=e.stroke, edgecolor=e.stroke, linewidth=1.1 * fs, zorder=7))
-            elif e.spec.op == "-|":
-                bx, by = x2 - ux * 1.4, y2 - uy * 1.4; _ln([bx + px * 4.6, bx - px * 4.6], [by + py * 4.6, by - py * 4.6], e.stroke, max(1.8, e.stroke_width * 1.3), 7)
-            elif e.spec.op == "--":
-                s0x, s0y = e.points[0]; s1x, s1y = e.points[1]; s0l = math.hypot(s1x - s0x, s1y - s0y) or 1.0
-                ax.add_patch(Circle((s0x + (s1x - s0x) / s0l * 2.0, s0y + (s1y - s0y) / s0l * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
-                ax.add_patch(Circle((x2 - ux * 2.0, y2 - uy * 2.0), radius=2.0, facecolor=e.stroke, edgecolor="none", zorder=7))
-            if e.label_rect and e.label_text:
-                lr = e.label_rect; _fb(lr.x, lr.y, lr.w, lr.h, 2.0, "#FFFFFF", "none", 0.0, 8, 0.92)
-                _tx(lr.cx, lr.cy, _to_mpl_mathtext("\n".join(e.label_lines)), e.label_font_size * 0.90, "#1F2937", z=9, msz=4.8)
+        def _ls(dash_s: str) -> Any:
+            ds = (dash_s or "").strip()
+            if not ds or ds.lower() == "none":
+                return "-"
+            nums = [float(x) for x in re.findall(r"[0-9.]+", ds)]
+            return (0, tuple(max(1.0, n) for n in nums[:4])) if len(nums) >= 2 else "--"
 
-        if bound_panels:
-            from .data import _clip_line_to_box, _format_bar_val, _format_sci_label, _format_tick_val, _nice_axis_bounds, _parse_float, _quantile, _resolve_col_selector, _series_bar_dp
-            _MK = ("o", "s", "D", "^")
-            def _xtk(cx: float, y1v: float, lbl: str, rot: bool) -> None:
-                _ln([cx, cx], [y1v, y1v + 3.0])
-                if rot: _tx(cx + 1.5, y1v + 5.0, _to_mpl_mathtext(lbl), 5.5, "#1E293B", "right", "top", b=True, rotation=28, rotation_mode="anchor")
-                else: _tx(cx, y1v + 5.5, _to_mpl_mathtext(lbl), 6.2, "#1E293B", "center", "top", b=True)
-            def _eb(cp: float, p1: float, p2: float, col: str, cap: float, hz: bool = False) -> None:
-                if hz: _ln([p1, p2], [cp, cp], col, 0.9, 6); _ln([p1, p1], [cp - cap, cp + cap], col, 0.9, 6); _ln([p2, p2], [cp - cap, cp + cap], col, 0.9, 6)
-                else: _ln([cp, cp], [p1, p2], col, 0.9, 6); _ln([cp - cap, cp + cap], [p1, p1], col, 0.9, 6); _ln([cp - cap, cp + cap], [p2, p2], col, 0.9, 6)
-            def _mtks(v0: float, v1: float, fp: float, fn: Any, horiz: bool) -> None:
-                for d in range(int(round(math.log10(max(v0, 1e-12)))), int(round(math.log10(max(v1, 1e-11))))):
-                    for m in range(2, 10):
-                        mv = m * (10.0 ** d)
-                        if v0 < mv < v1:
-                            p = fn(mv)
-                            if horiz: _ln([p, p], [fp, fp + 1.6], "#64748B", 0.45, 5)
-                            else: _ln([fp - 1.6, fp], [p, p], "#64748B", 0.45, 5)
-            for bp in bound_panels:
-                pr, pspec = bp.panel.rect, bp.panel.spec; ck = (pspec.chart or "bar").lower()
-                ax.add_patch(FancyBboxPatch((pr.x, pr.y), pr.w, pr.h, boxstyle="round,pad=0,rounding_size=4", facecolor="#FFFFFF", edgecolor="none", linewidth=0.0, zorder=3))
-                xc = _resolve_col_selector(pspec.x or bp.data_spec.key or (bp.table.columns[0] if bp.table.columns else ""), bp.table)
-                ys = pspec.y or bp.data_spec.value or (bp.table.columns[1] if len(bp.table.columns) > 1 else "")
-                ycs = [_resolve_col_selector(c.strip(), bp.table) for c in ys.split(",") if c.strip()]
-                es = pspec.err or bp.data_spec.err or ""; ecs = [_resolve_col_selector(c.strip(), bp.table) for c in es.split(",") if c.strip()] if es else []
-                cbr = (getattr(pspec, "color_by", "") or pspec.extra.get("color_by") or "").strip(); cbc = _resolve_col_selector(cbr, bp.table) if cbr else ""
-                eyl = (getattr(pspec, "ylabel", "") or pspec.extra.get("ylabel") or pspec.extra.get("y_label") or "").strip()
-                exl = (getattr(pspec, "xlabel", "") or pspec.extra.get("xlabel") or pspec.extra.get("x_label") or "").strip()
-                traw = pspec.title or (f"{_format_sci_label(eyl or pspec.unit or ys)} by {_format_sci_label(exl or xc)}" if (eyl or pspec.unit or ys) else bp.panel.title)
-                if ck == "hbar": xal, yal = _to_mpl_mathtext(_format_sci_label(exl or pspec.unit or bp.data_spec.unit or (ycs[0] if ycs else ""))), ""
-                else:
-                    yal = _to_mpl_mathtext(_format_sci_label(eyl or pspec.unit or bp.data_spec.unit or (ycs[0] if ycs else "")))
-                    xal = _to_mpl_mathtext(_format_sci_label(exl) if exl else (_format_sci_label(xc).capitalize() if (xc.islower() and not re.search(r"\d", xc)) else _format_sci_label(xc)))
-                _tx(pr.x + 8.0, pr.y + 11.5, bp.panel.letter, 10.2, "#0F172A", "left", b=True, z=4)
-                _tx(pr.x + 22.0, pr.y + 11.5, _to_mpl_mathtext(traw), 7.6, "#1E293B", "left", b=True, z=4)
-                pl = bp.plot_rect; x0, x1, y0, y1, rows = pl.x, pl.x2, pl.y, pl.y2, bp.table.rows
-                ymn, ymx = bp.y_min, bp.y_max; ysp = (ymx - ymn) or 1.0
-                ylg, xlg = (getattr(bp, "y_scale", "linear") == "log"), (getattr(bp, "x_scale", "linear") == "log")
-                vlg = xlg if ck == "hbar" else ylg
-                ly0 = math.log10(max(ymn, 1e-12)) if vlg else 0.0; lysp = (math.log10(max(ymx, 1e-11)) - ly0) or 1.0 if vlg else 1.0
-                _ypt = (lambda v: y1 - ((math.log10(max(v, ymn)) - ly0) / lysp) * (y1 - y0)) if ylg else (lambda v: y1 - ((v - ymn) / ysp) * (y1 - y0))
-                _hxpt = (lambda v: x0 + ((math.log10(max(v, ymn)) - ly0) / lysp) * (x1 - x0)) if xlg else (lambda v: x0 + ((v - ymn) / ysp) * (x1 - x0))
-                blg = bool(ck == "box" and len(ycs) == 1); _ry = lambda rw: any(_parse_float(rw.get(yc, "")) is not None for yc in ycs)
-                if ck in ("bar", "hbar") and len(ycs) == 1: cats = list(dict.fromkeys(rw.get(xc, "") for rw in rows if rw.get(xc, "") and _ry(rw)))
-                elif blg: cats = list(dict.fromkeys(rw.get(xc, "") for rw in rows if rw.get(xc, "") and _ry(rw)))
-                elif ck == "scatter" and cbc: cats = list(dict.fromkeys(rw.get(cbc, "") for rw in rows if rw.get(cbc, "") and _ry(rw)))
-                else: cats = list(ycs)
-                lcats = [] if getattr(bp, "hide_legend", False) else list(cats)
-                if lcats:
-                    lt, sww = (bp.data_spec.legend or "").strip(), (13.0 if ck == "line" else 10.0)
-                    cxp = x0 + (measure_text_pt(f"{lt}:", 6.2, bold=True) + 8.0 if lt else 0.0); ml = False
-                    for c in lcats:
-                        iw = sww + measure_text_pt(_format_sci_label(c) if (ck not in ("bar", "hbar") or len(ycs) > 1) else c, 6.2) + 11.0
-                        if cxp > x0 + 1.0 and cxp + iw > pr.x2 - 8.0: ml = True; break
-                        cxp += iw
-                    ly_m, ls_m, cx = pr.y + (22.5 if ml else 24.5), (8.5 if ml else 9.5), x0
-                    if lt: _tx(cx, ly_m, f"{lt}:", 6.0, "#475569", "left", b=True); cx += measure_text_pt(f"{lt}:", 6.2, bold=True) + 8.0
-                    for ci, c in enumerate(lcats):
-                        ch = bp.color_map.get(c, "#0072B2"); dp = _format_sci_label(c) if (ck not in ("bar", "hbar") or len(ycs) > 1) else c
-                        iw = sww + measure_text_pt(dp, 6.2) + 11.0
-                        if cx > x0 + 1.0 and cx + iw > pr.x2 - 8.0: cx, ly_m = x0, ly_m + ls_m
-                        if ck == "line": _ln([cx, cx + 11.0], [ly_m, ly_m], ch, 1.3, 6); ax.plot([cx + 5.5], [ly_m], color=ch, marker=_MK[ci % 4], markersize=3.4 * fs, markeredgewidth=0.0, zorder=7)
-                        elif ck == "scatter": ax.plot([cx + 4.0], [ly_m], color=ch, marker=_MK[ci % 4], markersize=3.8 * fs, markeredgewidth=0.0, linestyle="none", zorder=7)
-                        else: ax.add_patch(Rectangle((cx, ly_m - 3.0), 7.5, 6.0, facecolor=ch, edgecolor="#334155", linewidth=0.45 * fs, zorder=6))
-                        _tx(cx + sww, ly_m, _to_mpl_mathtext(dp), 6.0, "#1E293B", "left"); cx += iw
-                tks = list(bp.y_ticks) if getattr(bp, "y_ticks", None) else _nice_axis_bounds(ymn, ymx, include_zero=(ck in ("bar", "hbar", "stacked_bar")))[2]
-                vtks = [tv for tv in tks if ymn - 1e-6 <= tv <= ymx + 1e-6] or [ymn + i * ysp / 4.0 for i in range(5)]
-                mytw = max((measure_text_pt(_format_tick_val(tv, vlg), 6.2) for tv in vtks), default=12.0)
-                if ck != "hbar":
-                    for tv in vtks:
-                        ty = _ypt(tv)
-                        if abs(ty - y1) > 1.5: _ln([x0, x1], [ty, ty], "#EEF2F6", 0.45, 3.2)
-                        _ln([x0 - 3.0, x0], [ty, ty], "#334155", 0.7); _tx(x0 - 5.5, ty, _to_mpl_mathtext(_format_tick_val(tv, ylg)), 6.0, "#334155", "right")
-                    if ylg: _mtks(ymn, ymx, x0, _ypt, False)
-                else:
-                    for tv in vtks:
-                        tx = _hxpt(tv)
-                        if abs(tx - x0) > 1.5: _ln([tx, tx], [y0, y1], "#EEF2F6", 0.45, 3.2)
-                        _ln([tx, tx], [y1, y1 + 3.0], "#334155", 0.7); _tx(tx, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#334155", "center", "top")
-                    if xlg: _mtks(ymn, ymx, y1, _hxpt, True)
-                _ln([x0, x0, x1], [y0, y1, y1], "#334155", 0.75)
-                hlm, vlm = list(getattr(bp, "hlines_meta", None) or []), list(getattr(bp, "vlines_meta", None) or [])
-                if ck != "hbar" and not ylg and ymn < 0 < ymx and not any(abs(v) < 1e-9 for v, _ in hlm): zy = _ypt(0.0); _ln([x0, x1], [zy, zy], "#475569", 0.7)
-                if ck == "hbar" and not xlg and ymn < 0 < ymx and not any(abs(v) < 1e-9 for v, _ in vlm): zx = _hxpt(0.0); _ln([zx, zx], [y0, y1], "#475569", 0.7)
-                if yal: _tx(max(pr.x + 10.5, x0 - 5.5 - mytw - 9.0), 0.5 * (y0 + y1), yal, 7.0, "#1E293B", b=True, rotation=90)
-                if xal: _tx(0.5 * (x0 + x1), pr.y2 - 5.5, xal, 7.0, "#1E293B", b=True)
-                nm = max(1, len(rows)); sl = (x1 - x0) / nm; ccx: dict[str, float] = {}; ctp: dict[str, float] = {}
-                _vb = dict(facecolor="#FFFFFF", alpha=0.96, edgecolor="none", boxstyle="round,pad=0.18") if (hlm or vlm) else None
-                xml, xmh = getattr(bp, "x_min", None), getattr(bp, "x_max", None)
-                xpm = (x1 - x0) * (0.04 if xlg else 0.05) if ck in ("line", "scatter") else 0.0
-                lxm0 = math.log10(max(xml, 1e-12)) if (xlg and xml is not None) else 0.0
-                lxmsp = (math.log10(max(xmh, 1e-11)) - lxm0) or 1.0 if (xlg and xmh is not None) else 1.0
-                def _nx(xv: float) -> float:
-                    assert xml is not None and xmh is not None
-                    us = max(10.0, (x1 - x0) - 2.0 * xpm)
-                    return (x0 + xpm + ((math.log10(max(xv, xml)) - lxm0) / lxmsp) * us) if xlg else (x0 + xpm + ((xv - xml) / ((xmh - xml) or 1.0)) * us)
-                if ck in ("line", "scatter"):
-                    xns = [_parse_float(rw.get(xc, "")) for rw in rows]; hnx = (xml is not None and xmh is not None and all(v is not None for v in xns))
-                    _lx = (lambda i: _nx(xns[i])) if hnx else (lambda i: x0 + (i + 0.5) * sl)  # type: ignore[arg-type]
-                    xts = list(getattr(bp, "x_ticks", None) or [])
-                    if hnx and xts:
-                        for tv in xts: px = _nx(tv); _ln([px, px], [y1, y1 + 3.0]); _tx(px, y1 + 5.5, _to_mpl_mathtext(_format_tick_val(tv, xlg)), 6.0, "#1E293B", "center", "top")
-                        if xlg and xml is not None and xmh is not None: _mtks(xml, xmh, y1, _nx, True)
+        def _split_subpaths(d_str: str) -> list[tuple[list[tuple[float, float]], bool]]:
+            """Parse SVG path into distinct subpaths, sampling Q/C/S/T/A curves cleanly without crashing."""
+            toks = re.findall(r"[MmLlHhVvCcQqSsTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d_str or "")
+            subpaths: list[tuple[list[tuple[float, float]], bool]] = []
+            pts: list[tuple[float, float]] = []
+            cx, cy, sx0, sy0 = 0.0, 0.0, 0.0, 0.0
+            last_ctrl: Optional[tuple[float, float]] = None
+            last_cmd = ""
+            cmd = ""
+            i = 0
+            def _nf() -> float:
+                nonlocal i
+                if i >= len(toks) or toks[i].isalpha():
+                    raise ValueError("missing numeric operand")
+                v = float(toks[i]); i += 1; return v
+            def _nf_flag() -> int:
+                nonlocal i
+                if i >= len(toks) or toks[i].isalpha():
+                    raise ValueError("missing arc flag")
+                tok = toks[i]
+                if tok[0] in ("0", "1"):
+                    if len(tok) > 1:
+                        toks[i] = tok[1:]
+                        return int(tok[0])
+                    i += 1
+                    return int(tok[0])
+                return 1 if _nf() else 0
+            while i < len(toks):
+                if toks[i].isalpha():
+                    cmd = toks[i]; i += 1
+                    if cmd in ("Z", "z"):
+                        if pts:
+                            subpaths.append((pts, True))
+                            pts = []
+                        cx, cy = sx0, sy0
+                        last_ctrl = None
+                        last_cmd = cmd
+                    continue
+                if cmd in ("M", "m") and i + 1 < len(toks):
+                    if pts:
+                        subpaths.append((pts, False))
+                    x, y = _nf(), _nf()
+                    if cmd == "m": x += cx; y += cy
+                    cx, cy, sx0, sy0 = x, y, x, y
+                    pts = [(cx, cy)]
+                    last_ctrl = None; last_cmd = cmd
+                    cmd = "L" if cmd == "M" else "l"
+                elif cmd in ("L", "l") and i + 1 < len(toks):
+                    x, y = _nf(), _nf()
+                    if cmd == "l": x += cx; y += cy
+                    cx, cy = x, y; pts.append((cx, cy)); last_ctrl = None; last_cmd = cmd
+                elif cmd in ("H", "h") and i < len(toks):
+                    x = _nf(); cx = (cx + x) if cmd == "h" else x; pts.append((cx, cy)); last_ctrl = None; last_cmd = cmd
+                elif cmd in ("V", "v") and i < len(toks):
+                    y = _nf(); cy = (cy + y) if cmd == "v" else y; pts.append((cx, cy)); last_ctrl = None; last_cmd = cmd
+                elif cmd in ("Q", "q") and i + 3 < len(toks):
+                    x1, y1, x2, y2 = _nf(), _nf(), _nf(), _nf()
+                    if cmd == "q": x1 += cx; y1 += cy; x2 += cx; y2 += cy
+                    x0, y0 = cx, cy
+                    for stp in range(1, 7):
+                        t = stp / 6.0; mt = 1.0 - t
+                        pts.append((mt*mt*x0 + 2*mt*t*x1 + t*t*x2, mt*mt*y0 + 2*mt*t*y1 + t*t*y2))
+                    last_ctrl = (x1, y1); last_cmd = cmd; cx, cy = x2, y2
+                elif cmd in ("T", "t") and i + 1 < len(toks):
+                    x2, y2 = _nf(), _nf()
+                    if cmd == "t": x2 += cx; y2 += cy
+                    x1, y1 = (2*cx - last_ctrl[0], 2*cy - last_ctrl[1]) if (last_ctrl and last_cmd in ("Q", "q", "T", "t")) else (cx, cy)
+                    x0, y0 = cx, cy
+                    for stp in range(1, 7):
+                        t = stp / 6.0; mt = 1.0 - t
+                        pts.append((mt*mt*x0 + 2*mt*t*x1 + t*t*x2, mt*mt*y0 + 2*mt*t*y1 + t*t*y2))
+                    last_ctrl = (x1, y1); last_cmd = cmd; cx, cy = x2, y2
+                elif cmd in ("C", "c") and i + 5 < len(toks):
+                    x1, y1, x2, y2, x3, y3 = _nf(), _nf(), _nf(), _nf(), _nf(), _nf()
+                    if cmd == "c": x1 += cx; y1 += cy; x2 += cx; y2 += cy; x3 += cx; y3 += cy
+                    x0, y0 = cx, cy
+                    for stp in range(1, 7):
+                        t = stp / 6.0; mt = 1.0 - t
+                        pts.append((mt**3*x0 + 3*mt*mt*t*x1 + 3*mt*t*t*x2 + t**3*x3, mt**3*y0 + 3*mt*mt*t*y1 + 3*mt*t*t*y2 + t**3*y3))
+                    last_ctrl = (x2, y2); last_cmd = cmd; cx, cy = x3, y3
+                elif cmd in ("S", "s") and i + 3 < len(toks):
+                    x2, y2, x3, y3 = _nf(), _nf(), _nf(), _nf()
+                    if cmd == "s": x2 += cx; y2 += cy; x3 += cx; y3 += cy
+                    x1, y1 = (2*cx - last_ctrl[0], 2*cy - last_ctrl[1]) if (last_ctrl and last_cmd in ("C", "c", "S", "s")) else (cx, cy)
+                    x0, y0 = cx, cy
+                    for stp in range(1, 7):
+                        t = stp / 6.0; mt = 1.0 - t
+                        pts.append((mt**3*x0 + 3*mt*mt*t*x1 + 3*mt*t*t*x2 + t**3*x3, mt**3*y0 + 3*mt*mt*t*y1 + 3*mt*t*t*y2 + t**3*y3))
+                    last_ctrl = (x2, y2); last_cmd = cmd; cx, cy = x3, y3
+                elif cmd in ("A", "a") and i + 4 < len(toks):
+                    try:
+                        rx_a, ry_a, rot_a = _nf(), _nf(), _nf()
+                        la_a, sw_a = _nf_flag(), _nf_flag()
+                        ex, ey = _nf(), _nf()
+                    except ValueError:
+                        break
+                    if cmd == "a":
+                        ex += cx
+                        ey += cy
+                    rx_a, ry_a = abs(rx_a), abs(ry_a)
+                    if rx_a < 1e-9 or ry_a < 1e-9 or (abs(cx - ex) < 1e-9 and abs(cy - ey) < 1e-9):
+                        pts.append((ex, ey))
                     else:
-                        for im, rw in enumerate(rows): cx = _lx(im); _ln([cx, cx], [y1, y1 + 3.0]); _tx(cx, y1 + 5.5, _to_mpl_mathtext(str(rw.get(xc, ""))), 6.0, "#1E293B", "center", "top")
-                    for si, yc in enumerate(ycs):
-                        col = bp.color_map.get(yc, "#0072B2"); uec = ecs[si] if (ck == "line" and si < len(ecs)) else ""; lxs, lys = [], []
-                        for im, rw in enumerate(rows):
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None: continue
-                            cx, cy = _lx(im), _ypt(yv); lxs.append(cx); lys.append(cy)
-                            cp = bp.color_map.get(rw.get(cbc, ""), col) if (ck == "scatter" and cbc) else col
-                            shi = cats.index(rw.get(cbc, "")) if (ck == "scatter" and cbc and rw.get(cbc, "") in cats) else si
-                            if uec:
-                                ev = abs(_parse_float(rw.get(uec, "")) or 0.0)
-                                if ev > 0: _eb(cx, _ypt(min(ymx, yv + ev)), _ypt(max((ymn * 1.001) if ylg else ymn, yv - ev)), cp, 3.2)
-                            if ck == "scatter": ax.plot([cx], [cy], color=cp, marker=_MK[shi % 4], markersize=3.8 * fs, markeredgewidth=0.0, linestyle="none", zorder=6)
-                        if ck == "line" and lxs: ax.plot(lxs, lys, color=col, linewidth=1.4 * fs, marker=_MK[si % 4], markersize=3.7 * fs, markeredgewidth=0.0, zorder=6)
-                    ols = getattr(bp, "ols_meta", None)
-                    if ck == "scatter" and ols and hnx and xml is not None and xmh is not None:
-                        if not xlg and not ylg:
-                            cl = _clip_line_to_box(ols["slope"], ols["intercept"], xml, xmh, ymn, ymx)
-                            if cl: _ln([_nx(cl[0]), _nx(cl[2])], [_ypt(cl[1]), _ypt(cl[3])], "#334155", 1.0, 7, "--")
-                        else:
-                            fxs, fys = [], []
-                            for k in range(25):
-                                xf = (10.0 ** (lxm0 + k / 24.0 * lxmsp)) if xlg else (xml + k / 24.0 * (xmh - xml)); yf = ols["slope"] * xf + ols["intercept"]
-                                if ymn <= yf <= ymx: fxs.append(_nx(xf)); fys.append(_ypt(yf))
-                            if len(fxs) >= 2: _ln(fxs, fys, "#334155", 1.0, 7, "--")
-                        _tx((x0 + 5.0) if ols["slope"] >= 0 else max(x0 + 5.0, x1 - 46.0), y0 + 9.0, _to_mpl_mathtext(f"R^2 = {ols['r2']:.3f}"), 5.9, "#1E293B", "left", b=True, z=8, bbox=dict(facecolor="#FFFFFF", alpha=0.88, edgecolor="#CBD5E1", boxstyle="round,pad=0.2", linewidth=0.5 * fs))
-                elif ck == "hbar":
-                    ns = max(1, len(ycs)); n_vl = sum(1 for _, l in vlm if l)
-                    hbt = min((y1 - y0) * 0.30, 13.0 if n_vl == 1 else 21.5) if n_vl else 0.0
-                    sh = (y1 - y0 - hbt) / nm; bh = min(22.0, (sh * 0.64) / ns); zx = _hxpt(ymn if xlg else min(max(ymn, 0.0), ymx))
-                    hdp = [_series_bar_dp([fv for rw in rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in ycs]
-                    for im, rw in enumerate(rows):
-                        kl, cy = str(rw.get(xc, "")), y0 + hbt + (im + 0.5) * sh; _ln([x0 - 3.0, x0], [cy, cy]); _tx(x0 - 5.5, cy, _to_mpl_mathtext(kl), 6.0, "#1E293B", "right", b=True)
-                        for si, yc in enumerate(ycs):
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None: continue
-                            vx = _hxpt(yv); bx, bw, by = min(vx, zx), (0.0 if abs(vx - zx) < 1e-6 else max(0.5, abs(vx - zx))), cy - (bh * ns) * 0.5 + si * bh
-                            ax.add_patch(Rectangle((bx, by), bw, bh, facecolor=bp.color_map.get(kl if ns == 1 else yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5))
-                            ev = abs(_parse_float(rw.get(ecs[si], "")) or 0.0) if si < len(ecs) else 0.0; ex, exl = bx + bw, bx
-                            if ev > 0: ex1, ex2 = _hxpt(max((ymn * 1.001) if xlg else ymn, yv - ev)), _hxpt(min(ymx, yv + ev)); _eb(by + bh * 0.5, ex1, ex2, "#1E293B", 3.0, True); ex, exl = max(ex, ex2), min(exl, ex1)
-                            if nm * ns <= 14: _tx((ex + 3.5) if yv >= 0 else max(x0 + 3.0, exl - 3.5), by + bh * 0.5, _format_bar_val(yv, hdp[si]), 5.8, "#0F172A", "left" if yv >= 0 else "right", b=True, z=7, bbox=_vb)
-                elif ck == "stacked_bar":
-                    bw = min(40.0, sl * 0.58)
-                    has_ps = any(sum(1 for yc in ycs if (_parse_float(rw.get(yc, "")) or 0.0) > 1e-12) >= 2 for rw in rows)
-                    has_ns = any(sum(1 for yc in ycs if (_parse_float(rw.get(yc, "")) or 0.0) < -1e-12) >= 2 for rw in rows)
-                    rotm = bool(nm > 1 and max((measure_text_pt(str(rw.get(xc, "")), 6.4, bold=True) for rw in rows), default=0.0) > sl - 2.5)
-                    for im, rw in enumerate(rows):
-                        xl, cx = str(rw.get(xc, "")), x0 + (im + 0.5) * sl; ccx[xl], ctp[xl] = cx, y1; _xtk(cx, y1, xl, rotm)
-                        pa = na = 0.0; npc = nnc = 0
-                        for yc in ycs:
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None: continue
-                            if yv >= 0: yt, yb = _ypt(pa + yv), _ypt(pa); pa += yv; npc += (1 if abs(yv) > 1e-12 else 0); ctp[xl] = min(ctp[xl], yt)
-                            else: yt, yb = _ypt(na), _ypt(na + yv); na += yv; nnc += 1
-                            ax.add_patch(Rectangle((cx - bw * 0.5, yt), bw, max(0.0, yb - yt), facecolor=bp.color_map.get(yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.6 * fs, zorder=5))
-                        if has_ps and npc >= 1: tp_y = max(y0 + 6.0, _ypt(pa) - 3.5); ctp[xl] = min(ctp[xl], tp_y - 6.0); _tx(cx, tp_y, _format_tick_val(pa, False), 5.8, "#0F172A", "center", "baseline", b=True, z=7, bbox=_vb)
-                        if has_ns and nnc >= 1: _tx(cx, min(y1 - 2.0, _ypt(na) + 3.0), _format_tick_val(na, False), 5.8, "#0F172A", "center", "top", b=True, z=7, bbox=_vb)
-                elif ck == "box":
-                    glst = [(c, [v for rw in rows if rw.get(xc, "") == c for v in [_parse_float(rw.get(ycs[0], ""))] if v is not None]) for c in cats] if blg else [(yc, [v for rw in rows for v in [_parse_float(rw.get(yc, ""))] if v is not None]) for yc in ycs]
-                    slb = (x1 - x0) / max(1, len(glst)); bw = min(34.0, slb * 0.46)
-                    rotm = bool(len(glst) > 1 and max((measure_text_pt(gl, 6.4, bold=True) for gl, _ in glst), default=0.0) > slb - 2.5)
-                    for gi, (gl, vs) in enumerate(glst):
-                        cx, col = x0 + (gi + 0.5) * slb, bp.color_map.get(gl, "#0072B2"); ccx[gl], ctp[gl] = cx, y1; _xtk(cx, y1, gl, rotm)
-                        if vs:
-                            q1, med, q3 = _quantile(vs, 0.25), _quantile(vs, 0.5), _quantile(vs, 0.75); iqr = q3 - q1
-                            wl, wh = min((v for v in vs if v >= q1 - 1.5 * iqr), default=min(vs)), max((v for v in vs if v <= q3 + 1.5 * iqr), default=max(vs))
-                            yq1, ym, yq3, ywl, ywh = _ypt(q1), _ypt(med), _ypt(q3), _ypt(wl), _ypt(wh); cap = bw * 0.30; ctp[gl] = min(ywh, _ypt(max(vs)) - 3.0)
-                            _ln([cx, cx], [ywh, yq3], "#334155", 0.85); _ln([cx, cx], [yq1, ywl], "#334155", 0.85)
-                            _ln([cx - cap, cx + cap], [ywh, ywh], "#334155", 0.85); _ln([cx - cap, cx + cap], [ywl, ywl], "#334155", 0.85)
-                            ax.add_patch(Rectangle((cx - bw * 0.5, yq3), bw, max(0.8, yq1 - yq3), facecolor=to_rgba(col, 0.24), edgecolor=col, linewidth=1.05 * fs, zorder=5))
-                            _ln([cx - bw * 0.5, cx + bw * 0.5], [ym, ym], "#0F172A", 1.35, 6)
-                            for pi, v in enumerate(vs): ax.plot([cx + (0.0 if len(vs) <= 1 else (((pi % 5) - 2.0) / 2.0) * (bw * 0.24))], [_ypt(v)], color=col, marker="o", markersize=3.4 * fs, markeredgewidth=0.0, linestyle="none", zorder=7)
+                        # W3C SVG 1.1 F.6.5 endpoint-to-center elliptical arc sampling
+                        phi = math.radians(rot_a % 360.0)
+                        cphi, sphi = math.cos(phi), math.sin(phi)
+                        dx2, dy2 = (cx - ex) * 0.5, (cy - ey) * 0.5
+                        x1p = cphi * dx2 + sphi * dy2
+                        y1p = -sphi * dx2 + cphi * dy2
+                        lam = (x1p * x1p) / (rx_a * rx_a) + (y1p * y1p) / (ry_a * ry_a)
+                        if lam > 1.0:
+                            s_lam = math.sqrt(lam)
+                            rx_a *= s_lam
+                            ry_a *= s_lam
+                        rx2, ry2 = rx_a * rx_a, ry_a * ry_a
+                        x1p2, y1p2 = x1p * x1p, y1p * y1p
+                        den = rx2 * y1p2 + ry2 * x1p2
+                        num = max(0.0, rx2 * ry2 - den)
+                        fac = math.sqrt(num / den) if den > 1e-12 else 0.0
+                        if (1 if la_a else 0) == (1 if sw_a else 0):
+                            fac = -fac
+                        cxp = fac * (rx_a * y1p / ry_a)
+                        cyp = fac * (-ry_a * x1p / rx_a)
+                        cx_c = cphi * cxp - sphi * cyp + (cx + ex) * 0.5
+                        cy_c = sphi * cxp + cphi * cyp + (cy + ey) * 0.5
+                        ux1, uy1 = (x1p - cxp) / rx_a, (y1p - cyp) / ry_a
+                        ux2, uy2 = (-x1p - cxp) / rx_a, (-y1p - cyp) / ry_a
+                        def _vec_ang(ax0: float, ay0: float, bx0: float, by0: float) -> float:
+                            dot = ax0 * bx0 + ay0 * by0
+                            mag = max(1e-12, math.hypot(ax0, ay0) * math.hypot(bx0, by0))
+                            ang = math.acos(max(-1.0, min(1.0, dot / mag)))
+                            return -ang if (ax0 * by0 - ay0 * bx0) < 0.0 else ang
+                        th1 = _vec_ang(1.0, 0.0, ux1, uy1)
+                        dth = _vec_ang(ux1, uy1, ux2, uy2)
+                        if not sw_a and dth > 0.0:
+                            dth -= 2.0 * math.pi
+                        elif sw_a and dth < 0.0:
+                            dth += 2.0 * math.pi
+                        n_stp = max(8, min(36, int(math.ceil(abs(dth) / (math.pi / 12.0)))))
+                        for k_stp in range(1, n_stp + 1):
+                            th = th1 + dth * (k_stp / n_stp)
+                            cth, sth = math.cos(th), math.sin(th)
+                            px_a = cphi * (rx_a * cth) - sphi * (ry_a * sth) + cx_c
+                            py_a = sphi * (rx_a * cth) + cphi * (ry_a * sth) + cy_c
+                            pts.append((px_a, py_a))
+                    cx, cy = ex, ey; last_ctrl = None; last_cmd = cmd
                 else:
-                    ns = max(1, len(ycs)); bw = min(42.0, (sl * 0.62) / ns); zy = _ypt(ymn if ylg else min(max(ymn, 0.0), ymx))
-                    bdp = [_series_bar_dp([fv for rw in rows for fv in [_parse_float(rw.get(yc, ""))] if fv is not None]) for yc in ycs]
-                    rotm = bool(nm > 1 and max((measure_text_pt(str(rw.get(xc, "")), 6.4, bold=True) for rw in rows), default=0.0) > sl - 2.5)
-                    for im, rw in enumerate(rows):
-                        xl, cx = str(rw.get(xc, "")), x0 + (im + 0.5) * sl; ccx[xl], ctp[xl] = cx, y1; _xtk(cx, y1, xl, rotm)
-                        for si, yc in enumerate(ycs):
-                            yv = _parse_float(rw.get(yc, ""))
-                            if yv is None: continue
-                            vy = _ypt(yv); by, bh, bx = min(vy, zy), max(0.8, abs(zy - vy)), cx - (bw * ns) * 0.5 + si * bw
-                            ax.add_patch(Rectangle((bx, by), bw, bh, facecolor=bp.color_map.get(xl if ns == 1 else yc, "#0072B2"), alpha=0.88, edgecolor="#1E293B", linewidth=0.65 * fs, zorder=5))
-                            ev = abs(_parse_float(rw.get(ecs[si], "")) or 0.0) if si < len(ecs) else 0.0; ex = bx + bw * 0.5; vt, vb = by, by + bh
-                            if ev > 0: eh, el = _ypt(min(ymx, yv + ev)), _ypt(max((ymn * 1.001) if ylg else ymn, yv - ev)); _eb(ex, eh, el, "#1E293B", 3.8); vt, vb = min(eh, by), max(el, by + bh)
-                            ctp[xl] = min(ctp[xl], vt)
-                            if nm * ns <= 14:
-                                vly = (vb + 3.0) if yv < 0 else max(y0 + 6.0, vt - 3.5)
-                                if yv >= 0: ctp[xl] = min(ctp[xl], vly - 6.0)
-                                _tx(ex, vly, _format_bar_val(yv, bdp[si]), 5.9, "#0F172A", "center", "top" if yv < 0 else "baseline", b=True, z=7, bbox=_vb)
-                for si, (ca, cb, slb) in enumerate(getattr(bp, "sig_meta", None) or []):
-                    xa, xb = ccx.get(ca), ccx.get(cb)
-                    if xa is None or xb is None or abs(xb - xa) < 1.0: continue
-                    lx, hx = min(xa, xb), max(xa, xb); bys = max(y0 + 8.0, min((v for k, v in ctp.items() if lx - 1 <= ccx.get(k, -1e9) <= hx + 1), default=y0 + 20.0) - 4.0)
-                    _ln([lx, lx, hx, hx], [bys + 3.0, bys, bys, bys + 3.0], "#1E293B", 0.75, 8); _tx(0.5 * (lx + hx), bys - 2.0, slb, 6.0, "#0F172A", "center", "bottom", b=True, z=8)
-                    for ck2 in list(ctp):
-                        if lx - 1 <= ccx.get(ck2, -1e9) <= hx + 1: ctp[ck2] = min(ctp[ck2], bys - 8.5)
-                _hb = dict(facecolor="#FFFFFF", alpha=0.92, edgecolor="none", pad=1.0)
-                for hv, hl in hlm:
-                    if ck != "hbar" and ymn - 1e-9 <= hv <= ymx + 1e-9:
-                        hy = _ypt(hv); _ln([x0, x1], [hy, hy], "#64748B", 0.8, 3.6, "--")
-                        if hl: below = (hy - 4.0 < y0 + 6.0); _tx(x1 - 3.0, hy + 4.0 if below else hy - 3.0, _to_mpl_mathtext(hl), 5.6, "#334155", "right", "top" if below else "bottom", z=9, bbox=_hb)
-                vux: list[tuple[float, float, float]] = []
-                for vv, vl in vlm:
-                    vx = (_hxpt(vv) if (ck == "hbar" and ymn - 1e-9 <= vv <= ymx + 1e-9) else (_nx(vv) if (ck in ("line", "scatter") and xml is not None and xmh is not None and xml - 1e-9 <= vv <= xmh + 1e-9) else None))
-                    if vx is not None:
-                        _ln([vx, vx], [y0, y1], "#64748B", 0.8, 3.6, "--")
-                        if vl:
-                            tw = measure_text_pt(vl, 5.8) * 1.12 + 1.5; lx = min(x1 - tw - 3.0, max(x0 + 3.0, vx + 3.0)); ly = y0 + 6.5
-                            while any(lx < ox2 + 2.0 and lx + tw > ox1 - 2.0 and abs(ly - oy) < 8.5 for ox1, ox2, oy in vux): ly += 9.5
-                            vux.append((lx, lx + tw, ly)); _tx(lx, ly, _to_mpl_mathtext(vl), 5.6, "#334155", "left", z=9, bbox=_hb)
+                    i += 1
+            if pts:
+                subpaths.append((pts, False))
+            return subpaths
 
-        if layout.title_rect and layout.title_lines:
-            _tx(layout.title_rect.x, layout.title_rect.cy, _to_mpl_mathtext("\n".join(layout.title_lines)), layout.title_font_size * 0.96, "#0F172A", "left", "center", True, 10, 6.0)
-        if layout.schematic_letter:
-            sr = layout.schematic_rect; _tx(sr.x + 8.0, sr.y + 11.5, layout.schematic_letter, 10.2, "#0F172A", "left", "center", True, 10, 6.0)
-        if layout.legend_rect and layout.legend_items:
-            lr = layout.legend_rect; _ln([lr.x + 2.0, lr.x2 - 2.0], [lr.y + 0.5, lr.y + 0.5], "#E2E8F0", 0.60, 8)
-            lfs = 6.5 if layout.width_mm <= 105.0 else 7.0
-            for li in layout.legend_items:
-                ym = li.rect.cy
-                if li.kind == "edge":
-                    lx1, lx2 = li.rect.x + 2.0, li.rect.x + 20.0
-                    _ln([lx1, (lx2 - 5.2) if li.op == "..>" else (lx2 - 2.0)], [ym, ym], li.stroke, 1.30, 9, "--" if li.dash else "-")
-                    if li.op in ("->", "=>", "..>"):
-                        ax.add_patch(Polygon([(lx2, ym), (lx2 - 5.2, ym + 2.5), (lx2 - 5.2, ym - 2.5)], closed=True, facecolor="#FFFFFF" if li.op == "..>" else li.stroke, edgecolor=li.stroke if li.op == "..>" else "none", linewidth=1.0 * fs, zorder=10))
-                    elif li.op == "-|": _ln([lx2 - 1.2, lx2 - 1.2], [ym - 3.6, ym + 3.6], li.stroke, 1.85, 10)
-                    elif li.op == "--":
-                        ax.add_patch(Circle((lx1, ym), radius=1.8, facecolor=li.stroke, edgecolor="none", zorder=10))
-                        ax.add_patch(Circle((lx2 - 2.0, ym), radius=1.8, facecolor=li.stroke, edgecolor="none", zorder=10))
-                    elif li.op == "<->":
-                        ax.add_patch(Polygon([(lx1, ym), (lx1 + 4.6, ym + 2.2), (lx1 + 4.6, ym - 2.2)], closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
-                        ax.add_patch(Polygon([(lx2, ym), (lx2 - 4.6, ym + 2.2), (lx2 - 4.6, ym - 2.2)], closed=True, facecolor=li.stroke, edgecolor="none", zorder=10))
-                    tx = li.rect.x + 24.0
-                elif li.kind == "swatch_title":
-                    _tx(li.rect.x + 2.0, ym, _to_mpl_mathtext(li.label), lfs, "#475569", "left", "center", True, 9, 4.8); continue
-                elif li.kind == "swatch":
-                    ax.add_patch(Rectangle((li.rect.x + 1.5, ym - 3.0), 8.0, 6.0, facecolor=(li.fill or li.stroke), edgecolor=li.stroke, linewidth=0.80 * fs, zorder=10)); tx = li.rect.x + 12.5
+        def _rgba_or_none(col: Optional[str], alpha_v: float) -> Any:
+            if not col or alpha_v <= 0.001:
+                return "none"
+            try:
+                return to_rgba(col, max(0.0, min(1.0, alpha_v)))
+            except Exception:
+                return col
+
+        def _mpl_parse_unit(val_s: Optional[str], ref_fs: float, dflt: float) -> float:
+            s = (val_s or "").strip().lower()
+            if not s:
+                return dflt
+            if s.endswith("%"):
+                return (_svg_num(s[:-1], dflt) / 100.0) * ref_fs
+            if s.endswith("em"):
+                return _svg_num(s[:-2], 0.0) * ref_fs
+            if s.endswith("pt"):
+                return _svg_num(s[:-2], dflt) * (4.0 / 3.0)
+            return _svg_num(s, dflt)
+
+        _UNI_SUB_REV = str.maketrans("₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₓ", "0123456789+-=()x")
+        _UNI_SUP_REV = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ", "0123456789+-=()n")
+        _UNI_SUB_RE = re.compile(r"[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₓ]+")
+        _UNI_SUP_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ]+")
+
+        def _uni_scripts_to_mpl(txt_s: str) -> str:
+            if not txt_s or "$" in txt_s:
+                return txt_s
+            out_s = _UNI_SUB_RE.sub(lambda m: f"$\\mathregular{{_{{{m.group(0).translate(_UNI_SUB_REV)}}}}}$", txt_s)
+            out_s = _UNI_SUP_RE.sub(lambda m: f"$\\mathregular{{^{{{m.group(0).translate(_UNI_SUP_REV)}}}}}$", out_s)
+            return out_s
+
+        def _svg_inline_to_mpl(node: ET.Element, parent_fs_u: float) -> str:
+            """Format explicit inline sub/sup <tspan dy> and Unicode sub/sup into Matplotlib mathtext (preserving spaces)."""
+            kids = [ch for ch in list(node) if _ltag(ch.tag) == "tspan" and "x" not in ch.attrib and "y" not in ch.attrib]
+            if not kids:
+                return _uni_scripts_to_mpl(extract_svg_element_text(node).replace("\u200b", ""))
+            parts: list[str] = []
+            if node.text:
+                parts.append(_uni_scripts_to_mpl(re.sub(r"[\r\n\t ]+", " ", node.text.replace("\u200b", ""))))
+            cum_dy = 0.0
+            for ch in list(node):
+                if _ltag(ch.tag) != "tspan":
+                    continue
+                ct = re.sub(r"[\r\n\t ]+", " ", "".join(ch.itertext()).replace("\u200b", ""))
+                dy_v = _mpl_parse_unit(ch.attrib.get("dy"), parent_fs_u, 0.0) if "dy" in ch.attrib else 0.0
+                cum_dy += dy_v
+                ts_fs = _mpl_parse_unit(ch.attrib.get("font-size"), parent_fs_u, parent_fs_u) if "font-size" in ch.attrib else parent_fs_u
+                bshift = (ch.attrib.get("baseline-shift") or "").strip().lower()
+                is_small = ts_fs < parent_fs_u * 0.92
+                is_sub = (is_small and cum_dy > 0.35) or bshift == "sub"
+                is_sup = (is_small and cum_dy < -0.35) or bshift == "super"
+                ct_core = ct.strip()
+                if (is_sub or is_sup) and ct_core and "$" not in ct_core:
+                    safe = ct_core.replace("\u2212", "-")
+                    if re.match(r"^[A-Za-z0-9.+\-*(),/\s%δ]+$", safe):
+                        lead_sp = " " if ct.startswith(" ") else ""
+                        trail_sp = " " if ct.endswith(" ") else ""
+                        mt_seg = safe.replace("%", r"\%").replace("δ", r"\delta ")
+                        op_s = "_" if is_sub else "^"
+                        parts.append(f"{lead_sp}$\\mathregular{{{op_s}{{{mt_seg}}}}}${trail_sp}")
+                    else:
+                        parts.append(_uni_scripts_to_mpl(ct))
                 else:
-                    _fb(li.rect.x + 0.5, ym - 4.4, 19.5, 8.8, 2.2, "#F1F5F9", "#94A3B8", 0.55, 9.5)
-                    _tx(li.rect.x + 10.25, ym, "LOF", 5.0, "#334155", "center", "center", True, 10, 4.2)
-                    tx = li.rect.x + 23.0
-                _tx(tx, ym, _to_mpl_mathtext(li.label), lfs, "#334155", "left", "center", False, 9, 4.8)
-        if layout.caption_rect and layout.caption_lines:
-            _tx(layout.caption_rect.x, layout.caption_rect.y + 2.0, _to_mpl_mathtext("\n".join(layout.caption_lines)), layout.caption_font_size * 0.94, "#334155", "left", "top", False, 10, 4.8)
+                    parts.append(_uni_scripts_to_mpl(ct))
+                if ch.tail:
+                    parts.append(_uni_scripts_to_mpl(re.sub(r"[\r\n\t ]+", " ", ch.tail.replace("\u200b", ""))))
+            return "".join(parts)
+
+        def _draw_geom(tg: str, el: ET.Element, st: dict[str, str], m: list[float], zv: float) -> None:
+            ms = max(0.2, math.hypot(m[0], m[1]) or 1.0)
+            default_fill = "#000000" if tg in ("text", "rect", "circle", "ellipse", "polygon", "path") and "fill" not in st else "none"
+            fc = _parse_svg_color_safe(st.get("fill", default_fill), None)
+            ec = _parse_svg_color_safe(st.get("stroke", "none"), None)
+            lw = max(0.35, _svg_num(st.get("stroke-width"), 1.0) * ms * pt_scale) if ec else 0.0
+            base_op = max(0.0, min(1.0, _svg_num(st.get("opacity"), 1.0)))
+            f_op = base_op * max(0.0, min(1.0, _svg_num(st.get("fill-opacity"), 1.0)))
+            s_op = base_op * max(0.0, min(1.0, _svg_num(st.get("stroke-opacity"), 1.0)))
+            fcol = _rgba_or_none(fc, f_op)
+            ecol = _rgba_or_none(ec, s_op)
+            ls = _ls(st.get("stroke-dasharray", ""))
+            if tg == "rect":
+                x, y, w, h = _svg_num(el.attrib.get("x")), _svg_num(el.attrib.get("y")), _svg_num(el.attrib.get("width")), _svg_num(el.attrib.get("height"))
+                if w <= 0 or h <= 0:
+                    return
+                p0, p1 = _pt(m, x, y), _pt(m, x + w, y + h)
+                rx = _svg_num(el.attrib.get("rx")) * ms
+                x0, y0, rw, rh = min(p0[0], p1[0]), min(p0[1], p1[1]), abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
+                rx_eff = min(rx, rw * 0.495, rh * 0.495)
+                if rx_eff >= 1.5:
+                    patch = FancyBboxPatch((x0, y0), rw, rh, boxstyle=f"round,pad=0,rounding_size={rx_eff}",
+                                           facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv)
+                else:
+                    patch = Rectangle((x0, y0), rw, rh, facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv)
+                ax.add_patch(patch)
+            elif tg == "circle":
+                cx, cy = _pt(m, _svg_num(el.attrib.get("cx")), _svg_num(el.attrib.get("cy")))
+                r = _svg_num(el.attrib.get("r")) * ms
+                if r > 0:
+                    ax.add_patch(Circle((cx, cy), r, facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv))
+            elif tg == "ellipse":
+                cx, cy = _pt(m, _svg_num(el.attrib.get("cx")), _svg_num(el.attrib.get("cy")))
+                rx, ry = _svg_num(el.attrib.get("rx")) * ms, _svg_num(el.attrib.get("ry")) * ms
+                if rx > 0 and ry > 0:
+                    ax.add_patch(Ellipse((cx, cy), 2 * rx, 2 * ry, facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv))
+            elif tg == "polygon":
+                pts = [_pt(m, px, py) for px, py in _parse_polyline_points(el.attrib.get("points", ""))]
+                if len(pts) >= 3:
+                    ax.add_patch(Polygon(pts, closed=True, facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv))
+            elif tg == "line":
+                a, b = _pt(m, _svg_num(el.attrib.get("x1")), _svg_num(el.attrib.get("y1"))), _pt(m, _svg_num(el.attrib.get("x2")), _svg_num(el.attrib.get("y2")))
+                if ecol != "none":
+                    ax.plot([a[0], b[0]], [a[1], b[1]], color=ecol, linewidth=lw, linestyle=ls, solid_capstyle="round", zorder=zv)
+            elif tg == "polyline":
+                pts = [_pt(m, px, py) for px, py in _parse_polyline_points(el.attrib.get("points", ""))]
+                if len(pts) >= 2 and ecol != "none":
+                    ax.plot([q[0] for q in pts], [q[1] for q in pts], color=ecol, linewidth=lw, linestyle=ls, zorder=zv)
+            elif tg == "path":
+                d_str = el.attrib.get("d", "")
+                sps = _split_subpaths(d_str)
+                if fcol != "none":
+                    polys: list[list[tuple[float, float]]] = []
+                    open_lines: list[list[tuple[float, float]]] = []
+                    for sp_pts, is_closed in sps:
+                        t_pts = [_pt(m, px, py) for px, py in sp_pts]
+                        if len(t_pts) >= 3 or (is_closed and len(t_pts) >= 2):
+                            polys.append(t_pts)
+                        elif len(t_pts) == 2 and ecol != "none":
+                            open_lines.append(t_pts)
+                    if polys:
+                        # Normalize evenodd compound hole winding by containment depth for Agg/PDF nonzero rendering
+                        fr_v = (el.attrib.get("fill-rule") or st.get("fill-rule") or "").strip().lower()
+                        if fr_v == "evenodd" and len(polys) >= 2:
+                            def _signed_area(p_list: list[tuple[float, float]]) -> float:
+                                a_s = 0.0
+                                for k_i in range(len(p_list)):
+                                    x_a, y_a = p_list[k_i]
+                                    x_b, y_b = p_list[(k_i + 1) % len(p_list)]
+                                    a_s += x_a * y_b - x_b * y_a
+                                return 0.5 * a_s
+                            def _pt_in_poly(pt_t: tuple[float, float], poly_t: list[tuple[float, float]]) -> bool:
+                                px_t, py_t = pt_t
+                                ins = False
+                                n_t = len(poly_t)
+                                for k_i in range(n_t):
+                                    x1_t, y1_t = poly_t[k_i]
+                                    x2_t, y2_t = poly_t[(k_i + 1) % n_t]
+                                    if (y1_t > py_t) != (y2_t > py_t):
+                                        if px_t < x1_t + (py_t - y1_t) * (x2_t - x1_t) / (y2_t - y1_t):
+                                            ins = not ins
+                                return ins
+                            areas = [_signed_area(p_i) for p_i in polys]
+                            for k_p, hp in enumerate(polys):
+                                depth = 0
+                                for k_o, op in enumerate(polys):
+                                    if k_o != k_p and abs(areas[k_o]) > abs(areas[k_p]) + 1e-6 and _pt_in_poly(hp[0], op):
+                                        depth += 1
+                                want_pos = (depth % 2 == 0)
+                                if abs(areas[k_p]) > 1e-9 and ((areas[k_p] > 0.0) != want_pos):
+                                    polys[k_p] = list(reversed(hp))
+                        verts: list[tuple[float, float]] = []
+                        codes: list[int] = []
+                        for t_pts in polys:
+                            verts.append(t_pts[0])
+                            codes.append(MplPath.MOVETO)
+                            for qp in t_pts[1:]:
+                                verts.append(qp)
+                                codes.append(MplPath.LINETO)
+                            verts.append(t_pts[0])
+                            codes.append(MplPath.CLOSEPOLY)
+                        ax.add_patch(PathPatch(
+                            MplPath(verts, codes),
+                            facecolor=fcol, edgecolor=ecol, linewidth=lw, linestyle=ls, zorder=zv,
+                        ))
+                    for t_pts in open_lines:
+                        ax.plot([q[0] for q in t_pts], [q[1] for q in t_pts], color=ecol, linewidth=lw, linestyle=ls, solid_capstyle="round", zorder=zv)
+                elif ecol != "none":
+                    for sp_pts, is_closed in sps:
+                        t_pts = [_pt(m, px, py) for px, py in sp_pts]
+                        if len(t_pts) >= 2:
+                            if is_closed and (abs(t_pts[0][0] - t_pts[-1][0]) > 1e-4 or abs(t_pts[0][1] - t_pts[-1][1]) > 1e-4):
+                                t_pts.append(t_pts[0])
+                            ax.plot([q[0] for q in t_pts], [q[1] for q in t_pts], color=ecol, linewidth=lw, linestyle=ls, solid_capstyle="round", zorder=zv)
+
+        z = 1.0
+        for el in root.iter():
+            tg = _ltag(el.tag)
+            if tg not in ("rect", "circle", "ellipse", "polygon", "polyline", "line", "path", "text", "use"):
+                continue
+            if _is_hidden(el):
+                continue
+            st = _eff_style(el)
+            m = _ctm(el, pm)
+            ms = max(0.2, math.hypot(m[0], m[1]) or 1.0)
+            z += 0.01
+
+            try:
+                if tg == "use":
+                    href = (el.attrib.get("href") or el.attrib.get("{http://www.w3.org/1999/xlink}href") or "").lstrip("#")
+                    ref_el = defs_by_id.get(href)
+                    if ref_el is not None:
+                        ux, uy = _svg_num(el.attrib.get("x")), _svg_num(el.attrib.get("y"))
+                        um = [m[0], m[1], m[2], m[3], m[4] + m[0]*ux + m[2]*uy, m[5] + m[1]*ux + m[3]*uy]
+                        rst = {**_resolve_el_style(ref_el, css), **st}
+                        _draw_geom(_ltag(ref_el.tag), ref_el, rst, um, z)
+                elif tg == "text":
+                    fs_s = (st.get("font-size") or "").strip()
+                    font_sh = (st.get("font") or "").strip()
+                    if not fs_s and font_sh:
+                        m_fsh = re.search(r"((?:\d+(?:\.\d+)?|\.\d+))\s*(px|pt)\b", font_sh, re.I)
+                        if m_fsh:
+                            fs_s = f"{m_fsh.group(1)}{m_fsh.group(2)}"
+                    fs_u = _svg_num(fs_s, 8.0) * ((4.0 / 3.0) if fs_s.lower().endswith("pt") else 1.0)
+                    fs = max(4.5, min(28.0, fs_u * ms * pt_scale))
+                    anc = (el.attrib.get("text-anchor") or st.get("text-anchor") or "start").lower()
+                    ha = "center" if anc == "middle" else ("right" if anc == "end" else "left")
+                    fw_raw = str(st.get("font-weight", "")).lower()
+                    fw = "bold" if (fw_raw in ("bold", "600", "700", "800") or bool(re.search(r"\b(?:bold|[6789]00)\b", font_sh, re.I))) else "normal"
+                    rot = -math.degrees(math.atan2(m[1], m[0]))
+                    fc_t = _parse_svg_color_safe(st.get("fill", "#0F172A"), "#0F172A")
+                    base_x, base_y = _svg_num(el.attrib.get("x")), _svg_num(el.attrib.get("y"))
+                    tspans = [ch for ch in list(el) if _ltag(ch.tag) == "tspan" and ("x" in ch.attrib or "y" in ch.attrib or "dy" in ch.attrib)]
+                    if tspans and not (el.text or "").strip() and any("x" in ts.attrib or "y" in ts.attrib for ts in tspans):
+                        cur_x, cur_y = base_x, base_y
+                        for ts in tspans:
+                            st_ts = _resolve_el_style(ts, css)
+                            fs_ts_s = (st_ts.get("font-size") or "").strip()
+                            fs_ts_sl = fs_ts_s.lower()
+                            if not fs_ts_s:
+                                fs_ts_u = fs_u
+                            elif fs_ts_sl.endswith("%"):
+                                fs_ts_u = (_svg_num(fs_ts_sl[:-1], 100.0) / 100.0) * fs_u
+                            elif fs_ts_sl.endswith("em"):
+                                fs_ts_u = _svg_num(fs_ts_sl[:-2], 1.0) * fs_u
+                            elif fs_ts_sl.endswith("pt"):
+                                fs_ts_u = _svg_num(fs_ts_sl[:-2], fs_u) * (4.0 / 3.0)
+                            else:
+                                fs_ts_u = _svg_num(fs_ts_s, fs_u)
+                            fs_ts = max(4.5, min(28.0, fs_ts_u * ms * pt_scale))
+                            fw_ts_raw = str(st_ts.get("font-weight", "")).lower()
+                            fw_ts = ("bold" if fw_ts_raw in ("bold", "600", "700", "800") else "normal") if fw_ts_raw else fw
+                            fc_ts = _parse_svg_color_safe(st_ts.get("fill", ""), fc_t) if st_ts.get("fill") else fc_t
+                            if "x" in ts.attrib: cur_x = _svg_num(ts.attrib.get("x"), cur_x)
+                            if "y" in ts.attrib: cur_y = _svg_num(ts.attrib.get("y"), cur_y)
+                            if "dy" in ts.attrib:
+                                dy_s = str(ts.attrib.get("dy") or "0").strip()
+                                cur_y += (_svg_num(dy_s[:-2]) * fs_ts_u) if dy_s.endswith("em") else _svg_num(dy_s)
+                            t_ln = _svg_inline_to_mpl(ts, fs_ts_u).strip()
+                            if t_ln:
+                                tx, ty = _pt(m, cur_x, cur_y)
+                                ax.text(tx, ty, t_ln, ha=ha, va="baseline", fontsize=fs_ts, fontweight=fw_ts, color=fc_ts, rotation=rot, rotation_mode="anchor", zorder=z + 20.0)
+                    else:
+                        txt = _svg_inline_to_mpl(el, fs_u).strip()
+                        if txt:
+                            tx, ty = _pt(m, base_x, base_y)
+                            ax.text(tx, ty, txt, ha=ha, va="baseline", fontsize=fs, fontweight=fw, color=fc_t, rotation=rot, rotation_mode="anchor", zorder=z + 20.0)
+                else:
+                    _draw_geom(tg, el, st, m, z)
+            except Exception:
+                continue
 
         for fmt, out_p in targets.items():
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1533,72 +1789,59 @@ def _export_matplotlib(layout: FigureLayout, targets: dict[str, Path], dpi: int,
         return results, "", f"matplotlib_error: {exc}"
 
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
 def _pdf_esc(s: str) -> str:
     clean = "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in s)
     return clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def _export_fallback_pdf(
-    layout: FigureLayout,
+    svg_path: Path,
     pdf_path: Path,
     w_mm: Optional[float] = None,
     h_mm: Optional[float] = None,
 ) -> bool:
-    """Write a minimal valid PDF 1.4 with vector rectangles and selectable Helvetica text (degraded)."""
-    w, h = layout.width_pt, layout.height_pt
-    eff_w_mm = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
-    eff_h_mm = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
-    out_w = eff_w_mm * PT_PER_MM
-    out_h = eff_h_mm * PT_PER_MM
-    scale_x = out_w / max(1.0, w)
-    scale_y = out_h / max(1.0, h)
-    cmds: list[str] = ["q", f"{scale_x:.6f} 0 0 {scale_y:.6f} 0 0 cm", "1 1 1 rg", f"0 0 {w:.2f} {h:.2f} re f"]
+    """Pure-Python stdlib degraded PDF 1.4 writer parsing rectangles and selectable text directly from SVG."""
+    from .svgin import _DEFS_CONTAINERS, _ltag, extract_svg_element_text
 
-    def y_pdf(y_svg: float) -> float:
-        return h - y_svg
+    root = ET.parse(svg_path).getroot()
+    pm = {c: pr for pr in root.iter() for c in pr}
+    def _in_defs(el: ET.Element) -> bool:
+        cur: Optional[ET.Element] = el
+        while cur is not None:
+            if _ltag(cur.tag) in _DEFS_CONTAINERS:
+                return True
+            cur = pm.get(cur)
+        return False
 
-    # Groups
-    for g in layout.groups:
-        r, gr, b = _hex_to_rgb(g.stroke, (100, 116, 139))
-        cmds.append(f"{r/255:.3f} {gr/255:.3f} {b/255:.3f} RG 1 w [4 3] 0 d")
-        cmds.append(f"{g.rect.x:.2f} {y_pdf(g.rect.y2):.2f} {g.rect.w:.2f} {g.rect.h:.2f} re S [] 0 d")
-        cmds.append("0.1 0.1 0.2 rg BT /F1 8 Tf "
-                    f"{g.header_rect.x + 6:.2f} {y_pdf(g.header_rect.cy) - 3:.2f} Td "
-                    f"({_pdf_esc(' '.join(g.label_lines))}) Tj ET")
-
-    # Nodes
-    for n in layout.nodes:
-        fr, fg, fb = _hex_to_rgb(n.fill, (241, 245, 249))
-        sr, sg, sb = _hex_to_rgb(n.stroke, (51, 65, 85))
-        cmds.append(f"{fr/255:.3f} {fg/255:.3f} {fb/255:.3f} rg {sr/255:.3f} {sg/255:.3f} {sb/255:.3f} RG 1.2 w")
-        cmds.append(f"{n.rect.x:.2f} {y_pdf(n.rect.y2):.2f} {n.rect.w:.2f} {n.rect.h:.2f} re B")
-        cmds.append("0.06 0.09 0.16 rg")
-        for idx_l, ln in enumerate(n.lines):
-            ly = n.rect.y + 12.0 + idx_l * n.line_height
-            cmds.append(f"BT /F1 {max(6.0, n.font_size):.1f} Tf {n.rect.x + 6:.2f} {y_pdf(ly):.2f} Td ({_pdf_esc(ln)}) Tj ET")
-
-    # Edges
-    for e in layout.edges:
-        if len(e.points) >= 2:
-            sr, sg, sb = _hex_to_rgb(e.stroke, (37, 99, 235))
-            cmds.append(f"{sr/255:.3f} {sg/255:.3f} {sb/255:.3f} RG 1.2 w")
-            p0 = e.points[0]
-            path_s = [f"{p0[0]:.2f} {y_pdf(p0[1]):.2f} m"]
-            for pt in e.points[1:]:
-                path_s.append(f"{pt[0]:.2f} {y_pdf(pt[1]):.2f} l")
-            cmds.append(" ".join(path_s) + " S")
-            if e.label_rect and e.label_text:
-                cmds.append(f"0.15 0.20 0.30 rg BT /F1 7 Tf {e.label_rect.x + 2:.2f} {y_pdf(e.label_rect.cy) - 2:.2f} Td ({_pdf_esc(e.label_text)}) Tj ET")
-
-    # Title & Caption
-    if layout.title_rect and layout.title_lines:
-        cmds.append(f"0.06 0.09 0.16 rg BT /F1 11 Tf {layout.title_rect.x:.2f} {y_pdf(layout.title_rect.cy):.2f} Td ({_pdf_esc(' '.join(layout.title_lines))}) Tj ET")
-    if layout.caption_rect and layout.caption_lines:
-        cmds.append(f"0.25 0.30 0.38 rg BT /F1 7 Tf {layout.caption_rect.x:.2f} {y_pdf(layout.caption_rect.y + 10):.2f} Td ({_pdf_esc(' '.join(layout.caption_lines))}) Tj ET")
-
+    vx, vy, vw, vh = _svg_viewbox(root)
+    nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
+    ew = float(w_mm) if (w_mm is not None and w_mm > 10.0) else nat_w
+    eh = float(h_mm) if (h_mm is not None and h_mm > 10.0) else nat_h
+    out_w, out_h = ew * PT_PER_MM, eh * PT_PER_MM
+    sx, sy = out_w / max(1.0, vw), out_h / max(1.0, vh)
+    cmds: list[str] = ["q", f"{sx:.6f} 0 0 {sy:.6f} 0 0 cm", "1 1 1 rg", f"0 0 {vw:.2f} {vh:.2f} re f"]
+    for el in root.iter():
+        if _in_defs(el):
+            continue
+        tg = _ltag(el.tag)
+        if tg == "rect":
+            rw0, rh0 = _svg_num(el.attrib.get("width")), _svg_num(el.attrib.get("height"))
+            if rw0 > 0 and rh0 > 0:
+                m = _ctm(el, pm)
+                p0 = _pt(m, _svg_num(el.attrib.get("x")), _svg_num(el.attrib.get("y")))
+                p1 = _pt(m, _svg_num(el.attrib.get("x")) + rw0, _svg_num(el.attrib.get("y")) + rh0)
+                x, y, w, h = min(p0[0], p1[0]) - vx, min(p0[1], p1[1]) - vy, abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
+                sr, sg, sb = _hex_to_rgb(el.attrib.get("stroke", ""), (71, 85, 105))
+                cmds.append(f"{sr/255:.3f} {sg/255:.3f} {sb/255:.3f} RG 0.9 w {x:.2f} {vh - (y + h):.2f} {w:.2f} {h:.2f} re S")
+        elif tg == "text":
+            txt = extract_svg_element_text(el)
+            if txt:
+                m = _ctm(el, pm)
+                t_pos = next((c for c in list(el) if _ltag(c.tag) == "tspan" and ("x" in c.attrib or "y" in c.attrib)), el) if ("x" not in el.attrib and "y" not in el.attrib) else el
+                px, py = _pt(m, _svg_num(t_pos.attrib.get("x")), _svg_num(t_pos.attrib.get("y")))
+                x, y = px - vx, py - vy
+                fs = max(6.0, min(16.0, _svg_num(el.attrib.get("font-size"), 8.0)))
+                cmds.append(f"0.06 0.09 0.16 rg BT /F1 {fs:.1f} Tf {max(2.0, x):.2f} {max(2.0, vh - y):.2f} Td ({_pdf_esc(txt[:120])}) Tj ET")
     cmds.append("Q")
     stream = ("\n".join(cmds) + "\n").encode("latin-1")
     objs = [
@@ -1618,53 +1861,95 @@ def _export_fallback_pdf(
     for off in offsets[1:]:
         buf.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
     buf.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1"))
-
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     pdf_path.write_bytes(bytes(buf))
     return True
 
 
-def _export_fallback_png(layout: FigureLayout, png_path: Path, dpi: int = 300, w_mm: Optional[float] = None, h_mm: Optional[float] = None) -> bool:
-    """Pure-Python stdlib degraded PNG writer drawing boxes, edges, and 5x7 bitmap labels."""
-    ew = float(w_mm) if (w_mm is not None and w_mm > 10.0) else layout.width_mm
-    eh = float(h_mm) if (h_mm is not None and h_mm > 10.0) else layout.height_mm
-    w, h = max(64, int(round((ew / MM_PER_INCH) * dpi))), max(64, int(round((eh / MM_PER_INCH) * dpi)))
-    sx, sy = w / max(1.0, layout.width_pt), h / max(1.0, layout.height_pt)
+def _export_fallback_png(
+    svg_path: Path,
+    png_path: Path,
+    dpi: int = 300,
+    w_mm: Optional[float] = None,
+    h_mm: Optional[float] = None,
+) -> bool:
+    """Pure-Python stdlib degraded PNG writer drawing SVG rects and 5x7 bitmap labels."""
+    from .svgin import _DEFS_CONTAINERS, _ltag, extract_svg_element_text
+
+    root = ET.parse(svg_path).getroot()
+    pm = {c: pr for pr in root.iter() for c in pr}
+    def _in_defs_p(el: ET.Element) -> bool:
+        cur: Optional[ET.Element] = el
+        while cur is not None:
+            if _ltag(cur.tag) in _DEFS_CONTAINERS:
+                return True
+            cur = pm.get(cur)
+        return False
+    vx, vy, vw, vh = _svg_viewbox(root)
+    nat_w, nat_h = _svg_dimensions_mm(svg_path, None)
+    ew = float(w_mm) if (w_mm is not None and w_mm > 10.0) else nat_w
+    eh = float(h_mm) if (h_mm is not None and h_mm > 10.0) else nat_h
+    w = max(64, int(round((ew / MM_PER_INCH) * dpi)))
+    h = max(64, int(round((eh / MM_PER_INCH) * dpi)))
+    sx, sy = w / max(1.0, vw), h / max(1.0, vh)
     buf, stride = bytearray([255] * (w * h * 3)), w * 3
+
     def fill_rect(x1: int, y1: int, x2: int, y2: int, col: tuple[int, int, int]) -> None:
         x1, x2, y1, y2 = max(0, x1), min(w, x2), max(0, y1), min(h, y2)
-        if x1 >= x2 or y1 >= y2: return
+        if x1 >= x2 or y1 >= y2:
+            return
         rb = bytes(col) * (x2 - x1)
-        for y in range(y1, y2): off = y * stride + x1 * 3; buf[off : off + len(rb)] = rb
+        for yy in range(y1, y2):
+            off = yy * stride + x1 * 3
+            buf[off : off + len(rb)] = rb
+
     def stroke_rect(x1: int, y1: int, x2: int, y2: int, col: tuple[int, int, int], t: int = 2) -> None:
-        fill_rect(x1, y1, x2, y1 + t, col); fill_rect(x1, y2 - t, x2, y2, col); fill_rect(x1, y1, x1 + t, y2, col); fill_rect(x2 - t, y1, x2, y2, col)
-    def draw_text(text: str, rx1: int, ry1: int, rx2: int, ry2: int, col: tuple[int, int, int] = (15, 23, 42)) -> None:
-        s = text.upper().strip() or "LABEL"; sc = max(1, min(3, max(8, ry2 - ry1 - 4) // 9)); cw = 6 * sc
-        s = s[:max(1, max(8, rx2 - rx1 - 6) // cw)]; tx = rx1 + max(3, (rx2 - rx1 - len(s) * cw) // 2); ty = ry1 + max(2, (ry2 - ry1 - 7 * sc) // 2)
+        fill_rect(x1, y1, x2, y1 + t, col)
+        fill_rect(x1, y2 - t, x2, y2, col)
+        fill_rect(x1, y1, x1 + t, y2, col)
+        fill_rect(x2 - t, y1, x2, y2, col)
+
+    def draw_text(text: str, tx: int, ty: int, col: tuple[int, int, int] = (15, 23, 42)) -> None:
+        s = (text.upper().strip() or "LABEL")[:32]
+        sc = max(1, min(3, int(round(sx * 0.7))))
+        cw = 6 * sc
         for ch in s:
             for ri, bits in enumerate(_FONT_5X7.get(ch, _FONT_5X7["-"])):
                 for ci in range(5):
-                    if bits & (1 << (4 - ci)): fill_rect(tx + ci * sc, ty + ri * sc, tx + (ci + 1) * sc, ty + (ri + 1) * sc, col)
+                    if bits & (1 << (4 - ci)):
+                        fill_rect(tx + ci * sc, ty + ri * sc, tx + (ci + 1) * sc, ty + (ri + 1) * sc, col)
             tx += cw
-    for g in layout.groups:
-        x1, y1, x2, y2 = int(g.rect.x*sx), int(g.rect.y*sy), int(g.rect.x2*sx), int(g.rect.y2*sy)
-        fill_rect(x1, y1, x2, y2, _hex_to_rgb(g.fill, (248, 250, 252))); stroke_rect(x1, y1, x2, y2, _hex_to_rgb(g.stroke, (100, 116, 139)), t=max(2, int(sx)))
-        draw_text(" ".join(g.label_lines), int(g.header_rect.x*sx), int(g.header_rect.y*sy), int(g.header_rect.x2*sx), int(g.header_rect.y2*sy), _hex_to_rgb(g.header_text, (30, 41, 59)))
-    for n in layout.nodes:
-        x1, y1, x2, y2 = int(n.rect.x*sx), int(n.rect.y*sy), int(n.rect.x2*sx), int(n.rect.y2*sy)
-        fill_rect(x1, y1, x2, y2, _hex_to_rgb(n.fill, (241, 245, 249))); stroke_rect(x1, y1, x2, y2, _hex_to_rgb(n.stroke, (37, 99, 235)), t=max(2, int(sx)))
-        draw_text(" ".join(n.lines), x1, y1, x2, y2, _hex_to_rgb(n.text_color, (15, 23, 42)))
-    for e in layout.edges:
-        col, t = _hex_to_rgb(e.stroke, (37, 99, 235)), max(2, int(round(1.5 * sx)))
-        for i in range(len(e.points) - 1):
-            ax, ay, bx, by = int(e.points[i][0]*sx), int(e.points[i][1]*sy), int(e.points[i+1][0]*sx), int(e.points[i+1][1]*sy)
-            fill_rect(min(ax, bx), min(ay, by), max(ax, bx) + t, max(ay, by) + t, col)
-        if e.label_rect and e.label_text:
-            lx1, ly1, lx2, ly2 = int(e.label_rect.x*sx), int(e.label_rect.y*sy), int(e.label_rect.x2*sx), int(e.label_rect.y2*sy)
-            fill_rect(lx1, ly1, lx2, ly2, (255, 255, 255)); draw_text(e.label_text, lx1, ly1, lx2, ly2, (30, 41, 59))
-    png_path.parent.mkdir(parents=True, exist_ok=True); png_path.write_bytes(encode_rgb_png(w, h, bytes(buf), dpi=dpi)); return True
 
-
+    for el in root.iter():
+        if _in_defs_p(el):
+            continue
+        tg = _ltag(el.tag)
+        if tg == "rect" and el.attrib.get("id") != "canvas-bg":
+            rw0, rh0 = _svg_num(el.attrib.get("width")), _svg_num(el.attrib.get("height"))
+            if rw0 <= 0 or rh0 <= 0:
+                continue
+            m = _ctm(el, pm)
+            p0 = _pt(m, _svg_num(el.attrib.get("x")), _svg_num(el.attrib.get("y")))
+            p1 = _pt(m, _svg_num(el.attrib.get("x")) + rw0, _svg_num(el.attrib.get("y")) + rh0)
+            x1, y1 = int((min(p0[0], p1[0]) - vx) * sx), int((min(p0[1], p1[1]) - vy) * sy)
+            x2, y2 = int((max(p0[0], p1[0]) - vx) * sx), int((max(p0[1], p1[1]) - vy) * sy)
+            if x2 - x1 > 4 and y2 - y1 > 4:
+                f_raw = (el.attrib.get("fill") or "").strip().lower()
+                s_raw = (el.attrib.get("stroke") or "").strip().lower()
+                if f_raw not in ("none", "transparent"):
+                    fill_rect(x1, y1, x2, y2, _hex_to_rgb(el.attrib.get("fill", ""), (241, 245, 249)))
+                if s_raw not in ("", "none", "transparent"):
+                    stroke_rect(x1, y1, x2, y2, _hex_to_rgb(el.attrib.get("stroke", ""), (51, 65, 85)), t=max(2, int(sx)))
+        elif tg == "text":
+            txt = extract_svg_element_text(el)
+            if txt:
+                m = _ctm(el, pm)
+                t_pos = next((c for c in list(el) if _ltag(c.tag) == "tspan" and ("x" in c.attrib or "y" in c.attrib)), el) if ("x" not in el.attrib and "y" not in el.attrib) else el
+                px, py = _pt(m, _svg_num(t_pos.attrib.get("x")), _svg_num(t_pos.attrib.get("y")))
+                draw_text(txt, int((px - vx) * sx), int((py - vy) * sy))
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    png_path.write_bytes(encode_rgb_png(w, h, bytes(buf), dpi=dpi))
+    return True
 def _disabled_set(disabled_routes: Optional[set[str]]) -> set[str]:
     out = {r.strip().lower() for r in (disabled_routes or set()) if r.strip()}
     env_val = os.environ.get("FIG_DISABLE_ROUTES", "")
@@ -1677,7 +1962,7 @@ def export_figure(
     svg_path: Path,
     out_dir: Path,
     *,
-    layout: Optional[FigureLayout] = None,
+    layout: Optional[Any] = None,
     bound_panels: Optional[list[Any]] = None,
     formats: Optional[list[str]] = None,
     dpi: int = 300,
@@ -1787,13 +2072,14 @@ def export_figure(
                 if need_d.is_file():
                     need_d.unlink()
 
-    _svg_has_markers = False
+    _svg_has_complex = False
     try:
-        _svg_has_markers = "<marker" in svg_path.read_text(encoding="utf-8-sig", errors="replace").lower()
+        _svg_low = svg_path.read_text(encoding="utf-8-sig", errors="replace").lower()
+        _svg_has_complex = any(tok in _svg_low for tok in ("<marker", "<pattern", "<mask", "<filter"))
     except Exception:
         pass
     if (
-        _svg_has_markers
+        _svg_has_complex
         and "svg_tools" not in disabled
         and "pymupdf" not in disabled
         and ((png_target and not png_done) or (pdf_target and not pdf_done))
@@ -1833,7 +2119,7 @@ def export_figure(
                 need_d.write_bytes(_chr_pdf_bak[0])
                 attempts_pdf.append(f"chromium({_chr_pdf_bak[1]}):restored_embedded")
                 pdf_done = ExportItem("pdf", need_d, True, "chromium", _chr_pdf_bak[1], False, "", list(attempts_pdf))
-            elif d_ok and _validate_pdf(need_d, require_embedded=False) and (layout is None or "matplotlib" in disabled):
+            elif d_ok and _validate_pdf(need_d, require_embedded=False) and ("matplotlib" in disabled):
                 attempts_pdf.append(f"pymupdf({ver}):ok_no_embed_fallback")
                 pdf_done = ExportItem("pdf", need_d, True, "pymupdf", ver, False, "", list(attempts_pdf))
             else:
@@ -1841,14 +2127,14 @@ def export_figure(
                 if need_d.is_file():
                     need_d.unlink()
 
-    if "matplotlib" not in disabled and layout is not None:
+    if "matplotlib" not in disabled:
         mpl_targets: dict[str, Path] = {}
         if png_target and not png_done:
             mpl_targets["png"] = png_target
         if pdf_target and not pdf_done:
             mpl_targets["pdf"] = pdf_target
         if mpl_targets:
-            res_map, ver, err = _export_matplotlib(layout, mpl_targets, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
+            res_map, ver, err = _export_matplotlib(svg_path, mpl_targets, dpi, w_mm=w_mm, h_mm=h_mm)
             if "png" in mpl_targets:
                 if res_map.get("png") and _validate_png(mpl_targets["png"]):
                     attempts_png.append(f"matplotlib({ver}):ok")
@@ -1866,17 +2152,17 @@ def export_figure(
                     if mpl_targets["pdf"].is_file():
                         mpl_targets["pdf"].unlink()
 
-    if "fallback" not in disabled and layout is not None:
+    if "fallback" not in disabled:
         if png_target and not png_done:
             try:
-                _export_fallback_png(layout, png_target, dpi=dpi, w_mm=w_mm, h_mm=h_mm)
+                _export_fallback_png(svg_path, png_target, dpi=dpi, w_mm=w_mm, h_mm=h_mm)
                 attempts_png.append("fallback(stdlib):ok_degraded")
                 png_done = ExportItem("png", png_target, True, "fallback", "stdlib", True, "", list(attempts_png))
             except Exception as exc:
                 attempts_png.append(f"fallback:{exc}")
         if pdf_target and not pdf_done:
             try:
-                _export_fallback_pdf(layout, pdf_target, w_mm=w_mm, h_mm=h_mm)
+                _export_fallback_pdf(svg_path, pdf_target, w_mm=w_mm, h_mm=h_mm)
                 attempts_pdf.append("fallback(stdlib):ok_degraded")
                 pdf_done = ExportItem("pdf", pdf_target, True, "fallback", "stdlib", True, "", list(attempts_pdf))
             except Exception as exc:
@@ -1927,8 +2213,8 @@ def export_figure(
                         ef_attempts.append(f"gs:{exc}")
                 if ef_done is None and not pdftops_bin and not gs_bin:
                     ef_attempts.append("eps:pdftops_and_gs_not_found")
-        if ef_done is None and "matplotlib" not in disabled and layout is not None:
-            res_ef, ver_ef, err_ef = _export_matplotlib(layout, {ef: ef_path}, dpi, bound_panels=bound_panels, w_mm=w_mm, h_mm=h_mm)
+        if ef_done is None and "matplotlib" not in disabled:
+            res_ef, ver_ef, err_ef = _export_matplotlib(svg_path, {ef: ef_path}, dpi, w_mm=w_mm, h_mm=h_mm)
             ok_ef = bool(res_ef.get(ef)) and ef_path.is_file() and ef_path.stat().st_size > 100
             ef_attempts.append(f"matplotlib:{'ok' if ok_ef else (err_ef or 'fail')}")
             ef_done = ExportItem(ef, ef_path if ok_ef else None, ok_ef, "matplotlib" if ok_ef else "none", ver_ef if ok_ef else "", False, "" if ok_ef else (err_ef or "matplotlib_failed"), ef_attempts)
@@ -1994,8 +2280,12 @@ def make_difference_png(before_png: Path, after_png: Path, diff_out: Path, dpi: 
         with Image.open(before_png) as bi, Image.open(after_png) as ai:
             br, ar = _rgb_w(bi), _rgb_w(ai); tw = min(1200, max(br.width, ar.width))
             if br.width != tw and br.width > 0: br = br.resize((tw, max(1, int(round(br.height*tw/br.width)))), Image.LANCZOS)
-            th = br.height
-            if ar.size != (tw, th): ar = ar.resize((tw, th), Image.LANCZOS)
+            if ar.width != tw and ar.width > 0: ar = ar.resize((tw, max(1, int(round(ar.height*tw/ar.width)))), Image.LANCZOS)
+            th = max(br.height, ar.height)
+            if br.height < th:
+                pb = Image.new("RGB", (tw, th), (255, 255, 255)); pb.paste(br, (0, 0)); br = pb
+            if ar.height < th:
+                pa = Image.new("RGB", (tw, th), (255, 255, 255)); pa.paste(ar, (0, 0)); ar = pa
             dr, dg, db = ImageChops.difference(br, ar).split()
             m = ImageChops.lighter(ImageChops.lighter(dr, dg), db).point(lambda v: 255 if v > 12 else 0)
             bb, nc = m.getbbox(), int(m.histogram()[255])

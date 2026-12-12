@@ -20,8 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from .layout import FigureLayout, Rect
-
 MM_PER_INCH = 25.4
 PT_PER_MM = 72.0 / 25.4
 
@@ -251,7 +249,7 @@ def _box_has_ink(
 def measure_png(
     png_path: Path,
     *,
-    layout: Optional[FigureLayout] = None,
+    layout: Optional[Any] = None,
     expected_width_mm: Optional[float] = None,
     expected_height_mm: Optional[float] = None,
     target_dpi: int = 300,
@@ -274,7 +272,23 @@ def measure_png(
             "decoder": "none",
         }
 
-    w, h, rgb, decoder = _decode_png_rgb(png_path, pure_python=pure_python)
+    try:
+        w, h, rgb, decoder = _decode_png_rgb(png_path, pure_python=pure_python)
+    except Exception as exc:
+        return {
+            "exists": True,
+            "valid": False,
+            "error": str(exc),
+            "width_px": int(meta.width),
+            "height_px": int(meta.height),
+            "dpi_x": meta.dpi_x,
+            "dpi_y": meta.dpi_y,
+            "blank": True,
+            "black_frac": 0.0,
+            "label_ink": {},
+            "missing_ink_ids": [],
+            "decoder": "error",
+        }
     # Whole-canvas ink & over-black check (sample stride 4)
     total_ink = 0
     black_px = 0
@@ -301,7 +315,7 @@ def measure_png(
         sx = w / layout.width_pt
         sy = h / layout.height_pt
 
-        def check_rect(eid: str, r: Rect) -> None:
+        def check_rect(eid: str, r: Any) -> None:
             # Inset slightly so box border strokes don't count as text ink
             pad_x = min(4.0, r.w * 0.12)
             pad_y = min(3.0, r.h * 0.15)
@@ -501,6 +515,7 @@ def measure_pdf(
                 missing_glyphs = text.count("\ufffd") + text.count("\x00")
             info = {
                 "valid": True,
+                "pages": len(doc),
                 "page_width_mm": w_mm,
                 "page_height_mm": h_mm,
                 "fonts": fonts,
@@ -540,6 +555,7 @@ def measure_pdf(
                 fonts = raw_info.get("fonts", [])
             info = {
                 "valid": True,
+                "pages": len(reader.pages),
                 "page_width_mm": w_mm,
                 "page_height_mm": h_mm,
                 "fonts": fonts,
@@ -553,7 +569,8 @@ def measure_pdf(
     compact_pdf = re.sub(r"[\s\-_/]+", "", text_norm)
     label_hits: dict[str, bool] = {}
     if expected_labels:
-        for eid, lbl in expected_labels.items():
+        exp_items = expected_labels.items() if isinstance(expected_labels, dict) else [(f"lbl_{i}", str(v)) for i, v in enumerate(expected_labels)]
+        for eid, lbl in exp_items:
             lnorm = _normalize_search(lbl)
             if not lnorm:
                 label_hits[eid] = True
@@ -573,6 +590,7 @@ def measure_pdf(
     out_pdf: dict[str, Any] = {
         "exists": True,
         "valid": bool(info.get("valid")),
+        "pages": int(info.get("pages") or (1 if info.get("valid") else 0)),
         "page_width_mm": info.get("page_width_mm", 0.0),
         "page_height_mm": info.get("page_height_mm", 0.0),
         "fonts": fonts_list,
@@ -597,10 +615,13 @@ def _local_tag(tag: str) -> str:
 def _parse_svg_len_mm(val: str) -> Optional[float]:
     if not val:
         return None
-    m = re.match(r"^\s*([0-9.]+)\s*(mm|cm|in|pt|px)?\s*$", val.strip())
+    m = re.match(r"^\s*((?:\d+(?:\.\d+)?|\.\d+))\s*(mm|cm|in|pt|px)?\s*$", val.strip())
     if not m:
         return None
-    num = float(m.group(1))
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
     unit = (m.group(2) or "px").lower()
     if unit == "mm":
         return num
@@ -697,16 +718,21 @@ def measure_svg(
             top_layers.append(child.attrib["id"])
 
     required_layers = (
-        ["layer-background", "layer-groups", "layer-nodes", "layer-edges", "layer-annotations"]
+        ["layer-background", "layer-nodes", "layer-edges", "layer-annotations"]
         if require_standard_layers
         else []
     )
     missing_layers = [ly for ly in required_layers if ly not in top_layers]
+    if require_standard_layers and not ("layer-compartments" in top_layers or "layer-groups" in top_layers):
+        missing_layers.append("layer-compartments")
 
     w_mm = _parse_svg_len_mm(root.attrib.get("width", ""))
     h_mm = _parse_svg_len_mm(root.attrib.get("height", ""))
     if (w_mm is None or h_mm is None) and root.attrib.get("viewBox"):
-        vb = [float(x) for x in re.split(r"[\s,]+", root.attrib["viewBox"].strip()) if x]
+        try:
+            vb = [float(x) for x in re.split(r"[\s,]+", root.attrib["viewBox"].strip()) if x]
+        except ValueError:
+            vb = []
         if len(vb) == 4:
             # Our viewBox is in pt when width/height are mm; fallback assumes px=96dpi
             w_mm = w_mm or round(vb[2] / PT_PER_MM, 2)
@@ -731,336 +757,3 @@ def measure_svg(
 # ---------------------------------------------------------------------------
 # Compliance profile (LY1-LY7, ED1-ED4, EX1-EX7) with target provenance
 # ---------------------------------------------------------------------------
-
-def build_compliance_checks(
-    *,
-    svg_info: dict[str, Any],
-    png_info: Optional[dict[str, Any]],
-    pdf_info: Optional[dict[str, Any]],
-    layout: Optional[FigureLayout] = None,
-    requested_formats: Optional[list[str]] = None,
-    requested_color_mode: str = "RGB",
-    target_dpi: int = 300,
-    target_width_mm: Optional[float] = None,
-    max_height_mm: Optional[float] = None,
-    target_min_font_pt: float = 5.0,
-    target_min_stroke_pt: float = 0.5,
-    target_source: str = "default",
-    format_paths: Optional[dict[str, Path]] = None,
-    png_degraded: bool = False,
-    pdf_degraded: bool = False,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Optional[bool]]]]:
-    """Produce structured LY1-LY7, ED1-ED4, EX1-EX7 compliance checks and per-element export_check."""
-    checks: list[dict[str, Any]] = []
-    req_fmts = [f.lower() for f in (requested_formats or ["svg", "png", "pdf"])]
-    fpaths = format_paths or {}
-
-    # --- Layout checks LY1-LY7 ---
-    if layout is not None:
-        m = layout.metrics
-        checks.append({
-            "id": "LY1", "target": "zero node, group, or edge-label overlap", "target_source": target_source,
-            "method": "layout_geometry", "expected": "0 overlaps",
-            "observed": (
-                f"node_overlaps={m.node_overlaps}, group_overlaps={m.group_overlaps}, "
-                f"label_overlaps={m.label_overlaps}, label_node_overlaps={m.label_node_overlaps}"
-            ),
-            "verdict": (
-                "pass"
-                if (m.node_overlaps == 0 and m.group_overlaps == 0 and m.label_overlaps == 0 and m.label_node_overlaps == 0)
-                else "fail"
-            ),
-        })
-        checks.append({
-            "id": "LY2", "target": "zero text overflow outside boxes", "target_source": target_source,
-            "method": "layout_typography", "expected": "0 overflows",
-            "observed": f"text_overflows={m.text_overflows}",
-            "verdict": "pass" if m.text_overflows == 0 else "fail",
-        })
-        checks.append({
-            "id": "LY3", "target": "zero edges passing through nodes", "target_source": target_source,
-            "method": "edge_segment_intersection", "expected": "0 edges_through_nodes",
-            "observed": f"edges_through_nodes={m.edges_through_nodes}",
-            "verdict": "pass" if m.edges_through_nodes == 0 else "fail",
-        })
-        checks.append({
-            "id": "LY4", "target": "minimal edge crossings", "target_source": target_source,
-            "method": "segment_crossing_count", "expected": "<=2 crossings",
-            "observed": f"edge_crossings={m.edge_crossings}",
-            "verdict": "pass" if m.edge_crossings <= 2 else "warn",
-        })
-        checks.append({
-            "id": "LY5", "target": "all elements inside canvas bounds", "target_source": target_source,
-            "method": "canvas_bounds_check", "expected": "0 bounds_violations",
-            "observed": f"bounds_violations={m.bounds_violations}",
-            "verdict": "pass" if m.bounds_violations == 0 else "fail",
-        })
-        print_scale = (
-            min(1.0, float(target_width_mm) / float(layout.width_mm))
-            if (target_width_mm and target_width_mm > 10.0 and layout.width_mm > 0)
-            else 1.0
-        )
-        eff_min_font = m.min_font_pt * print_scale
-        eff_min_stroke = m.min_stroke_pt * print_scale
-        font_obs = (
-            f"{eff_min_font:.2f} pt"
-            if print_scale >= 0.995
-            else f"{eff_min_font:.2f} pt printed ({m.min_font_pt:.2f} pt raw * {print_scale:.2f}x fit to {target_width_mm:.0f}mm)"
-        )
-        stroke_obs = (
-            f"{eff_min_stroke:.2f} pt"
-            if print_scale >= 0.995
-            else f"{eff_min_stroke:.2f} pt printed ({m.min_stroke_pt:.2f} pt raw * {print_scale:.2f}x)"
-        )
-        checks.append({
-            "id": "LY6", "target": f"smallest printed font >= {target_min_font_pt} pt", "target_source": target_source,
-            "method": "layout_font_audit", "expected": f">= {target_min_font_pt} pt",
-            "observed": font_obs,
-            "verdict": "pass" if eff_min_font >= target_min_font_pt - 0.05 else "fail",
-        })
-        checks.append({
-            "id": "LY7", "target": f"thinnest printed stroke >= {target_min_stroke_pt} pt", "target_source": target_source,
-            "method": "layout_stroke_audit", "expected": f">= {target_min_stroke_pt} pt",
-            "observed": stroke_obs,
-            "verdict": "pass" if eff_min_stroke >= target_min_stroke_pt - 0.01 else "fail",
-        })
-        grp_orph = list(getattr(m, "grouped_orphan_ids", []) or [])
-        ly8_vd = "fail" if m.orphan_nodes > 0 else ("warn" if grp_orph else "pass")
-        ly8_obs = (
-            f"orphan_nodes={m.orphan_nodes}: {m.orphan_node_ids[:6]}"
-            if m.orphan_nodes > 0
-            else (f"0 ungrouped orphans; grouped_unlinked={len(grp_orph)}: {grp_orph[:6]}" if grp_orph else "0 orphans")
-        )
-        checks.append({
-            "id": "LY8", "target": "zero disconnected ungrouped orphan nodes in mechanism/workflow diagram", "target_source": target_source,
-            "method": "layout_connectivity_audit", "expected": "0 ungrouped orphan nodes",
-            "observed": ly8_obs,
-            "verdict": ly8_vd,
-        })
-        checks.append({
-            "id": "LY9", "target": "zero edges crossing group header text", "target_source": target_source,
-            "method": "layout_header_clearance_audit", "expected": "0 header collisions",
-            "observed": f"edges_through_group_headers={m.edges_through_group_headers}",
-            "verdict": "pass" if m.edges_through_group_headers == 0 else "fail",
-        })
-        checks.append({
-            "id": "LY10", "target": "zero squished arrowheads on bent orthogonal edges (>= 11.5 pt lead-in)", "target_source": target_source,
-            "method": "layout_arrowhead_standoff_audit", "expected": "0 squished arrowheads",
-            "observed": f"squished_arrowheads={m.squished_arrowheads}",
-            "verdict": "pass" if m.squished_arrowheads == 0 else "fail",
-        })
-        # SC1: Scale-ratio honesty check for structure/proportional figures
-        cap_low = " ".join(layout.caption_lines).lower()
-        claims_prop = (layout.ledger.figure.scale == "proportional") or ("proportional" in cap_low)
-        if layout.scale_true_ratio > 0 and claims_prop:
-            sc1_ok = layout.scale_distortion <= 1.5
-            checks.append({
-                "id": "SC1",
-                "target": "proportional scale claim agrees with rendered geometry",
-                "target_source": target_source,
-                "method": "layout_scale_ratio_audit",
-                "expected": "distortion <= 1.5x or scale=none with 'not to scale'",
-                "observed": (
-                    f"true={layout.scale_true_ratio:.2f}:1 drawn={layout.scale_drawn_ratio:.2f}:1 "
-                    f"(distortion={layout.scale_distortion:.2f}x)"
-                ),
-                "verdict": "pass" if sc1_ok else "fail",
-            })
-
-    # --- SVG Editability checks ED1-ED4 ---
-    if not svg_info.get("exists") or not svg_info.get("valid"):
-        for cid, tgt in (
-            ("ED1", "live SVG text elements"),
-            ("ED2", "unique element IDs"),
-            ("ED3", "semantic SVG layers"),
-            ("ED4", "no raster-only <image> output"),
-        ):
-            checks.append({
-                "id": cid, "target": tgt, "target_source": target_source,
-                "method": "svg_xml_parse", "expected": "valid editable SVG",
-                "observed": svg_info.get("error", "svg_missing"),
-                "verdict": "fail",
-            })
-    else:
-        checks.append({
-            "id": "ED1", "target": "live SVG text elements", "target_source": target_source,
-            "method": "svg_xml_parse", "expected": ">=1 live <text>",
-            "observed": f"{svg_info['live_text_count']} live <text> elements",
-            "verdict": "pass" if svg_info["live_text_count"] >= 1 else "fail",
-        })
-        checks.append({
-            "id": "ED2", "target": "unique element IDs", "target_source": target_source,
-            "method": "svg_xml_parse", "expected": "0 duplicate IDs",
-            "observed": "unique" if svg_info["unique_ids"] else f"duplicates={svg_info['duplicate_ids'][:5]}",
-            "verdict": "pass" if svg_info["unique_ids"] else "fail",
-        })
-        checks.append({
-            "id": "ED3", "target": "semantic SVG layers", "target_source": target_source,
-            "method": "svg_xml_parse", "expected": "required layers present",
-            "observed": f"layers={svg_info['layers']}" if not svg_info["missing_layers"] else f"missing={svg_info['missing_layers']}",
-            "verdict": "pass" if not svg_info["missing_layers"] else "fail",
-        })
-        checks.append({
-            "id": "ED4", "target": "no raster-only <image> output", "target_source": target_source,
-            "method": "svg_xml_parse", "expected": "0 <image> elements",
-            "observed": f"raster_images={svg_info['raster_image_count']}",
-            "verdict": "pass" if svg_info["raster_image_count"] == 0 else "fail",
-        })
-
-    # --- Export checks EX1-EX7 ---
-    nat_w_mm = (layout.width_mm if layout else None) or svg_info.get("width_mm")
-    nat_h_mm = (layout.height_mm if layout else None) or svg_info.get("height_mm")
-    if target_width_mm is not None and target_width_mm > 10.0:
-        w_mm_ref: Optional[float] = float(target_width_mm)
-        h_mm_ref: Optional[float] = (
-            round(float(target_width_mm) * (float(nat_h_mm) / float(nat_w_mm)), 2)
-            if (nat_w_mm and nat_h_mm and float(nat_w_mm) > 0)
-            else nat_h_mm
-        )
-    else:
-        w_mm_ref = nat_w_mm
-        h_mm_ref = nat_h_mm
-
-    if png_info and png_info.get("valid"):
-        dpi_obs = png_info.get("dpi_x") or png_info.get("effective_dpi") or 0.0
-        min_px_w = int(math.floor((w_mm_ref / MM_PER_INCH) * target_dpi * 0.94)) if w_mm_ref else 1
-        ex1_ok = (dpi_obs >= target_dpi - 1.0) and (png_info["width_px"] >= min_px_w)
-        checks.append({
-            "id": "EX1", "target": f"PNG pixel size & DPI >= {target_dpi}", "target_source": target_source,
-            "method": "png_ihdr_phys", "expected": f">= {target_dpi} DPI, width >= {min_px_w}px",
-            "observed": f"{png_info['width_px']}x{png_info['height_px']}px, dpi={dpi_obs}{' (degraded)' if png_degraded else ''}",
-            "verdict": ("warn" if png_degraded else "pass") if ex1_ok else "fail",
-        })
-        miss_ink = png_info.get("missing_ink_ids") or []
-        ex2_ok = (not png_info.get("blank")) and (len(miss_ink) == 0)
-        n_inked = len(png_info.get("label_ink") or {})
-        box_note = f"{n_inked} label box(es) inked" if (layout is not None or n_inked > 0) else "label boxes n/a (patch/custom mode)"
-        checks.append({
-            "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
-            "method": f"png_pixel_scan({png_info.get('decoder')})", "expected": "non-blank, 0 empty label boxes",
-            "observed": (
-                f"non-blank ({png_info.get('total_ink_samples', 0)} ink samples), {box_note}"
-                if ex2_ok
-                else ("blank PNG canvas" if png_info.get("blank") else f"missing ink in {miss_ink[:6]}")
-            ),
-            "verdict": "pass" if ex2_ok else "fail",
-        })
-    else:
-        checks.append({
-            "id": "EX1", "target": f"PNG pixel size & DPI >= {target_dpi}", "target_source": target_source,
-            "method": "png_ihdr_phys", "expected": f">= {target_dpi} DPI",
-            "observed": "PNG not produced",
-            "verdict": "fail" if "png" in req_fmts else "not_run",
-        })
-        checks.append({
-            "id": "EX2", "target": "PNG ink present inside every label box", "target_source": target_source,
-            "method": "png_pixel_scan", "expected": "non-blank, 0 empty label boxes",
-            "observed": "skipped: PNG not produced",
-            "verdict": "not_run",
-        })
-
-    if pdf_info and pdf_info.get("valid"):
-        pw, ph = pdf_info.get("page_width_mm", 0.0), pdf_info.get("page_height_mm", 0.0)
-        size_ok = pw > 10.0 and ph > 10.0
-        if target_width_mm is not None and target_width_mm > 10.0:
-            # Strict workorder/preset physical page width audit (must not exceed target width)
-            size_ok = size_ok and abs(pw - float(target_width_mm)) <= max(4.0, float(target_width_mm) * 0.06)
-            if h_mm_ref:
-                size_ok = size_ok and abs(ph - h_mm_ref) <= max(5.0, h_mm_ref * 0.08)
-        elif w_mm_ref and h_mm_ref:
-            size_ok = size_ok and abs(pw - w_mm_ref) <= max(4.0, w_mm_ref * 0.06) and abs(ph - h_mm_ref) <= max(4.0, h_mm_ref * 0.06)
-        max_h_mm = float(max_height_mm) if (max_height_mm is not None and max_height_mm > 50.0) else 0.0
-        if max_h_mm <= 0.0 and layout is not None:
-            from . import resolve_journal_preset
-            jp = resolve_journal_preset(layout.ledger.figure.journal, layout.ledger.figure.size)
-            if jp and jp.get("max_height_mm"):
-                max_h_mm = float(jp["max_height_mm"])
-        height_over = bool(size_ok and max_h_mm > 50.0 and ph > max_h_mm + 2.0)
-        checks.append({
-            "id": "EX3", "target": "PDF page dimensions match workorder/figure width", "target_source": target_source,
-            "method": f"pdf_mediabox({pdf_info.get('inspector')})",
-            "expected": f"{w_mm_ref:.1f}x{h_mm_ref:.1f} mm" if (w_mm_ref and h_mm_ref) else ">10x10 mm",
-            "observed": (
-                f"{pw:.1f}x{ph:.1f} mm (exceeds preset max_height_mm={max_h_mm:.0f}; consider panels=\"a/(b|c)\")"
-                if height_over
-                else f"{pw:.1f}x{ph:.1f} mm"
-            ),
-            "verdict": ("warn" if height_over else "pass") if size_ok else "fail",
-        })
-        unemb = pdf_info.get("unembedded_fonts") or []
-        fonts_present = len(pdf_info.get("fonts") or []) > 0
-        ex4_ok = fonts_present and (len(unemb) == 0)
-        checks.append({
-            "id": "EX4", "target": "PDF fonts embedded", "target_source": target_source,
-            "method": f"pdf_font_audit({pdf_info.get('inspector')})", "expected": "all fonts embedded",
-            "observed": (
-                f"{len(pdf_info['fonts'])} fonts embedded"
-                if ex4_ok
-                else (f"unembedded={unemb[:5]}" if unemb else "no fonts detected in PDF")
-            ),
-            "verdict": "pass" if ex4_ok else "fail",
-        })
-        if "missing_glyphs" in pdf_info:
-            mg = int(pdf_info.get("missing_glyphs") or 0)
-            checks.append({
-                "id": "EX4b", "target": "PDF glyph integrity (0 missing/tofu glyphs)", "target_source": target_source,
-                "method": "pdf_texttrace_gid", "expected": "0 missing glyphs (gid!=0)",
-                "observed": f"missing_glyphs={mg}",
-                "verdict": "pass" if mg == 0 else "warn",
-            })
-        ex5_ok = pdf_info.get("text_length", 0) > 0
-        lhits = pdf_info.get("label_hits") or {}
-        n_lh_tot = len(lhits)
-        n_lh_ok = sum(1 for v in lhits.values() if v)
-        lh_low = bool(ex5_ok and n_lh_tot >= 4 and (n_lh_ok / n_lh_tot) < 0.70)
-        lh_note = f", {n_lh_ok}/{n_lh_tot} labels found" if n_lh_tot else ""
-        checks.append({
-            "id": "EX5", "target": "PDF has selectable text layer", "target_source": target_source,
-            "method": f"pdf_text_extract({pdf_info.get('inspector')})", "expected": "selectable text > 0 chars",
-            "observed": f"{pdf_info.get('text_length', 0)} chars extracted{lh_note}{' (degraded)' if pdf_degraded else ''}",
-            "verdict": ("warn" if (pdf_degraded or lh_low) else "pass") if ex5_ok else "fail",
-        })
-    else:
-        for cid, tgt in (
-            ("EX3", "PDF page dimensions match figure"),
-            ("EX4", "PDF fonts embedded"),
-            ("EX5", "PDF has selectable text layer"),
-        ):
-            checks.append({
-                "id": cid, "target": tgt, "target_source": target_source,
-                "method": "pdf_inspect", "expected": "valid PDF",
-                "observed": "skipped: PDF not produced",
-                "verdict": "not_run",
-            })
-
-    cmyk_req = requested_color_mode.upper() == "CMYK"
-    checks.append({
-        "id": "EX6", "target": "color mode declared honestly", "target_source": target_source,
-        "method": "color_profile_check", "expected": requested_color_mode.upper(),
-        "observed": "RGB (CMYK out of scope; convert in prepress)" if cmyk_req else "RGB",
-        "verdict": "warn" if cmyk_req else "pass",
-    })
-
-    missing_fmts = [
-        fmt for fmt in req_fmts
-        if fmt not in fpaths or not fpaths[fmt].is_file() or fpaths[fmt].stat().st_size == 0
-    ]
-    checks.append({
-        "id": "EX7", "target": f"requested formats exist ({','.join(req_fmts)})", "target_source": target_source,
-        "method": "output_file_check", "expected": ", ".join(req_fmts),
-        "observed": "all present" if not missing_fmts else f"missing={missing_fmts}",
-        "verdict": "pass" if not missing_fmts else "fail",
-    })
-
-    # Per-element export_check map for content_map (AC12, DF6)
-    per_elem: dict[str, dict[str, Optional[bool]]] = {}
-    png_ink_map = (png_info or {}).get("label_ink") or {}
-    pdf_hit_map = (pdf_info or {}).get("label_hits") or {}
-    all_eids = sorted(set(png_ink_map.keys()) | set(pdf_hit_map.keys()))
-    for eid in all_eids:
-        per_elem[eid] = {
-            "pdf_text_found": pdf_hit_map.get(eid),
-            "png_ink_present": png_ink_map.get(eid),
-        }
-
-    return checks, per_elem

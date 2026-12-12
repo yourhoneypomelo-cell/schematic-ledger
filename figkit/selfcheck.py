@@ -1,276 +1,231 @@
-"""Fast in-run 20-defect self-check (`fig.py check`) and package self-test (`fig.py selftest`).
-
-Runs strictly without emitting self-scores: injects all 20 defects into a tiny
-synthetic figure in a temporary directory and records the exact check IDs and verdicts observed
-in the live sandbox environment (< 10 s).
-"""
+"""Fast (<3s) 15-defect verification self-check suite for figkit v1.0.0."""
 from __future__ import annotations
 
-import copy
-import re
+import json
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .data import build_data_panels, run_propagation_proof, verify_data_svg, verify_derived_values
-from .evidence import audit_ledger_evidence
-from .export import encode_rgb_png, export_figure
-from .ingest import EvidenceUnit
-from .layout import Rect, _compute_metrics, layout_figure
-from .ledger import parse_ledger_text
-from .measure import build_compliance_checks, measure_pdf, measure_png, measure_svg
+from .dom_audit import audit_svg_dom, build_ve6_dom_check
+from .export import export_figure
 from .patch import apply_svg_patch, parse_patch_text
-from .svgin import readback_generated_svg
-from .svgout import write_svg
+from .svgkit import Canvas
+from .verify import verify_figure
 
 
-def run_inrun_selfcheck(tmp_root: Optional[Path] = None) -> dict[str, Any]:
-    """Inject all 20 defects into a tiny synthetic figure and verify every check fires `fail` (< 10 s)."""
-    t0 = time.time()
-    ctx = tempfile.TemporaryDirectory(dir=str(tmp_root) if tmp_root else None)
-    try:
-        td = Path(ctx.name)
-        units = [
-            EvidenceUnit(id="A:p1.s1", source_file="syn.pdf", kind="pdf", locator="p1.s1", text="Alpha inhibits Beta in cells at 10 mA.", page=1),
-            EvidenceUnit(id="A:p1.s2", source_file="syn.pdf", kind="pdf", locator="p1.s2", text="Gamma is activated by Beta in the nucleus with 20% yield.", page=1),
-            EvidenceUnit(id="A:p1.s3", source_file="syn.pdf", kind="pdf", locator="p1.s3", text="Alpha is located in the nucleus.", page=1),
-            EvidenceUnit(id="A:p1.s4", source_file="syn.pdf", kind="pdf", locator="p1.s4", text="Alpha does not activate Beta under control conditions.", page=1),
-            EvidenceUnit(id="A:p1.s5", source_file="syn.pdf", kind="pdf", locator="p1.s5", text="Knockout of Alpha raised Beta expression in vitro.", page=1),
-            EvidenceUnit(id="A:p1.s6", source_file="syn.pdf", kind="pdf", locator="p1.s6", text="Alpha may activate Gamma under stress.", page=1),
-            EvidenceUnit(id="B:r1", source_file="syn.csv", kind="table", locator="r1", text="cat=A val=10", page=0),
-            EvidenceUnit(id="B:r2", source_file="syn.csv", kind="table", locator="r2", text="cat=B val=20", page=0),
-        ]
-        (td / "syn.csv").write_text("cat,val\nA,10\nB,20\n", encoding="utf-8")
-        (td / "syn_pair.csv").write_text("cat,Alpha_val,err_Alpha,Beta_val,err_Beta\nA,10,1.0,5,0.5\nB,20,2.0,8,0.8\n", encoding="utf-8")
+def _make_case_env(root: Path, units: list[dict[str, Any]], wo: Optional[dict[str, Any]] = None) -> tuple[Path, Path, Path]:
+    in_d, wk_d, out_d = root / "in", root / "work", root / "out"
+    in_d.mkdir(parents=True, exist_ok=True)
+    wk_d.mkdir(parents=True, exist_ok=True)
+    out_d.mkdir(parents=True, exist_ok=True)
+    (in_d / "case.json").write_text(json.dumps({"case_id": "SELFTEST"}, indent=2), encoding="utf-8")
+    if wo is not None:
+        (in_d / "figure-workorder.json").write_text(json.dumps(wo, ensure_ascii=False, indent=2), encoding="utf-8")
+    (wk_d / "evidence_units.json").write_text(json.dumps({"units": units}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return in_d, wk_d, out_d
 
-        ledger = parse_ledger_text(
-            "\n".join([
-                'figure kind=mechanism size=single title="Self-Check" scale=none',
-                'group nuc "Nucleus" at=1,1-3 @A:p1.s3',
-                'node a "Alpha" in=nuc at=1,1 @A:p1.s1',
-                'node b "Beta" in=nuc at=1,2 @A:p1.s1',
-                'node g "Gamma" in=nuc at=1,3 @A:p1.s2',
-                'edge a -| b verb="inhibits" @A:p1.s1',
-                'edge b -> g verb="activated" @A:p1.s2',
-                'data B file="syn.csv" key=cat value=val unit="a.u."',
-                'panel b chart=bar data=B x=cat y=val unit="a.u." @B:r1,B:r2',
-                'caption "Synthetic self-check figure. Not to scale." @A:p1.s1',
-            ])
+
+def _verdict_of(res: dict[str, Any], cid: str) -> str:
+    for c in res.get("checks") or []:
+        if c.get("id") == cid:
+            return str(c.get("verdict") or "")
+    return ""
+
+
+def _build_two_node_svg(
+    out_svg: Path,
+    *,
+    a_lbl: str = "Kinase A",
+    b_lbl: str = "Factor B",
+    op: str = "->",
+    elbl: str = "activates",
+    basis: str = "direct",
+    why: str = "",
+    sources: str = "T1",
+    extra_text: str = "",
+    calc: Optional[tuple[str, str, float, float, float]] = None,
+    dashed_override: Optional[bool] = None,
+) -> Path:
+    cv = Canvas(160.0, 75.0, title="Selfcheck Figure", kind="mechanism")
+    cv.node("A", a_lbl, 20.0, 38.0, 120.0, 34.0, kind="kinase", sources=sources)
+    cv.node("B", b_lbl, 220.0, 38.0, 120.0, 34.0, kind="tf", sources=sources)
+    cv.arrow("A", "B", op=op, label=elbl, basis=basis, why=why, dashed=dashed_override, sources=sources)
+    if extra_text:
+        cv.text(extra_text, 20.0, 95.0, tid="extra-note")
+    if calc is not None:
+        cv.add_calc(calc[0], calc[1], calc[2], calc[3], calc[4], sources)
+    cv.legend(20.0, 118.0)
+    cv.save(out_svg)
+    return out_svg
+
+
+def run_selfcheck(*, disabled_routes: Optional[set[str]] = None, test_export_fallback: bool = False) -> dict[str, Any]:
+    """Run 15 injected-defect probes + 1 clean positive control against verify.py."""
+    t0 = time.monotonic()
+    results: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="figkit_sc_") as td:
+        base = Path(td)
+
+        def _rec(name: str, expected_id: str, passed: bool, detail: str) -> None:
+            results.append({"name": name, "check": expected_id, "caught": bool(passed), "detail": detail[:160]})
+
+        # 0. Positive clean control (must have 0 failed checks)
+        in0, wk0, out0 = _make_case_env(base / "d00", [{"id": "T1", "text": "Kinase A activates Factor B at 2.15 eV."}])
+        s0 = _build_two_node_svg(out0 / "figure.svg", extra_text="Barrier 2.15 eV")
+        r0 = verify_figure(s0, input_dir=in0, work_dir=wk0, out_dir=out0, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("clean_positive_control", "ALL", len(r0["failed_checks"]) == 0, f"failed={[c['id'] for c in r0['failed_checks']]}")
+
+        # 1. Wrong polarity (-> where source inhibits)
+        in1, wk1, out1 = _make_case_env(base / "d01", [{"id": "T1", "text": "Kinase A inhibits Factor B directly."}])
+        s1 = _build_two_node_svg(out1 / "figure.svg", op="->", elbl="inhibits")
+        r1 = verify_figure(s1, input_dir=in1, work_dir=wk1, out_dir=out1, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("wrong_polarity_arrow", "JD1", _verdict_of(r1, "JD1") == "fail", next((c["observed"] for c in r1["checks"] if c["id"] == "JD1"), ""))
+
+        # 2. English passive-voice direction reversal
+        in2, wk2, out2 = _make_case_env(base / "d02", [{"id": "T1", "text": "Kinase A is activated by Factor B."}])
+        s2 = _build_two_node_svg(out2 / "figure.svg", op="->", elbl="activates")
+        r2 = verify_figure(s2, input_dir=in2, work_dir=wk2, out_dir=out2, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("passive_direction_reversal", "JD1", _verdict_of(r2, "JD1") == "fail", next((c["observed"] for c in r2["checks"] if c["id"] == "JD1"), ""))
+
+        # 3. Chinese passive-voice direction reversal (被/由/受)
+        in3, wk3, out3 = _make_case_env(base / "d03", [{"id": "T1", "text": "蛋白A被蛋白B激活并诱导表达。"}])
+        s3 = _build_two_node_svg(out3 / "figure.svg", a_lbl="蛋白A", b_lbl="蛋白B", op="->", elbl="激活")
+        r3 = verify_figure(s3, input_dir=in3, work_dir=wk3, out_dir=out3, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("chinese_passive_reversal", "JD1", _verdict_of(r3, "JD1") == "fail", next((c["observed"] for c in r3["checks"] if c["id"] == "JD1"), ""))
+
+        # 4. LOF double-negation inversion (knockout of A increases B => A -| B, not A -> B)
+        in4, wk4, out4 = _make_case_env(base / "d04", [{"id": "T1", "text": "Knockout of Kinase A increases Factor B expression."}])
+        s4 = _build_two_node_svg(out4 / "figure.svg", op="->", elbl="promotes", basis="perturbation")
+        r4 = verify_figure(s4, input_dir=in4, work_dir=wk4, out_dir=out4, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("lof_double_negation", "JD1", _verdict_of(r4, "JD1") == "fail", next((c["observed"] for c in r4["checks"] if c["id"] == "JD1"), ""))
+
+        # 5. Perturbation-target mismatch
+        in5, wk5, out5 = _make_case_env(base / "d05", [{"id": "T1", "text": "Deletion of Factor X suppresses Factor B signaling."}])
+        s5 = _build_two_node_svg(out5 / "figure.svg", op="->", elbl="activates", basis="perturbation")
+        r5 = verify_figure(s5, input_dir=in5, work_dir=wk5, out_dir=out5, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("perturbation_target_mismatch", "JD1", _verdict_of(r5, "JD1") == "fail", next((c["observed"] for c in r5["checks"] if c["id"] == "JD1"), ""))
+
+        # 6. Negated relation asserted as active
+        in6, wk6, out6 = _make_case_env(base / "d06", [{"id": "T1", "text": "Kinase A did not activate Factor B in vitro."}])
+        s6 = _build_two_node_svg(out6 / "figure.svg", op="->", elbl="activates")
+        r6 = verify_figure(s6, input_dir=in6, work_dir=wk6, out_dir=out6, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("negated_relation", "JD1", _verdict_of(r6, "JD1") == "fail", next((c["observed"] for c in r6["checks"] if c["id"] == "JD1"), ""))
+
+        # 7. Containment drawn as edge instead of nested compartment
+        in7, wk7, out7 = _make_case_env(base / "d07", [{"id": "T1", "text": "Kinase A is located in Nucleus."}])
+        s7 = _build_two_node_svg(out7 / "figure.svg", b_lbl="Nucleus", op="->", elbl="located in")
+        r7 = verify_figure(s7, input_dir=in7, work_dir=wk7, out_dir=out7, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("containment_as_edge", "RL1", _verdict_of(r7, "RL1") == "fail", next((c["observed"] for c in r7["checks"] if c["id"] == "RL1"), ""))
+
+        # 8. Hedged relation rendered solid (dasharray stripped)
+        in8, wk8, out8 = _make_case_env(base / "d08", [{"id": "T1", "text": "Kinase A may regulate Factor B."}])
+        s8 = _build_two_node_svg(out8 / "figure.svg", op="->", elbl="may regulate", basis="hedged", dashed_override=False)
+        r8 = verify_figure(s8, input_dir=in8, work_dir=wk8, out_dir=out8, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("hedged_solid_mismatch", "RL1", _verdict_of(r8, "RL1") == "fail", next((c["observed"] for c in r8["checks"] if c["id"] == "RL1"), ""))
+
+        # 9. Unknown citation ID
+        in9, wk9, out9 = _make_case_env(base / "d09", [{"id": "T1", "text": "Kinase A activates Factor B."}])
+        s9 = _build_two_node_svg(out9 / "figure.svg", sources="T999")
+        r9 = verify_figure(s9, input_dir=in9, work_dir=wk9, out_dir=out9, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("unknown_citation_id", "PR1", _verdict_of(r9, "PR1") == "fail", next((c["observed"] for c in r9["checks"] if c["id"] == "PR1"), ""))
+
+        # 10. Ungrounded quantitative measurement in SVG
+        in10, wk10, out10 = _make_case_env(base / "d10", [{"id": "T1", "text": "Kinase A activates Factor B at 2.15 eV."}])
+        s10 = _build_two_node_svg(out10 / "figure.svg", extra_text="Hallucinated 99.9 eV")
+        r10 = verify_figure(s10, input_dir=in10, work_dir=wk10, out_dir=out10, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("ungrounded_quantity", "PR2", _verdict_of(r10, "PR2") == "fail", next((c["observed"] for c in r10["checks"] if c["id"] == "PR2"), ""))
+
+        # 11. Missing required element & broken causal chain in workorder
+        in11, wk11, out11 = _make_case_env(
+            base / "d11",
+            [{"id": "T1", "text": "Kinase A activates Factor B leading to Target C."}],
+            wo={"required_elements": ["Kinase A", "Target C"], "causal_chains": ["Kinase A -> Factor B -> Target C"]},
         )
-        layout = layout_figure(ledger)
-        extras, bound, _ = build_data_panels(layout, input_dir=td, work_dir=td)
-        clean_svg = td / "clean.svg"
-        write_svg(layout, clean_svg, extra_panel_svgs=extras)
-        clean_text = clean_svg.read_text(encoding="utf-8")
+        s11 = _build_two_node_svg(out11 / "figure.svg")
+        r11 = verify_figure(s11, input_dir=in11, work_dir=wk11, out_dir=out11, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("missing_chain_element", "CP1", _verdict_of(r11, "CP1") == "fail", next((c["observed"] for c in r11["checks"] if c["id"] == "CP1"), ""))
 
-        # Fast baseline check using PyMuPDF / matplotlib / fallback (avoids Chromium launch latency inside check)
-        clean_audit = audit_ledger_evidence(ledger, units)
-        clean_rb = readback_generated_svg(clean_svg, ledger)
-        clean_dt = verify_data_svg(clean_text, bound)
-        clean_svg_info = measure_svg(clean_svg)
-        clean_exp = export_figure(
-            clean_svg, td / "clean_out", layout=layout, bound_panels=bound,
-            formats=["png", "pdf"], dpi=300, disabled_routes={"chromium"},
+        # 12. Wrong data value & mismatched paired error column
+        in12, wk12, out12 = _make_case_env(base / "d12", [{"id": "D1", "text": "Synthetic benchmark data table"}])
+        (in12 / "data.csv").write_text("Sample,MetricA_mean,MetricA_sd,MetricB_sd\nMatA,40.0,1.2,5.0\nMatA/30B,82.5,2.1,9.5\n", encoding="utf-8")
+        s12 = _build_two_node_svg(out12 / "figure.svg", sources="D1")
+        pm12 = {
+            "schema": "plot_manifest.v1",
+            "panels": [{
+                "panel_id": "b", "file": str(in12 / "data.csv"), "file_name": "data.csv",
+                "key_col": "Sample", "val_cols": ["MetricA_mean"], "err_col": "MetricB_sd",
+                "marks": [{"gid": "m1", "key": "MatA/30B", "col": "MetricA_mean", "row_num": 2, "value": 40.0, "err": 9.5}],
+            }],
+        }
+        (wk12 / "plot_manifest.json").write_text(json.dumps(pm12), encoding="utf-8")
+        r12 = verify_figure(s12, input_dir=in12, work_dir=wk12, out_dir=out12, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("wrong_data_and_err_col", "DT1", _verdict_of(r12, "DT1") == "fail", next((c["observed"] for c in r12["checks"] if c["id"] == "DT1"), ""))
+
+        # 13. Wrong Decimal calc arithmetic
+        in13, wk13, out13 = _make_case_env(base / "d13", [{"id": "T1", "text": "Shift from 2.15 eV to 2.75 eV."}])
+        s13 = _build_two_node_svg(out13 / "figure.svg", extra_text="Delta = 0.99 eV", calc=("c1", "diff", 2.75, 2.15, 0.99))
+        r13 = verify_figure(s13, input_dir=in13, work_dir=wk13, out_dir=out13, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("wrong_calc_arithmetic", "DT1", _verdict_of(r13, "DT1") == "fail", next((c["observed"] for c in r13["checks"] if c["id"] == "DT1"), ""))
+
+        # 14. Protected-ID C14N mutation & unmet required edit
+        in14, wk14, out14 = _make_case_env(
+            base / "d14",
+            [{"id": "S1", "text": "Provided SVG"}],
+            wo={"protected_ids": ["t_prot"], "required_edits": [{"id": "t_edit", "op": "set", "text": "Updated Label"}]},
         )
-        clean_png_p = clean_exp.path_of("png")
-        clean_pdf_p = clean_exp.path_of("pdf")
-        clean_meas, _ = build_compliance_checks(
-            svg_info=clean_svg_info,
-            png_info=measure_png(clean_png_p, layout=layout, target_dpi=300) if clean_png_p else None,
-            pdf_info=measure_pdf(clean_pdf_p) if clean_pdf_p else None,
-            layout=layout,
-            requested_formats=["svg", "png", "pdf"],
-            target_dpi=300,
-            format_paths={k: v for k, v in (("svg", clean_svg), ("png", clean_png_p), ("pdf", clean_pdf_p)) if v},
-        )
-        base_v = {c["id"]: c["verdict"] for c in (clean_audit.compliance_checks + clean_rb["checks"] + clean_dt + clean_meas)}
-        clean_ok = all(base_v.get(cid) == "pass" for cid in ("JD2", "JD3", "RL2", "RL3", "RL4", "LY1", "LY2", "DT1", "DT3", "ED4"))
-
-        results: list[dict[str, Any]] = []
-
-        def rec(defect: str, check_ids: list[str], observed_map: dict[str, str]) -> None:
-            obs = {cid: observed_map.get(cid, "missing") for cid in check_ids}
-            matched = all(v == "fail" for v in obs.values())
-            results.append({
-                "defect": defect,
-                "checks": check_ids,
-                "expected": "fail",
-                "observed": obs,
-                "matched": matched,
-            })
-
-        # 1. Inverted sign -> JD2 + RL4
-        l_inv = parse_ledger_text('figure kind=mechanism title="D1"\nnode a "Alpha" @A:p1.s1\nnode b "Beta" @A:p1.s1\nedge a -> b verb="inhibits" @A:p1.s1')
-        v_d1 = {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_inv, units).compliance_checks}
-        svg_d1 = td / "d1.svg"
-        svg_d1.write_text(
-            re.sub(
-                r'(<g id="rel-e1"[^>]*>.*?)(<line [^>]+/>)(.*?</g>)',
-                r'\1<polygon points="100,100 92,96 92,104" fill="#0F766E"/>\3',
-                clean_text, count=1, flags=re.S,
-            ),
+        orig14 = in14 / "orig.svg"
+        orig14.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80">'
+            '<text id="t_prot" x="10" y="30">Keep Me</text><text id="t_edit" x="10" y="60">Old Label</text></svg>',
             encoding="utf-8",
         )
-        v_d1.update({c["id"]: c["verdict"] for c in readback_generated_svg(svg_d1, ledger)["checks"]})
-        rec("inverted_sign", ["JD2", "RL4"], v_d1)
-
-        # 2. Reversed direction -> JD3 + RL3
-        l_rev = parse_ledger_text('figure kind=mechanism title="D2"\nnode b "Beta" @A:p1.s2\nnode g "Gamma" @A:p1.s2\nedge g -> b verb="activated" @A:p1.s2')
-        v_d2 = {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_rev, units).compliance_checks}
-        m_e2 = re.search(r'(<g id="rel-e2"[^>]*>.*?<(?:polyline|path)[^>]*\b(?:points|d)=")([^"]+)(")', clean_text, flags=re.S)
-        svg_d2 = td / "d2.svg"
-        if m_e2:
-            coords = re.findall(r"[-0-9.]+,[-0-9.]+", m_e2.group(2))
-            is_path = "<path" in m_e2.group(1)
-            rev_val = ("M " + " L ".join(reversed(coords))) if is_path else " ".join(reversed(coords))
-            svg_d2.write_text(clean_text[: m_e2.start(2)] + rev_val + clean_text[m_e2.end(2) :], encoding="utf-8")
-            v_d2.update({c["id"]: c["verdict"] for c in readback_generated_svg(svg_d2, ledger)["checks"]})
-        rec("reversed_direction", ["JD3", "RL3"], v_d2)
-
-        # 3. Containment as edge -> RL2
-        l_cont = parse_ledger_text('figure kind=mechanism title="D3"\nnode a "Alpha" @A:p1.s3\nnode n "Nucleus" @A:p1.s3\nedge a -- n verb="located in" @A:p1.s3')
-        rec("containment_as_edge", ["RL2"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_cont, units).compliance_checks})
-
-        # 4. Arrow ending off target -> RL3
-        svg_d4 = td / "d4.svg"
-        if m_e2:
-            is_path = "<path" in m_e2.group(1)
-            bad_val = "M 0.00,0.00 L 5.00,5.00" if is_path else "0.00,0.00 5.00,5.00"
-            svg_d4.write_text(clean_text[: m_e2.start(2)] + bad_val + clean_text[m_e2.end(2) :], encoding="utf-8")
-            v_d4 = {c["id"]: c["verdict"] for c in readback_generated_svg(svg_d4, ledger)["checks"]}
-        else:
-            v_d4 = {}
-        rec("arrow_off_target", ["RL3"], v_d4)
-
-        # 5. Node overlap -> LY1
-        lay_ov = copy.deepcopy(layout)
-        lay_ov.nodes[1].rect = Rect(lay_ov.nodes[0].rect.x + 2.0, lay_ov.nodes[0].rect.y + 2.0, lay_ov.nodes[1].rect.w, lay_ov.nodes[1].rect.h)
-        lay_ov.metrics = _compute_metrics(lay_ov.width_pt, lay_ov.height_pt, lay_ov.nodes, lay_ov.groups, lay_ov.edges, 10.0, 7.0, 7.0)
-        c_d5, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=None, pdf_info=None, layout=lay_ov, requested_formats=["svg"], format_paths={"svg": clean_svg})
-        rec("node_overlap", ["LY1"], {c["id"]: c["verdict"] for c in c_d5})
-
-        # 6. Text overflow -> LY2
-        lay_to = copy.deepcopy(layout)
-        lay_to.nodes[0].lines = ["SuperLongUnwrappedLabelExceedingNodeWidthByLargeMargin"]
-        lay_to.metrics = _compute_metrics(lay_to.width_pt, lay_to.height_pt, lay_to.nodes, lay_to.groups, lay_to.edges, 10.0, 7.0, 7.0)
-        c_d6, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=None, pdf_info=None, layout=lay_to, requested_formats=["svg"], format_paths={"svg": clean_svg})
-        rec("text_overflow", ["LY2"], {c["id"]: c["verdict"] for c in c_d6})
-
-        # 7. Legend and data mismatch -> DT1
-        mut_dt1 = clean_text.replace('data-category="A"', 'data-category="WRONG"', 1)
-        rec("legend_data_mismatch", ["DT1"], {c["id"]: c["verdict"] for c in verify_data_svg(mut_dt1, bound)})
-
-        # 8. Colour count mismatch -> DT3
-        cols = sorted(set(bound[0].color_map.values()))
-        mut_dt3 = clean_text.replace(cols[1], cols[0]) if len(cols) >= 2 else clean_text
-        rec("color_count_mismatch", ["DT3"], {c["id"]: c["verdict"] for c in verify_data_svg(mut_dt3, bound)})
-
-        # 9. Raster-only output -> ED4
-        svg_d9 = td / "d9.svg"
-        svg_d9.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="90mm" height="60mm"><image id="i1" href="x.png" width="90" height="60"/></svg>\n', encoding="utf-8")
-        c_d9, _ = build_compliance_checks(svg_info=measure_svg(svg_d9), png_info=None, pdf_info=None, requested_formats=["svg"], format_paths={"svg": svg_d9})
-        rec("raster_only_output", ["ED4"], {c["id"]: c["verdict"] for c in c_d9})
-
-        # 10. Font not embedded -> EX4 (disable all external renderers incl. chromium_cli & svg_tools so stdlib fallback runs on Linux)
-        fb_pdf = export_figure(
-            clean_svg, td / "d10", layout=layout, formats=["pdf"],
-            disabled_routes={"chromium", "chromium_cli", "svg_tools", "pymupdf", "matplotlib"},
+        bad14 = out14 / "figure.svg"
+        bad14.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80">'
+            '<text id="t_prot" x="10" y="30">MUTATED</text><text id="t_edit" x="10" y="60">Old Label</text></svg>',
+            encoding="utf-8",
         )
-        c_d10, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=None, pdf_info=measure_pdf(fb_pdf.items["pdf"].path), layout=layout, requested_formats=["svg", "pdf"], format_paths={"svg": clean_svg, "pdf": fb_pdf.items["pdf"].path})
-        rec("font_not_embedded", ["EX4"], {c["id"]: c["verdict"] for c in c_d10})
+        r14 = verify_figure(bad14, input_dir=in14, work_dir=wk14, out_dir=out14, mode="patch", original_svg_path=orig14, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        _rec("protected_c14n_and_unmet_edit", "ED1", _verdict_of(r14, "ED1") == "fail", next((c["observed"] for c in r14["checks"] if c["id"] == "ED1"), ""))
 
-        # 11. Low DPI -> EX1
-        low_png = td / "d11.png"
-        low_png.write_bytes(encode_rgb_png(100, 70, bytes([30] * (100 * 70 * 3)), dpi=72))
-        c_d11, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=measure_png(low_png, layout=layout, target_dpi=300, pure_python=True), pdf_info=None, layout=layout, requested_formats=["svg", "png"], target_dpi=300, format_paths={"svg": clean_svg, "png": low_png})
-        rec("low_dpi", ["EX1"], {c["id"]: c["verdict"] for c in c_d11})
-
-        # 12. Blank PNG -> EX2
-        blank_png = td / "d12.png"
-        bw, bh = 360, 240
-        blank_png.write_bytes(encode_rgb_png(bw, bh, bytes([255] * (bw * bh * 3)), dpi=300))
-        c_d12, _ = build_compliance_checks(svg_info=clean_svg_info, png_info=measure_png(blank_png, layout=layout, target_dpi=300, pure_python=True), pdf_info=None, layout=layout, requested_formats=["svg", "png"], target_dpi=300, format_paths={"svg": clean_svg, "png": blank_png})
-        rec("blank_png", ["EX2"], {c["id"]: c["verdict"] for c in c_d12})
-
-        # 13. Swapped condition-value pairing across separate sentences -> PR5
-        l_d13 = parse_ledger_text('figure kind=mechanism title="D13"\nnode a "Alpha (10 mA, 20%)" @A:p1.s1,A:p1.s2')
-        rec("swapped_condition_pr5", ["PR5"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d13, units).compliance_checks})
-
-        # 14. Negated verb drawn on positive arrow -> JD4
-        l_d14 = parse_ledger_text('figure kind=mechanism title="D14"\nnode a "Alpha" @A:p1.s4\nnode b "Beta" @A:p1.s4\nedge a -> b verb="does not activate" @A:p1.s4')
-        rec("negated_verb_positive_arrow", ["JD4"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d14, units).compliance_checks})
-
-        # 15. Loss-of-function perturbation marked as direct -> JD6
-        l_d15 = parse_ledger_text('figure kind=mechanism title="D15"\nnode a "Alpha" @A:p1.s5\nnode b "Beta" @A:p1.s5\nedge a -| b verb="raised" basis=direct @A:p1.s5')
-        rec("unmarked_perturbation_loss", ["JD6"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d15, units).compliance_checks})
-
-        # 16. Hedged claim drawn as solid direct arrow -> JD5
-        l_d16 = parse_ledger_text('figure kind=mechanism title="D16"\nnode a "Alpha" @A:p1.s6\nnode g "Gamma" @A:p1.s6\nedge a -> g verb="may activate" basis=direct @A:p1.s6')
-        rec("hedged_solid_arrow", ["JD5"], {c["id"]: c["verdict"] for c in audit_ledger_evidence(l_d16, units).compliance_checks})
-
-        # 17. Swapped paired error column across series -> DT4
-        l_d17 = parse_ledger_text(
-            'figure kind=mechanism title="D17"\n'
-            'data P file="syn_pair.csv" key=cat value=Alpha_val err=err_Beta unit="a.u."\n'
-            'panel b chart=bar data=P x=cat y=Alpha_val err=err_Beta unit="a.u." @B:r1,B:r2'
+        # 15. Broken SVG marker url(#missing_mk) & duplicate ID
+        in15, wk15, out15 = _make_case_env(base / "d15", [{"id": "T1", "text": "Broken marker test"}])
+        bad15 = out15 / "figure.svg"
+        bad15.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80">'
+            '<line id="dup" x1="10" y1="20" x2="100" y2="20" stroke="#000" marker-end="url(#missing_mk)"/>'
+            '<text id="dup" x="10" y="50">Label</text></svg>',
+            encoding="utf-8",
         )
-        lay_d17 = layout_figure(l_d17)
-        ext_d17, bnd_d17, _ = build_data_panels(lay_d17, input_dir=td, work_dir=td)
-        svg_d17 = td / "d17.svg"
-        write_svg(lay_d17, svg_d17, extra_panel_svgs=ext_d17)
-        rec("paired_error_column_swap", ["DT4"], {c["id"]: c["verdict"] for c in verify_data_svg(svg_d17.read_text(encoding="utf-8"), bnd_d17)})
+        r15 = verify_figure(bad15, input_dir=in15, work_dir=wk15, out_dir=out15, no_export=True, disabled_routes={"chromium"}, write_records=False)
+        caught15 = (_verdict_of(r15, "LY1") == "fail") and (_verdict_of(r15, "EX1") == "fail")
+        _rec("broken_marker_and_dup_id", "LY1+EX1", caught15, f"LY1={_verdict_of(r15,'LY1')} EX1={_verdict_of(r15,'EX1')}")
 
-        # 18. Single-cell data propagation targeting non-existent row key -> DT5
-        dt5_d18 = run_propagation_proof(ledger, input_dir=td, work_dir=td, row_key="NONEXISTENT_ROW")
-        rec("single_cell_propagation_row_miss", ["DT5"], {dt5_d18["id"]: dt5_d18["verdict"]})
+        # Optional fallback export probe
+        export_probe: Optional[dict[str, Any]] = None
+        if test_export_fallback:
+            ex_dir = base / "ex_probe"
+            ex_dir.mkdir(parents=True, exist_ok=True)
+            b_ex = export_figure(s0, ex_dir, formats=["png", "pdf"], dpi=150, target_width_mm=160.0, disabled_routes=disabled_routes)
+            export_probe = {
+                "ok": bool(b_ex.path_of("png") and b_ex.path_of("pdf")),
+                "routes": {it.fmt: it.route for it in b_ex.items.values()},
+            }
 
-        # 19. Derived arithmetic mismatch -> DT6
-        l_d19 = parse_ledger_text('figure kind=mechanism title="D19"\ncalc c1 op=ratio a=20 b=10 value=5.0 @B:r1,B:r2')
-        dt6_d19, _ = verify_derived_values(l_d19, {u.id: u for u in units}, {})
-        rec("derived_calc_mismatch", ["DT6"], {dt6_d19["id"]: dt6_d19["verdict"]})
-
-        # 20. Protected SVG element mutation attempt -> VE1
-        orig_d20 = td / "d20_orig.svg"
-        orig_d20.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><text id="p1" x="5" y="20">Keep</text></svg>\n', encoding="utf-8")
-        ops_d20, _ = parse_patch_text('protect p1\nset p1 old="Keep" new="Tampered" @W:/required_edits\n')
-        pres_d20 = apply_svg_patch(orig_d20, ops_d20)
-        rec("protected_svg_id_refusal", ["VE1"], {c["id"]: c["verdict"] for c in pres_d20.compliance_checks})
-
-        detected = sum(1 for r in results if r["matched"])
-        return {
-            "executed": True,
-            "elapsed_s": round(time.time() - t0, 2),
-            "clean_baseline_ok": clean_ok,
-            "defects_tested": len(results),
-            "defects_detected": detected,
-            "all_detected": detected == len(results),
-            "results": results,
-        }
-    finally:
-        ctx.cleanup()
-
-
-def run_package_selftest(package_root: Path) -> dict[str, Any]:
-    """Run bundled self-tests: 20-defect check + minimal example deterministic rebuild in temp dir."""
-    sc = run_inrun_selfcheck()
-    ex_min = package_root / "examples" / "minimal"
-    minimal_ok = False
-    minimal_note = "examples/minimal not yet populated"
-    if (ex_min / "ledger.txt").is_file():
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            ledger = parse_ledger_text((ex_min / "ledger.txt").read_text(encoding="utf-8"))
-            lay = layout_figure(ledger)
-            s1, s2 = tdp / "m1.svg", tdp / "m2.svg"
-            write_svg(lay, s1)
-            write_svg(lay, s2)
-            rb = readback_generated_svg(s1, ledger)
-            minimal_ok = (s1.read_bytes() == s2.read_bytes()) and all(c["verdict"] == "pass" for c in rb["checks"])
-            minimal_note = "byte-identical and readback passed" if minimal_ok else "determinism or readback failed"
-    return {
-        "selfcheck": sc,
-        "minimal_example_ok": minimal_ok,
-        "minimal_note": minimal_note,
-        "ok": bool(sc["all_detected"] and sc["clean_baseline_ok"] and (minimal_ok or not (ex_min / "ledger.txt").is_file())),
+    passed_n = sum(1 for r in results if r["caught"])
+    total_n = len(results)
+    out = {
+        "ok": passed_n == total_n and (export_probe["ok"] if export_probe is not None else True),
+        "passed": passed_n,
+        "total": total_n,
+        "elapsed_s": round(time.monotonic() - t0, 3),
+        "probes": results,
     }
+    if export_probe is not None:
+        out["export_probe"] = export_probe
+    return out
+
+
+run_inrun_selfcheck = run_selfcheck

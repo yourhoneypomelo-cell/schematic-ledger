@@ -48,7 +48,7 @@
   "containment_rule": {
     "representation": "nested_container_group",
     "ledger_field": "in=<group_id>",
-    "prohibition": "Never draw containment, localization, or subunit membership as an edge (enforced by RL2 and RL5)."
+    "prohibition": "Never draw containment, localization, or subunit membership as an edge (enforced by RL1)."
   },
   "node_types": {
     "ligand": {"shape": "pill", "rx": 10},
@@ -76,7 +76,8 @@
   "ptm_badges": ["P", "Ub", "Ac", "Me", "Palm", "SUMO", "OH"],
   "svg_layers": [
     "layer-background",
-    "layer-groups",
+    "layer-compartments",
+    "layer-structures",
     "layer-nodes",
     "layer-edges",
     "layer-panels",

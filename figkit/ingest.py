@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .contract import CaseContract, load_case_contract, write_result_json
-from .ledger import write_starter
 
 _ABBREVS = ("Fig.", "Figs.", "Ref.", "Refs.", "e.g.", "i.e.", "et al.", "vs.", "adj.", "ca.", "No.", "Vol.")
 
@@ -822,6 +821,49 @@ def extract_pdf_units(
                     fig_ref=m_fig.group(0) if m_fig else "",
                 )
             )
+    # Extract embedded PDF tables via PyMuPDF page.find_tables() (bounded <=4s, zero mid-number clipping)
+    if tools.get("python_modules", {}).get("fitz", {}).get("available"):
+        try:
+            try:
+                import pymupdf as fitz  # type: ignore
+            except ImportError:
+                import fitz  # type: ignore
+            t_tb0 = time.time()
+            doc_t = fitz.open(str(pdf_path))
+            try:
+                for pno, ptxt in pages:
+                    if (time.time() - t_tb0) > 4.0:
+                        break
+                    if not re.search(r"\btable\s*\d|表\s*\d", ptxt, re.I) and len(re.findall(r"±|\+/-", ptxt)) < 2:
+                        continue
+                    pg_t = doc_t[pno - 1]
+                    if not hasattr(pg_t, "find_tables"):
+                        break
+                    tf = pg_t.find_tables()
+                    for ti, tb in enumerate((tf.tables if tf else [])[:4], 1):
+                        raw_rows = tb.extract() or []
+                        clean_rows = [[re.sub(r"\s+", " ", str(c or "")).strip() for c in r] for r in raw_rows if any(str(c or "").strip() for c in r)]
+                        if len(clean_rows) < 2 or len(clean_rows[0]) < 2:
+                            continue
+                        hdrs = [h or f"col{ci+1}" for ci, h in enumerate(clean_rows[0])]
+                        for ri, rvals in enumerate(clean_rows[1:25], 1):
+                            pairs = [f"{hdrs[ci]}={rvals[ci]}" for ci in range(min(len(hdrs), len(rvals))) if rvals[ci]]
+                            if not pairs:
+                                continue
+                            units.append(
+                                EvidenceUnit(
+                                    id=f"B_pdf:p{pno}.t{ti}.r{ri}",
+                                    source_file=rel_name,
+                                    kind="table",
+                                    locator=f"p{pno}.table{ti}.r{ri}",
+                                    text="; ".join(pairs),
+                                    page=pno,
+                                )
+                            )
+            finally:
+                doc_t.close()
+        except Exception:
+            pass
     return units, missing
 
 
@@ -899,7 +941,7 @@ def extract_table_units(
     query_terms: Optional[list[str]] = None,
 ) -> tuple[list[EvidenceUnit], dict[str, Any]]:
     """Extract row & cell evidence units from CSV, TSV, or multi-sheet/multi-block XLSX tables with cell coordinates."""
-    from .data import extract_xlsx_blocks, list_xlsx_sheets, load_table
+    from .tableio import extract_xlsx_blocks, list_xlsx_sheets, load_table
 
     units: list[EvidenceUnit] = []
     meta: dict[str, Any] = {
@@ -1099,11 +1141,19 @@ def extract_svg_units(svg_path: Path, prefix: str, rel_name: str) -> list[Eviden
             )
         )
 
-    for t in inv.get("texts") or []:
+    for idx_t, t in enumerate(inv.get("texts") or [], 1):
         eid = t.get("id", "")
         txt = (t.get("text") or "").strip()
-        if eid and txt:
+        if not txt:
+            continue
+        if eid:
             _add(eid, f'<text id="{eid}"> {txt}')
+        else:
+            grp = t.get("group") or ""
+            tf = (t.get("transform") or "").strip()
+            aid = f"anon_t{idx_t}"
+            sel_h = f"#{grp}" if grp else (f'text:"{txt[:40]}" match="{tf}"' if tf else f'text:"{txt[:40]}"')
+            _add(aid, f'<text {sel_h}> {txt}')
     for m in inv.get("markers") or []:
         eid = m.get("id", "")
         if eid:
@@ -1158,7 +1208,7 @@ def _tokenize_query(text: str) -> list[str]:
     for w in pri + ng:
         if len(w) >= 2 and w not in _STOP_WORDS and w not in out:
             out.append(w)
-            if len(out) >= 64: break
+            if len(out) >= 320: break
     return out
 
 
@@ -1166,14 +1216,16 @@ def _workorder_items(wo: dict[str, Any], task_text: str) -> list[str]:
     items: list[str] = []
     if wo.get("title"):
         items.append(str(wo["title"]))
-    for e in wo.get("required_elements") or []:
+    for e in (wo.get("required_elements") or wo.get("requirements") or []):
         items.append(str(e))
     for ed in wo.get("required_edits") or []:
         if isinstance(ed, dict):
-            items.append(" ".join(str(ed.get(k, "")) for k in ("old", "new", "reason")))
-    if isinstance(wo.get("edit_request"), dict):
-        er = wo["edit_request"]
-        items.append(" ".join(str(er.get(k, "")) for k in ("target", "new_label", "reason")))
+            items.append(" ".join(str(ed.get(k, "")) for k in ("old", "new", "reason", "bar_label")))
+    er_any = wo.get("edit_request") or wo.get("revision_request") or wo.get("data_update")
+    if isinstance(er_any, dict):
+        items.append(json.dumps(er_any, ensure_ascii=False)[:320])
+    elif er_any:
+        items.append(str(er_any)[:240])
     if not items and task_text:
         items.extend(split_sentences(task_text)[:8])
     return [i for i in items if i.strip()]
@@ -1386,21 +1438,6 @@ def retrieve_target_evidence(
     return list(selected.values()) + table_rows
 
 
-def _build_candidate_lines(ranked_units: list[EvidenceUnit], limit: int = 8) -> list[str]:
-    """Emit UNVERIFIED starter candidate comments from top relation-bearing sentences."""
-    cands: list[str] = []
-    for u in ranked_units:
-        if u.kind not in ("pdf", "text"):
-            continue
-        low = u.text.lower()
-        if any(rw in low for rw in _REL_CUES):
-            snippet = u.text[:140].replace('"', "'")
-            cands.append(f'# UNVERIFIED candidate @{u.id}: "{snippet}"')
-            if len(cands) >= limit:
-                break
-    return cands
-
-
 # ---------------------------------------------------------------------------
 # Main scan entrypoint
 # ---------------------------------------------------------------------------
@@ -1412,55 +1449,72 @@ _EXOTIC_CHART_RE = re.compile(
 _NON_EXOTIC_KIND_RE = re.compile(r"\b(?:mechanism|workflow|structure|schematic|pathway)\b|机制|机理|流程|通路", re.I)
 
 def classify_case_track(case_mode: str, svg_inv: Optional[dict[str, Any]] = None, wo: Optional[dict[str, Any]] = None, *, has_tables: bool = False, task_text: str = "") -> str:
-    if case_mode == "provided_svg_patch": return "T2_svg_patch"
-    wo_d = wo or {}
-    if has_tables and case_mode in ("schematic_plus_data", "schematic_generate") and not wo_d.get("edit_request"):
-        kb = " ".join(str(wo_d.get(k) or "") for k in ("figure_kind", "figure_type", "kind", "title"))
-        if not _NON_EXOTIC_KIND_RE.search(kb):
-            raw_b = f"{json.dumps(wo_d, ensure_ascii=False)} {task_text}"
-            if not re.search(r"\bpanel\s+a\b[^.\n]{0,60}\b(?:schematic|mechanism|workflow|pathway)\b", raw_b, re.I):
-                clean_b = re.sub(r"\beither\b[^.\n;]{0,90}\bor\b[^.\n;]{0,90}", "", raw_b, flags=re.I)
-                if _EXOTIC_CHART_RE.search(clean_b): return "T3b_exotic_chart"
-    return {"raster_rebuild": "T1_raster_rebuild", "schematic_plus_data": "T1_data_chart", "locked_edit_v2": "T1_edit_v2"}.get(case_mode, "T1_generate")
+    if case_mode == "provided_svg_patch":
+        return "T2_svg_patch"
+    return {"raster_rebuild": "T1_raster_rebuild", "schematic_plus_data": "T1_data_chart", "locked_edit_v2": "T1_edit_v2"}.get(case_mode, "T1_bespoke_svg")
 
 
-def _profile_table_hint(tm: dict[str, Any], input_dir: Path, wo_blob: str) -> dict[str, str]:
-    from .data import _parse_float, load_table
-    cols, b0, tbl = list(tm.get("columns") or []), (tm.get("blocks") or [None])[0], None
-    sh_a, cl_a = (b0["sheet"], b0["cols"]) if b0 else ("", "")
-    try:
-        tbl = load_table(input_dir / tm["file"], data_id=tm["id"], sheet=sh_a, cols=cl_a)
-        if tbl.columns: cols = list(tbl.columns)
-    except Exception: tbl = None
-    if len(cols) < 2: return {}
-    xc = cols[0]
-    er_re = re.compile(r"(?:^|[_\s(])(?:sd|sem|err(?:or)?|std|stdev|se|ci|±)(?:$|[_\s)])", re.I)
-    vc = [c for c in cols[1:] if not er_re.search(c)]
-    ec = [c for c in cols[1:] if er_re.search(c)]
-    yc, err_c = (vc[0] if vc else cols[1]), (ec[0] if ec else "")
-    mu = re.search(r"\(([^()]{1,24})\)\s*$", yc)
-    us, ch, sc_s, ft_s = (mu.group(1).strip() if mu else ""), "bar", "", ""
-    if tbl and tbl.rows:
-        xr = [str(r.get(xc, "")).strip() for r in tbl.rows]
-        xn = [_parse_float(x) for x in xr]
-        yn = [v for r in tbl.rows for v in [_parse_float(r.get(yc, ""))] if v is not None]
-        ux = len({x for x in xr if x})
-        if ux >= 2 and len(tbl.rows) >= ux * 3: ch = "box"
-        elif len(vc) >= 2 and (re.search(r"\bstacked\b|堆叠|组成|占比", wo_blob, re.I) or all(94.0 <= sum(abs(_parse_float(r.get(c, "")) or 0.0) for c in vc) <= 106.0 for r in tbl.rows[:5])): ch = "stacked_bar"
-        elif len(xn) >= 3 and all(v is not None for v in xn):
-            xv = [float(v) for v in xn if v is not None]
-            mono = all(xv[i] <= xv[i+1] for i in range(len(xv)-1)) or all(xv[i] >= xv[i+1] for i in range(len(xv)-1))
-            if re.search(r"\b(?:scatter|correlation|regression|r\^?2|ols)\b|散点|回归|相关", wo_blob, re.I) or (not mono and len(xv) >= 5): ch, ft_s = "scatter", " fit=ols"
-            else: ch = "line"
-        elif len(vc) == 1 and (len(tbl.rows) >= 7 or max((len(x) for x in xr), default=0) >= 14): ch = "hbar"
-        py = [v for v in yn if v > 0]
-        if (len(py) == len(yn) and len(py) >= 2 and max(py)/min(py) >= 100.0) or re.search(r"\blog(?:10)?[- ]?scale\b|对数坐标", wo_blob, re.I): sc_s = " scale=log"
-    ex = (['sig="A:B:***"'] if re.search(r"\bp\s*[<≤]\s*0\.0|\*{2,3}|significan|显著性", wo_blob, re.I) else []) + (['hline="v:lbl"'] if re.search(r"\b(?:threshold|cutoff|baseline|ic50|target\s+line)\b|阈值|基线", wo_blob, re.I) else [])
-    return {
-        "x": xc, "y": ",".join(vc[:4]) if ch == "stacked_bar" else yc, "err": err_c, "unit": us, "chart": ch, "scale": sc_s, "fit": ft_s,
-        "extra": (" " + " ".join(ex)) if ex else "", "sh_part": f' sheet="{sh_a}" cols="{cl_a}"' if b0 else "", "cite_pref": (b0.get("prefix") or tm["id"]) if b0 else tm["id"],
-        "use_map_fill": "1" if (tbl and any(len(str(r.get(xc, "")).strip()) >= 3 and str(r.get(xc, "")).strip().lower() in wo_blob for r in tbl.rows[:8])) else "",
-    }
+def _write_draw_starter(
+    starter_path: Path,
+    *,
+    title: str,
+    kind: str,
+    width_mm: float,
+    height_mm: float,
+    journal: str,
+    table_metas: list[dict[str, Any]],
+    case_mode: str,
+) -> None:
+    """Write a clean, runnable pre-wired /app/work/draw_figure.py using svgkit + plotkit."""
+    tbl_comment = ""
+    if table_metas:
+        t0 = table_metas[0]
+        tbl_comment = (
+            f"# Data table detected: {t0['file']} (cols={t0.get('columns', [])[:6]})\n"
+            f"# tbl, ovs = load_plot_table({t0['file']!r}, input_dir=IN_DIR, work_dir=WORK_DIR)\n"
+            f"# mf = plot_bar(tbl, x_col=..., y_col=..., err_col=..., out_svg=WORK_DIR / 'panel_b.svg', overrides_applied=ovs, work_dir=WORK_DIR)\n"
+            f"# c.embed_svg(WORK_DIR / 'panel_b.svg', x=..., y=..., w=..., h=..., panel_id='b', data_meta=mf)\n"
+        )
+    code = f'''#!/usr/bin/env python3
+"""Case figure authoring script (v1.0.1 decoupled svgkit + plotkit)."""
+import os
+import sys
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).resolve().parent
+for cand in (Path(os.environ.get("FIG_SKILL_DIR", "/skills/weekly-skill")), SKILL_DIR):
+    if (cand / "figkit").is_dir() and str(cand) not in sys.path:
+        sys.path.insert(0, str(cand))
+        break
+
+from figkit.svgkit import Canvas
+from figkit.plotkit import load_plot_table, plot_bar, plot_lines, plot_box_swarm, save_chart_svg
+
+IN_DIR = Path(os.environ.get("FIG_INPUT", "/input"))
+WORK_DIR = Path(os.environ.get("FIG_WORK", "/app/work"))
+OUT_SVG = Path(os.environ.get("FIG_OUTPUT_SVG", str(Path(os.environ.get("FIG_OUT", "/app/output")) / "figure.svg")))
+
+{tbl_comment}
+def main() -> None:
+    # Canvas(width_mm, height_mm) is in mm; all drawing coords (x, y, w, h) are in pt (1 mm = 2.83465 pt; check c.w, c.h).
+    c = Canvas(
+        width_mm={width_mm:.1f},
+        height_mm={height_mm:.1f},
+        title={title!r},
+        caption="Replace with evidence-grounded caption (include 'not to scale' for conceptual schematics).",
+        journal={journal!r},
+        kind={kind!r},
+        scale="none",
+    )
+    # Build domain-authentic geometry (compartments, lattice_slab, nanoparticle, molecule, membrane_bilayer,
+    # dna_promoter, nodes, arrows, callout_card, embed_svg, legend) strictly within (0..c.w, 0..c.h).
+    c.save(OUT_SVG)
+
+
+if __name__ == "__main__":
+    main()
+'''
+    starter_path.write_bytes(code.replace("\r\n", "\n").encode("utf-8"))
 
 
 def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
@@ -1511,10 +1565,12 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     # P1-4: Route tabular non-contract .json files into inventory["tables"] and warn on legacy .xls
     for rel_j in list(inventory["jsons"]):
         p_j = input_dir / rel_j
-        if p_j.name.lower() in ("case.json", "figure-workorder.json", "workorder.json"):
+        if p_j.name.lower() in ("case.json", "figure-workorder.json", "workorder.json", "drawing_spec.json", "spec.json"):
+            continue
+        if contract.workorder_path is not None and p_j.resolve() == contract.workorder_path.resolve():
             continue
         try:
-            from .data import load_table
+            from .tableio import load_table
             t_probe = load_table(p_j, data_id="J")
             if t_probe.rows and len(t_probe.columns) >= 2:
                 inventory["tables"].append(rel_j)
@@ -1574,9 +1630,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             sp = cut.rfind(" ")
             if sp >= int(limit * 0.65):
                 cut = cut[:sp]
+            # Never slice mid-number (e.g. '0.120' -> '0.')
+            cut = re.sub(r"\s*[-+]?\d+\.?\d*$", "", cut) if re.search(r"\d$", cut) and len(s) > len(cut) and s[len(cut):len(cut)+1] in "0123456789." else cut
             s = cut.rstrip(" ,;:") + "..."
         if max_bytes is not None and len(s.encode("utf-8")) > max_bytes:
-            # Byte-safe UTF-8 clip for dense CJK lines
             enc = s.encode("utf-8")[: max(4, max_bytes - 3)]
             s = enc.decode("utf-8", errors="ignore").rstrip(" ,;:") + "..."
         return s
@@ -1743,11 +1800,11 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             nontxt_cn = [f"#{cn['id']} ({cn['tag']})" for cn in sorted([c for c in (svg_inv.get("connectors") or []) if c.get("id")], key=_svg_nontxt_pri)[: max(6, len(wo_req_ids))]]
             p_lines = [
                 "# Byte-preserving SVG patch operations (one op per line; protect untouched IDs).",
-                "# Exact syntax (do NOT inspect patch.py):",
+                "# Exact syntax (supports #id, parent <g id>, text:\"<exact>\" [match=\"matrix(...)\"], path:/i/j):",
                 "#   protect <id1> <id2>",
-                "#   set       <id> old=\"<exact_old>\" new=\"<new_text>\" @W:/required_edits",
-                "#   style     <id> fill=#HEX stroke=#HEX font-weight=bold @W:/required_edits",
-                "#   move      <id> dx=10 dy=0" + (" [reattach=true]" if nontxt_cn else "") + " @W:/required_edits",
+                "#   set       <id|text:\"...\"> old=\"<exact_old>\" new=\"<new_text>\" [match=\"...\"] @W:/required_edits",
+                "#   style     <id|text:\"...\"> fill=#HEX stroke=#HEX font-weight=bold @W:/required_edits",
+                "#   move      <id|text:\"...\"> dx=10 dy=0" + (" [reattach=true]" if nontxt_cn else "") + " @W:/required_edits",
                 "#   add       <new_id> tag=text text=\"...\" x=10 y=20 @W:/required_edits",
                 "#   add-box   <new_id> text=\"...\" x=10 y=20 [w=90 h=34 shape=pill] @W:/required_edits",
                 "#   add-arrow <new_id> from=<id1> to=<id2> op=->|-| @W:/required_edits",
@@ -1761,11 +1818,20 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             prot = wo.get("protected_ids") or []
             if prot:
                 p_lines.append("protect " + " ".join(str(x) for x in prot))
-            p_lines.append("# Detected live <text> IDs (required_edits IDs first; full list in svg_inventory.json):")
-            texts_sorted = sorted([t for t in (svg_inv.get("texts") or []) if t.get("id")], key=_svg_text_pri)
-            for t in texts_sorted[: max(24, len(wo_req_ids))]:
+            p_lines.append("# Detected live <text> elements (named IDs first, then anonymous parent/transform selectors):")
+            all_live_t = [t for t in (svg_inv.get("texts") or []) if (t.get("text") or "").strip()]
+            named_t = sorted([t for t in all_live_t if t.get("id")], key=_svg_text_pri)
+            anon_t = sorted([t for t in all_live_t if not t.get("id")], key=lambda t: (0 if str(t.get("text") or "").strip().lower() in wo_blob else 1, t.get("group") or "", t.get("y", 0)))
+            for t in (named_t + anon_t)[: max(24, len(wo_req_ids))]:
                 qtxt = str(t["text"][:70]).replace("\\", "\\\\").replace('"', '\\"')
-                p_lines.append(f'#   #{t["id"]}: "{qtxt}"')
+                if t.get("id"):
+                    p_lines.append(f'#   #{t["id"]}: "{qtxt}"')
+                elif t.get("group"):
+                    p_lines.append(f'#   #{t["group"]} (anon <text>): "{qtxt}"')
+                else:
+                    tf_s = (t.get("transform") or "").strip()
+                    mt_h = f' match="{tf_s}"' if tf_s else ""
+                    p_lines.append(f'#   text:"{qtxt}"{mt_h} (x={t.get("x", 0):.1f}, y={t.get("y", 0):.1f})')
             if css_keys:
                 p_lines.append("# CSS classes: " + ", ".join(f".{c}" for c in css_keys[:12]))
             if mk_ids:
@@ -1781,7 +1847,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             or str(wo.get("mode") or "").strip().lower() == "raster_rebuild"
             or bool(wo.get("source_raster"))
             or (isinstance(contract.raw_case.get("deliverables"), dict) and "before_after" in contract.raw_case["deliverables"])
-            or bool(re.search(r"\b(?:edit|modify|update|revise|redraw|rebuild|reconstruct|replace)\b|修改|编辑|重绘|重建|更新", contract.task_text, re.I))
+            or bool(re.search(r"\b(?:edit|modify|update|revise|redraw|rebuild|reconstruct|replace)\b|修改|(?<!可)编辑|重绘|重建|更新", contract.task_text, re.I))
         )
     ):
         case_mode = "raster_rebuild"
@@ -1934,23 +2000,21 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     )
 
     # Write full evidence brief to /app/work/brief.md
-    wo_exp_brief = wo.get("export") if isinstance(wo.get("export"), dict) else {}
+    wo_exp_brief = (wo.get("export") if isinstance(wo.get("export"), dict) else None) or (wo.get("export_spec") if isinstance(wo.get("export_spec"), dict) else {})
     hdr_lines = [
         f"# Scan Brief: {contract.case_id}",
-        f"- Detected workflow mode: `{case_mode}` | Track: `{case_track}` | Figure kind: `{wo.get('figure_kind') or contract.raw_case.get('figure_kind') or 'mechanism'}` | Target: `{wo.get('figure_id') or 'unspecified'}`",
+        f"- Detected workflow mode: `{case_mode}` | Track: `{case_track}` | Figure kind: `{wo.get('figure_kind') or wo.get('kind') or contract.raw_case.get('figure_kind') or 'mechanism'}` | Target: `{wo.get('figure_id') or 'unspecified'}`",
         f"- Contract shape: `{contract.shape}` | Required fields: `{', '.join(contract.required_fields)}`",
         f"- Export spec: `{json.dumps(wo_exp_brief, ensure_ascii=False) if wo_exp_brief else 'default (double=180mm, 300 DPI, SVG+PNG+PDF, RGB)'}`",
         f"- Sources: pdfs={inventory['pdfs']} tables={inventory['tables']} svgs={inventory['svgs']} rasters={inventory['rasters']}",
         f"- Units extracted: {len(units)} total | {len(ranked)} top ranked for target figure",
     ]
     if case_track == "T2_svg_patch":
-        ops_ex = (["add-box", "add-arrow"] + (["move reattach=true"] if (svg_inv and svg_inv.get("connectors")) else []) + (["swap-marker sync-color=true"] if (svg_inv and svg_inv.get("markers")) else []) + (["rebar"] if (svg_inv and svg_inv.get("shapes")) else []) + (["style-rule"] if svg_css_cls else []))
+        ops_ex = (["add-box", "add-arrow", "set fit=shrink"] + (["move reattach=true"] if (svg_inv and svg_inv.get("connectors")) else []) + (["swap-marker sync-color=true"] if (svg_inv and svg_inv.get("markers")) else []) + (["rebar"] if (svg_inv and svg_inv.get("shapes")) else []) + (["style-rule"] if svg_css_cls else []))
         if ops_ex:
             hdr_lines.append(f"- Patch ops: {', '.join(ops_ex)}")
-    elif case_track == "T3b_exotic_chart":
-        hdr_lines.append("- Exotic chart route (`T3b`): author claims in `/app/work/ledger.txt` + Matplotlib vector script `/app/work/draw_chart.py` (`svg.fonttype='none'`, Arial >=6pt, vector `pcolormesh`/patches, `cb.solids.set_rasterized(False)` — never `imshow` -> `/app/work/custom.svg`), then run `python3 /skills/weekly-skill/fig.py package /app/work/custom.svg --claims /app/work/ledger.txt --script /app/work/draw_chart.py` and `fig.py check`.")
     if has_outlined_svg:
-        hdr_lines.append("- Note: provided SVG contains outlined `<path>` glyphs (0 live `<text>`); rebuild as editable SVG via `ledger.txt` + `fig.py build`.")
+        hdr_lines.append("- Note: provided SVG contains outlined `<path>` glyphs (0 live `<text>`); rebuild as editable SVG via `/app/work/draw_figure.py` + `fig.py verify`.")
     if pages_no_text:
         hdr_lines.append("- Scanned PDF pages (`source_pages/`): " + ", ".join(f"{k}:p{','.join(str(x) for x in v[:4])}" for k, v in pages_no_text.items()))
     full_lines: list[str] = list(hdr_lines)
@@ -1980,7 +2044,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
     compact_lines.extend(["", "## Work Order Requirements"])
     wo_sec_cap_b = 1400 if case_mode == "provided_svg_patch" else 1800
     wo_sec_used = 0
-    reqs_all = wo.get("required_elements") or []
+    reqs_all = wo.get("required_elements") or wo.get("requirements") or []
     reqs_shown = 0
     for idx_r, req in enumerate(reqs_all, 1):
         req_s = str(req)
@@ -1994,8 +2058,9 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         reqs_shown += 1
     if len(reqs_all) > reqs_shown:
         compact_lines.append(f"*(+{len(reqs_all) - reqs_shown} more requirements in `brief_full.md`)*")
-    if wo.get("edit_request"):
-        er_line = f"- Edit request (`W:/edit_request`): {json.dumps(wo['edit_request'], ensure_ascii=False)}"
+    er_any_b = wo.get("edit_request") or wo.get("revision_request") or wo.get("data_update")
+    if er_any_b:
+        er_line = f"- Edit/revision request (`W:/edit_request`): {json.dumps(er_any_b, ensure_ascii=False)}"
         full_lines.append(er_line)
         compact_lines.append(_clip_clean(er_line, 520, max_bytes=560))
     if wo.get("required_edits"):
@@ -2033,14 +2098,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             return True
 
         for tm in table_metas:
-            prof = _profile_table_hint(tm, input_dir, wo_blob)
-            prof_by_id[tm["id"]] = prof
             hint_tag = ""
-            if prof:
-                ht = f"chart={prof['chart']}{prof['fit']}{prof['scale']}"
-                if prof["err"]: ht += f" err={prof['err']}"
-                if prof["unit"]: ht += f" unit={prof['unit']}"
-                hint_tag = f" [hint: {ht}]"
             sh_list = tm.get("sheets") or []
             sh_info = f" sheets={sh_list}" if sh_list else ""
             sh_info_cmp = f" sheets={sh_list[:8]}" + (f"(+{len(sh_list) - 8})" if len(sh_list) > 8 else "") if sh_list else ""
@@ -2092,6 +2150,7 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         mk_list = [m["id"] for m in sorted((mm for mm in (svg_inv.get("markers") or []) if mm.get("id")), key=_svg_nontxt_pri)]
         grp_list = sorted((g for g in (svg_inv.get("groups") or []) if g.get("id")), key=_svg_nontxt_pri)
         texts_pri = sorted((t for t in (svg_inv.get("texts") or []) if t.get("id")), key=_svg_text_pri)
+        anon_texts = sorted((t for t in (svg_inv.get("texts") or []) if not t.get("id") and (t.get("text") or "").strip()), key=lambda t: (0 if str(t.get("text") or "").strip().lower() in wo_blob else 1, t.get("group") or "", t.get("y", 0)))
         conns_pri = sorted((cn for cn in (svg_inv.get("connectors") or []) if cn.get("id")), key=_svg_nontxt_pri)
         shapes_pri = sorted((sh for sh in (svg_inv.get("shapes") or []) if sh.get("id")), key=_svg_nontxt_pri)
         if mk_list:
@@ -2101,9 +2160,11 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
             g_more = f", ... (+{len(grp_list) - 8})" if len(grp_list) > 8 else ""
             full_lines.append(f"- Groups ({len(grp_list)}): " + ", ".join(f"`{g['id']}`" for g in grp_list[:8]) + g_more)
         _ft = lambda t: f"- `S:#{t['id']}`: \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})"
+        _fa = lambda t: (f"- `S:#{t['group']}` (anon): \"{t['text']}\" (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})" if t.get("group") else f"- `text:\"{t['text']}\"`: {t.get('transform') or ''} (x={t.get('x', 0):.0f}, y={t.get('y', 0):.0f})")
         _fc = lambda cn: f"- `S:#{cn['id']}` ({cn['tag']}): ({cn['start'][0]:.0f},{cn['start'][1]:.0f})->({cn['end'][0]:.0f},{cn['end'][1]:.0f}) stroke={cn.get('stroke') or 'inherit'} marker={cn.get('marker_end') or cn.get('marker_start') or 'none'}"
         _fs = lambda sh: f"- `S:#{sh['id']}` ({sh['tag']}): ({sh['x']:.0f},{sh['y']:.0f}) {sh['w']:.0f}x{sh['h']:.0f} fill={sh.get('fill') or 'inherit'}" + (f" val={sh['data-value']}" if "data-value" in sh else "")
         for t in texts_pri[:40]: full_lines.append(_ft(t))
+        for t in anon_texts[:40]: full_lines.append(_fa(t))
         for cn in conns_pri[:24]: full_lines.append(_fc(cn))
         for sh in shapes_pri[:24]: full_lines.append(_fs(sh))
 
@@ -2150,6 +2211,10 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         for t in extra_texts[:t_cap_n]:
             if not _add_svg_line(_clip_clean(_ft(t), 140)): svg_omitted += 1
         svg_omitted += max(0, len(extra_texts) - t_cap_n)
+        anon_cap = max(0, 18 - len(texts_pri)) if not texts_pri else 6
+        for t in anon_texts[:anon_cap]:
+            if not _add_svg_line(_clip_clean(_fa(t), 145)): svg_omitted += 1
+        svg_omitted += max(0, len(anon_texts) - anon_cap)
         extra_conns = [cn for cn in conns_pri if cn["id"] not in pinned_ids]
         for cn in extra_conns[:6]:
             if not _add_svg_line(_clip_clean(_fc(cn), 150)): svg_omitted += 1
@@ -2238,8 +2303,8 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         snip_rest = 230 if rem_b >= 4200 else (195 if rem_b >= 3000 else (155 if rem_b >= 2000 else 120))
         ev_added = 0
         for u in interleaved:
-            cur_lim = snip_top if ev_added < 8 else snip_rest
-            utxt = _clip_clean(u.text, cur_lim)
+            cur_lim = max(260, snip_top) if u.kind == "table" else (snip_top if ev_added < 8 else snip_rest)
+            utxt = u.text if (u.kind == "table" and len(u.text) <= 260) else _clip_clean(u.text, cur_lim)
             eline = f"\n- `{u.id}` ({u.locator}): {utxt}"
             if len((base_text + eline).encode("utf-8")) + footer_b > max_brief_bytes:
                 if ev_added < 16 and len(u.text) > 110:
@@ -2265,64 +2330,51 @@ def run_scan(input_dir: Path, work_dir: Path, out_dir: Path) -> ScanResult:
         final_brief = (base_text + footer_note).replace("\r\n", "\n").replace("\r", "\n")
         brief_path.write_bytes(final_brief.encode("utf-8"))
 
-    # Write ledger starter if not already authored (pre-seeded with table/edit hints)
-    starter_path = work_dir / "ledger.txt"
+    # Write pre-wired /app/work/draw_figure.py starter if not already authored
+    starter_path = work_dir / "draw_figure.py"
     if not starter_path.is_file():
-        kind_raw = str(wo.get("figure_kind") or contract.raw_case.get("figure_kind") or "mechanism").lower()
-        kind = kind_raw if kind_raw in ("workflow", "structure", "mechanism", "concept") else "mechanism"
-        exp = wo.get("export") if isinstance(wo.get("export"), dict) else {}
-        size = "single" if (exp.get("width_mm") and float(exp["width_mm"]) <= 110) else "double"
-        font = str(exp.get("font") or "Arial")
+        kind_raw = str(wo.get("figure_kind") or wo.get("kind") or contract.raw_case.get("figure_kind") or "mechanism").lower()
+        kind = kind_raw if kind_raw in ("workflow", "structure", "mechanism", "concept", "chart") else "mechanism"
+        exp = (wo.get("export") if isinstance(wo.get("export"), dict) else None) or (wo.get("export_spec") if isinstance(wo.get("export_spec"), dict) else {})
+        width_mm = float(exp.get("width_mm") or 180.0)
+        height_mm = round(min(210.0, max(95.0, width_mm * 0.65)), 1)
+        journal = str(exp.get("journal_preset") or exp.get("journal") or wo.get("journal") or "nature")
         title = str(wo.get("title") or contract.case_id).replace('"', "'")
-        scale = "none"
-        extra_hints: list[str] = []
-        for tm in table_metas:
-            cols = tm.get("columns") or []
-            if len(cols) >= 2 and tm.get("row_count", 0) > 0:
-                pr = prof_by_id.get(tm["id"]) or {}
-                _qc = lambda s: f'"{s}"' if re.search(r'[\s()"\']', s) else s
-                xc, yc = pr.get("x") or cols[0], pr.get("y") or cols[1]
-                ec, uc = pr.get("err") or "", pr.get("unit") or ""
-                sh_part = pr.get("sh_part") or ""
-                cite_pref = pr.get("cite_pref") or tm["id"]
-                err_p = f" err={_qc(ec)}" if ec else ""
-                map_p = f' map=fill legend="{xc}"' if pr.get("use_map_fill") else ""
-                ch_p = pr.get("chart") or "bar"
-                extra_hints.append(
-                    f'# Data hint ({tm["id"]}): data {tm["id"]} file="{tm["file"]}"{sh_part} key={_qc(xc)} value={_qc(yc.split(",")[0])}{err_p} unit="{uc}"{map_p}'
-                )
-                extra_hints.append(
-                    f'# Panel hint: panel b chart={ch_p} data={tm["id"]} x={_qc(xc)} y={_qc(yc)}{err_p}{pr.get("scale", "")}{pr.get("fit", "")}{pr.get("extra", "")} unit="{uc}" title="{yc} by {xc}" @{cite_pref}:r1-r{tm["row_count"]}'
-                )
-        er_raw = wo.get("edit_request")
-        er_str = json.dumps(er_raw, ensure_ascii=False) if isinstance(er_raw, (dict, list)) else str(er_raw or "")
-        is_numeric_data_edit = bool(case_mode == "schematic_plus_data" and re.search(r"\d", er_str))
-        if er_raw and not is_numeric_data_edit:
-            extra_hints.append(
-                f'# Edit hint (`W:/edit_request`): edit rename <node_id> "<new_label>" @W:/edit_request'
-            )
-        if case_mode == "raster_rebuild":
-            extra_hints.append("# Raster rebuild: author a normal workflow/mechanism ledger.txt (before_after.png & raster_rebuild notice run automatically on fig.py build).")
-            extra_hints.append('# Exceptions: gap missing about=<id> note="absent from paper" @A:p1.s1 | gap conflict about=<id> note="paper vs memo" @A:p1.s1,A2:p1.s1')
-        write_starter(
+        _write_draw_starter(
             starter_path,
-            kind=kind,
-            size=size,
-            font=font,
             title=title,
-            scale=scale,
-            candidates=_build_candidate_lines(ranked, limit=8),
-            extra_hints=extra_hints,
+            kind=kind,
+            width_mm=width_mm,
+            height_mm=height_mm,
+            journal=journal,
+            table_metas=table_metas,
+            case_mode=case_mode,
         )
 
     elapsed_s = time.time() - t0
+
+    # Persist work_dir/scan_state.json for WO1 workorder SHA-256 tamper audit & primary_svg selection
+    wo_sha = ""
+    if contract.workorder_path is not None and contract.workorder_path.is_file():
+        import hashlib as _hl
+        wo_sha = _hl.sha256(contract.workorder_path.read_bytes()).hexdigest()
+    scan_state_obj = {
+        "case_id": contract.case_id,
+        "case_mode": case_mode,
+        "case_track": case_track,
+        "workorder_path": str(contract.workorder_path) if contract.workorder_path else "",
+        "workorder_sha256": wo_sha,
+        "primary_svg": str(svg_inv.get("file") or "") if isinstance(svg_inv, dict) else "",
+        "scan_started_ts": round(t0, 3),
+    }
+    (work_dir / "scan_state.json").write_bytes((json.dumps(scan_state_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
     # Write atomic partial result.json immediately (AC2, D12)
     partial_payload: dict[str, Any] = {
         "summary": [
             f"Case {contract.case_id}: scan completed in {elapsed_s:.1f}s (mode={case_mode}, status=partial).",
             f"Extracted {len(units)} evidence units ({len(ranked)} ranked) across {len(all_files)} input files.",
-            f"Next: {'write patch.txt and run `fig.py patch`' if case_mode == 'provided_svg_patch' else f'author {starter_path.name} and run `fig.py build`'}",
+            f"Next: {'write patch.txt and run `fig.py patch`' if case_mode == 'provided_svg_patch' else 'author draw_figure.py, execute it, and run `fig.py verify /app/output/figure.svg`'}",
         ],
         "case_id": contract.case_id,
         "status": "partial",
@@ -2385,7 +2437,7 @@ def format_scan_stdout(res: ScanResult) -> str:
     wo = res.contract.workorder
     if wo.get("title"):
         lines.append(f"Title: {str(wo['title'])[:110]}")
-    reqs = wo.get("required_elements") or []
+    reqs = wo.get("required_elements") or wo.get("requirements") or []
     if reqs:
         lines.append(f"Required elements ({len(reqs)}):")
         for idx, r in enumerate(reqs[:10], 1):
@@ -2395,8 +2447,9 @@ def format_scan_stdout(res: ScanResult) -> str:
             lines.append(f"Table {tm['id']} ({tm['file']}, {tm['row_count']} rows): cols={tm['columns'][:8]}")
     if wo.get("required_edits"):
         lines.append(f"Provided SVG edits: {len(wo['required_edits'])} ops; protected={wo.get('protected_ids', [])}")
-    if wo.get("edit_request"):
-        lines.append(f"Edit request: {json.dumps(wo['edit_request'], ensure_ascii=False)[:120]}")
+    er_std = wo.get("edit_request") or wo.get("revision_request") or wo.get("data_update")
+    if er_std:
+        lines.append(f"Edit request: {json.dumps(er_std, ensure_ascii=False)[:120]}")
 
     lines.append("Top evidence sentences (full list in brief.md):")
     # Keep total output strictly <= 80 lines (leave room for footer)
@@ -2412,8 +2465,8 @@ def format_scan_stdout(res: ScanResult) -> str:
     if res.case_mode == "provided_svg_patch":
         nxt = f"write {res.patch_starter_path or 'patch.txt'} (IDs in svg_inventory.json) and run `fig.py patch`"
     elif res.case_mode == "raster_rebuild":
-        nxt = f"raster original detected; write {res.starter_path} citing evidence units and run `fig.py build`"
+        nxt = f"raster original detected; edit & run {res.starter_path}, then run `fig.py verify /app/output/figure.svg --script {res.starter_path}`"
     else:
-        nxt = f"write {res.starter_path} citing unit ids after @, then run `fig.py build`"
+        nxt = f"edit & run {res.starter_path}, then run `fig.py verify /app/output/figure.svg --script {res.starter_path}`"
     lines.append(f"Elapsed: {res.elapsed_s:.1f}s | Next: {nxt}")
     return "\n".join(lines[:80])

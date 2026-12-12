@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,7 +84,15 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
 
     if isinstance(oc, list) and oc:
         shape = "list"
-        required_fields = [str(k) for k in oc]
+        required_fields = []
+        for item in oc:
+            if isinstance(item, dict):
+                nm = str(item.get("name") or item.get("field") or item.get("key") or "").strip()
+                if nm:
+                    required_fields.append(nm)
+                    field_specs[nm] = dict(item)
+            else:
+                required_fields.append(str(item))
     elif isinstance(oc, dict) and oc:
         if oc.get("type") == "object" and isinstance(oc.get("properties"), dict):
             shape = "schema"
@@ -92,6 +102,19 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
             for k, v in props.items():
                 if isinstance(v, dict):
                     field_specs[str(k)] = dict(v)
+        elif isinstance(oc.get("required_fields"), list) or isinstance(oc.get("fields"), (list, dict)):
+            raw_rf = oc.get("required_fields") if isinstance(oc.get("required_fields"), list) else oc.get("fields")
+            if isinstance(raw_rf, dict):
+                shape = "mapping"
+                required_fields = [str(k) for k in raw_rf.keys()]
+                for k, v in raw_rf.items():
+                    field_specs[str(k)] = dict(v) if isinstance(v, dict) else {"value": v}
+            else:
+                shape = "list"
+                required_fields = [str(x.get("name") or x.get("field") or x) if isinstance(x, dict) else str(x) for x in raw_rf]
+            for core in ("case_id", "status"):
+                if core not in required_fields:
+                    required_fields.insert(0 if core == "case_id" else 1, core)
         else:
             shape = "mapping"
             required_fields = [str(k) for k in oc.keys()]
@@ -105,7 +128,7 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
         if case_path is not None:
             notes.append("output_contract absent or empty in case.json; using default 7 fields")
 
-    # Locate work order JSON
+    # Locate work order / drawing spec JSON across heterogeneous organizer layouts
     wo_path = _find_file(
         search_dirs,
         (
@@ -113,13 +136,21 @@ def load_case_contract(input_dir: Path, extra_dirs: Optional[list[Path]] = None)
             "figure-workorder.json",
             "workorder.json",
             "artifacts/workorder.json",
+            "brief/drawing_spec.json",
+            "drawing_spec.json",
+            "brief/spec.json",
+            "spec.json",
             "relations.json",
         ),
     )
     if wo_path is None and input_dir.is_dir():
-        for cand in sorted(input_dir.rglob("*workorder*.json")):
-            wo_path = cand
-            break
+        for pat in ("*workorder*.json", "*spec*.json", "*brief*.json"):
+            for cand in sorted(input_dir.rglob(pat)):
+                if cand.name.lower() != "case.json" and "gold" not in {p.lower() for p in cand.parts}:
+                    wo_path = cand
+                    break
+            if wo_path is not None:
+                break
     workorder: dict[str, Any] = {}
     if wo_path is not None:
         try:
@@ -180,8 +211,19 @@ def _coerce_to_field_spec(val: Any, spec: dict[str, Any], key: str, out_dir: Pat
     def _apply_enum(v: Any) -> Any:
         if enum_vals and isinstance(v, str) and v not in enum_vals:
             low_map = {str(e).lower(): e for e in enum_vals if isinstance(e, str)}
-            if v.lower() in low_map:
-                return low_map[v.lower()]
+            vl = v.lower()
+            if vl in low_map:
+                return low_map[vl]
+            syn = {
+                "complete": ("success", "ok", "done", "pass"),
+                "success": ("complete", "ok", "done", "pass"),
+                "ok": ("complete", "success", "done"),
+                "partial": ("incomplete", "warning", "warn"),
+                "failed": ("error", "fail"),
+            }
+            for cand_s in syn.get(vl, ()):
+                if cand_s in low_map:
+                    return low_map[cand_s]
         return v
 
     if not types:
@@ -226,6 +268,8 @@ def _coerce_to_field_spec(val: Any, spec: dict[str, Any], key: str, out_dir: Pat
     if primary == "array":
         if val is None:
             return []
+        item_spec = spec.get("items") if isinstance(spec.get("items"), dict) else {}
+        wants_str = str(item_spec.get("type") or "").lower() in ("string", "path")
         if isinstance(val, dict):
             if key == "exceptions":
                 flat: list[dict[str, Any]] = []
@@ -236,13 +280,19 @@ def _coerce_to_field_spec(val: Any, spec: dict[str, Any], key: str, out_dir: Pat
                                 flat.append({"class": cls_k, **it})
                             else:
                                 flat.append({"class": cls_k, "note": str(it)})
-                return flat
+                return [json.dumps(x, ensure_ascii=False) for x in flat] if wants_str else flat
+            if isinstance(val.get("formats"), dict) and val["formats"]:
+                return [str(p) for p in val["formats"].values() if p]
             if val.get("saved_files") and isinstance(val["saved_files"], list):
                 return [str(sf.get("path") or sf) for sf in val["saved_files"]]
+            if isinstance(val.get("items"), list) and wants_str:
+                paths = [str(it.get("path") or it) for it in val["items"] if (isinstance(it, dict) and it.get("path")) or isinstance(it, str)]
+                if paths:
+                    return paths
             if val.get("path"):
                 return [str(val["path"])]
-            return [val]
-        return [val]
+            return [json.dumps(val, ensure_ascii=False)] if wants_str else [val]
+        return [str(val)] if wants_str else [val]
     if primary == "object":
         if isinstance(val, str):
             return {"path": val} if ("path" in key.lower() or key in ("editable_source", "export_artifact")) else {"value": val}
@@ -338,7 +388,7 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
     for src_dict in (contract.workorder, contract.raw_case):
         if not isinstance(src_dict, dict):
             continue
-        for wo_key in ("output_files", "deliverables"):
+        for wo_key in ("output_files", "deliverables", "required_outputs", "outputs", "expected_files"):
             wf = src_dict.get(wo_key)
             if isinstance(wf, dict):
                 for k, val in wf.items():
@@ -380,10 +430,12 @@ def resolve_contract_file_targets(contract: CaseContract, out_dir: Path) -> list
         key_l = key.lower()
         if suf == ".png" and ("before_after" in name_l or "before_after" in key_l):
             kind = "before_after"
+        elif suf == ".png" and ("difference" in name_l or "diff_png" in key_l or "pixel_diff" in key_l):
+            kind = "difference"
         else:
             kind = ext_to_kind.get(suf, "")
         if not kind:
-            if suf == ".md" and ("report" in name_l or "report" in key_l):
+            if suf == ".md" and any(k in name_l or k in key_l for k in ("report", "change", "changelog", "summary")):
                 kind = "report"
             elif suf == ".json":
                 if "content_map" in name_l or "content_map" in key_l:
@@ -424,16 +476,42 @@ def mirror_contract_deliverables(
         src = src_map.get(kind)
         if src is None or not src.is_file():
             continue
-        # P1-5: Do not overwrite multiple distinct multi-figure deliverables with identical copies of figure.svg
-        if kind in ("svg", "png", "pdf", "tiff", "eps") and len(kind_dests.get(kind, ())) > 1 and dest.stem != src.stem:
-            if dest.is_file() and (key in contract.required_fields or key in contract.field_specs):
-                mirrored[key] = str(dest)
-            continue
+        # P1-5: Only skip mirroring when >1 distinct non-default output filenames exist for the same format
+        other_dests = kind_dests.get(kind, set()) - {src.resolve()}
+        if kind in ("svg", "png", "pdf", "tiff", "eps") and len(other_dests) > 1 and dest.stem != src.stem:
+            if dest.is_file():
+                if key in contract.required_fields or key in contract.field_specs:
+                    mirrored[key] = str(dest)
+                continue
+            if re.search(r"(?:panel|fig|figure)[_-]?[a-z0-9]+$", dest.stem.lower()) and not dest.stem.lower().startswith("figure"):
+                continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.resolve() != dest.resolve():
             shutil.copy2(src, dest)
         if key in contract.required_fields or key in contract.field_specs:
             mirrored[key] = str(dest)
+
+    # Mirror versions/before_after.png to <out>/before_after.png when root before_after.png is requested
+    src_ba = src_map.get("before_after")
+    if src_ba is not None and src_ba.is_file():
+        root_ba = (out_dir / "before_after.png").resolve()
+        if src_ba.resolve() != root_ba:
+            req_blob = "\n".join(
+                x for x in (
+                    contract.task_text or "",
+                    json.dumps(contract.workorder, ensure_ascii=False) if contract.workorder else "",
+                    json.dumps(contract.raw_case, ensure_ascii=False) if contract.raw_case else "",
+                ) if x
+            )
+            wants_root_ba = bool(
+                re.search(r"(?<![A-Za-z0-9_/\\])before_after\.png\b|(?:output|outputs)/before_after\.png\b", req_blob, re.I)
+                or any("before_after" in k.lower() for k in list(contract.required_fields) + list(contract.field_specs))
+            )
+            if wants_root_ba:
+                shutil.copy2(src_ba, root_ba)
+                for k in list(contract.required_fields) + list(contract.field_specs):
+                    if "before_after" in k.lower() and k not in mirrored:
+                        mirrored[k] = str(root_ba)
     return mirrored
 
 
@@ -441,8 +519,8 @@ def _prioritize_checks(checks: list[Any], limit: int) -> list[Any]:
     """Keep all fail/warn/not_run checks first before slicing pass checks under size cap."""
     if len(checks) <= limit:
         return checks
-    priority = [c for c in checks if isinstance(c, dict) and c.get("verdict") != "pass"]
-    passing = [c for c in checks if not (isinstance(c, dict) and c.get("verdict") != "pass")]
+    priority = [c for c in checks if isinstance(c, dict) and c.get("verdict") in ("fail", "warn", "not_run")]
+    passing = [c for c in checks if not (isinstance(c, dict) and c.get("verdict") in ("fail", "warn", "not_run"))]
     if len(priority) >= limit:
         return priority[:limit]
     return priority + passing[: limit - len(priority)]
@@ -507,8 +585,8 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
         if len(patched) >= limit:
             return patched[:limit]
         rem = limit - len(patched)
-        edges = [r for r in rest if isinstance(r, dict) and r.get("kind") == "edge"]
-        others = [r for r in rest if not (isinstance(r, dict) and r.get("kind") == "edge")]
+        edges = [r for r in rest if isinstance(r, dict) and r.get("kind") in ("edge", "relation")]
+        others = [r for r in rest if not (isinstance(r, dict) and r.get("kind") in ("edge", "relation"))]
         if not edges:
             return patched + rest[:rem]
         keep_e = min(len(edges), max(4 if rem >= 8 else 2, rem // 2))
@@ -602,6 +680,16 @@ def _trim_to_size_cap(data: dict[str, Any], max_bytes: int = MAX_RESULT_BYTES) -
     return trimmed
 
 
+def _sanitize_json_val(v: Any) -> Any:
+    if isinstance(v, float):
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    if isinstance(v, dict):
+        return {k: _sanitize_json_val(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_sanitize_json_val(x) for x in v]
+    return v
+
+
 def write_result_json(
     out_path: Path,
     payload: dict[str, Any],
@@ -610,18 +698,18 @@ def write_result_json(
 ) -> Path:
     """Atomically write UTF-8 result.json conforming to contract and <= 32 KB cap."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    full_obj = _ensure_contract_fields(payload, contract, out_path.parent)
+    full_obj = _sanitize_json_val(_ensure_contract_fields(payload, contract, out_path.parent))
     bounded = _trim_to_size_cap(full_obj, max_bytes=max_bytes)
 
-    raw_pretty = json.dumps(bounded, ensure_ascii=False, indent=2) + "\n"
+    raw_pretty = json.dumps(bounded, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if len(raw_pretty.encode("utf-8")) <= max_bytes:
         text = raw_pretty
     else:
-        raw_ind1 = json.dumps(bounded, ensure_ascii=False, indent=1) + "\n"
+        raw_ind1 = json.dumps(bounded, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
         if len(raw_ind1.encode("utf-8")) <= max_bytes:
             text = raw_ind1
         else:
-            text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":")) + "\n"
+            text = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
 
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_path.write_bytes(text.encode("utf-8"))

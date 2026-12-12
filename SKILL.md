@@ -2,9 +2,9 @@
 name: schematic-ledger
 description: "Generate, edit, and verify editable_relationship_schematic, mechanism, workflow, structure, or data-bound scientific figures from /input/case.json, task.md, figure-workorder.json, PDFs, CSV/XLSX tables, or provided SVGs into layered SVG, 300 DPI PNG, PDF, and result.json. 科研示意图、机制图、流程图、结构图、数据图表与原稿保真编辑。"
 ---
-# Schematic Ledger Skill
+# Scientific Figure Generation & Verification Skill
 
-Turns `/input` into evidence-grounded editable SVG, 300 DPI PNG, PDF, source-preserving edits, and `result.json`. Scripts: `/skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python3` Linux, `python` Windows). Inspect `/app/output/figure.png` (and `before_after.png`) after `fig.py check` if an image inspection tool exists.
+Turns `/input` into publication-grade editable SVG, high-DPI PNG/PDF/TIFF/EPS, byte-preserving SVG edits, and `result.json`. CLI: `python3 /skills/weekly-skill/fig.py` (fallback: dir of `SKILL.md`; `python` on Windows).
 
 ## Core Verification Standard
 
@@ -12,50 +12,32 @@ Read the target panel, its caption, and the source data before drawing. For each
 
 For a data edit, resolve the exact table, row key, value column, paired error column, and requested new value. Read the resulting mark and error-bar endpoints back from the saved figure. For an SVG edit, compare every requested element, property, and final value with the saved SVG. List each unmet requirement and return partial when a required item is missing, ambiguous, or incorrect.
 
-## Execution Discipline (Quality First, Within 64-Request / 900 s Cap)
-- **Start with `fig.py scan`**, read `/app/work/brief.md` (work order, Excel blocks, SVG IDs, ranked sentences; `brief_full.md`, `source_pages/`); run `fig.py find TERMS` as needed.
-- **Verify tables first**: on multi-block `.xlsx`, check sheet, block (`cols="A:C"`), header row, exact row key, value col, and **paired error col**; never mix blocks.
-- **Compact grids**: `<= 4` cols (double) / `<= 2` cols (single) for `>= 6.0 pt` printed font (`LY6`), 0 orphans (`LY8`), 0 header hits (`LY9`), clean arrowheads (`LY10`).
-- **Zero source-code detour**: write `ledger.txt`/`patch.txt` from Syntax Card & build (`<= req 14`); NEVER read `figkit/*.py`, `docs/`, `examples/` before build. Fix `FAIL`/`UNMET`, run `fig.py check` (`CT1`-`CT3` + 20-defect `selfcheck`), list unmet items.
+## 4-Step Workflow & Time Discipline
+1. **Scan**: run `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md` (work order, ranked evidence IDs, PDF/Excel tables, SVG selectors; full dump in `brief_full.md`, crops in `source_pages/`). Use `fig.py find TERMS` for extra details.
+2. **Author & verify fast (1st `fig.py verify` before Step 20 / 360 s)**:
+   - **From-scratch schematic / mechanism / workflow / structure / chart**: write `/app/work/draw_figure.py` using `figkit.svgkit.Canvas` + `figkit.plotkit` (editable-vector Matplotlib `svg.fonttype='none'`), run -> `/app/output/figure.svg` + `figure.claims.json`. Keep each file `<= 120` lines; **NEVER render panel/preview PNGs in `/app/work/` (`rsvg-convert`/`cairosvg`) before running `fig.py verify`**. Fallback if `elapsed > 540 s`: `fig.py build /app/work/ledger.txt`.
+   - **Provided-SVG edit**: write `/app/work/patch.txt` covering every `W:/required_edits` with `@<src>,W:/required_edits` (supports `#id`, parent `<g id>`, `text:"exact" [match="matrix(...)"]`, `path:/i/j`), then run `python3 /skills/weekly-skill/fig.py patch /app/work/patch.txt`.
+3. **Verify & export**: run `python3 /skills/weekly-skill/fig.py verify /app/output/figure.svg --script /app/work/draw_figure.py` (or `fig.py check`). Fix every printed `FAIL` until `fail=0`.
+4. **Visual audit & stop (<=1 polish pass)**: inspect `/app/output/figure.png` (and `versions/before_after.png` if present) ONCE for: (a) zero overlap/clipping, (b) exact polarity, direction, chemical scripts, units, (c) exact data, error bars, scales, v2 captions, (d) clean contrast. Re-run `fig.py check` once if edited; NEVER overwrite `before_after.png` via `rsvg-convert`/Playwright after `verify`; on `HARD STOP` (`>=600 s` or 2nd `READY`) or clean PNG, STOP immediately with zero extra tool calls.
 
-## 5-Step Workflow
-1. **Scan**: `python3 /skills/weekly-skill/fig.py scan`, read `/app/work/brief.md`.
-2. **Lookup**: `python3 /skills/weekly-skill/fig.py find TERMS` for missing facts (`source_pages/` if unclear).
-3. **Author ONE complete file** in a single turn: write `/app/work/ledger.txt` (add `edit` ONLY for schematic node edits; numeric `W:/edit_request` auto-runs `v2_data_update.svg`, never clone tables; `"not to scale"` in `caption` if `scale=none`) or `/app/work/patch.txt` (all `W:/required_edits`) with `@` citations.
-4. **Build/patch & fix ALL failures**: run `python3 /skills/weekly-skill/fig.py build` (or `patch`). While any `FAIL`/`UNMET`/`PARSE_ERRORS`/`LEDGER_ERRORS`/`CP1`/`RL6`/`CP5`/`DT4`/`DT5`/`LY6`/`EX3` remains (`Elapsed < 660 s`), fix & re-run until `fail=0`.
-5. **Audit, inspect & deliver**: run `python3 /skills/weekly-skill/fig.py check`; confirm `READY_TO_FINISH` (`complete`, `fail=0`) or `READY_PARTIAL` (`gap missing` only — never claim complete). Inspect `/app/output/figure.png` (and `before_after.png`) if an image inspection tool exists and fix defects. Once verified, deliver immediately — no ad-hoc scripts.
+## Composable Authoring Essentials (`docs/API_CARD.md`)
+- **Units**: `Canvas(width_mm, height_mm)` is in **mm**; all drawing coords (`x, y, w, h`) are in **pt** (`1 mm = 2.83465 pt`; read `cv.w`, `cv.h`; e.g. `57 mm = 161.6 pt`, `89 mm = 252.3 pt`, `180 mm = 510.2 pt`).
+```python
+import sys; sys.path.insert(0, "/skills/weekly-skill")
+from figkit.svgkit import Canvas
+from figkit.plotkit import load_plot_table, plot_bar, plot_lines, plot_box_swarm, save_chart_svg
+cv = Canvas(180, 115, title="Title", kind="mechanism", journal="nature", caption="...", caption_sources="A:p1.s1")
+cv.compartment("nuc", "Nucleus", 18, 28, 220, 140, style="nucleus", sources="A:p1.s1")
+cv.node("A", "Kinase A", 36, 62, 86, 32, kind="kinase", shape="pill", ptm="P", parent="nuc", sources="A:p1.s1")
+cv.node("B", "Factor B", 142, 62, 86, 32, kind="tf", parent="nuc", sources="A:p1.s1")
+cv.arrow("A", "B", op="->", label="activates", basis="direct", cond="stress", sources="A:p1.s1")
+tbl, ovs = load_plot_table("data.xlsx", sheet="S1", cols="A:C", key_col="Sample")
+mf = plot_bar(tbl, "Sample", "Metric", "/app/work/panel_b.svg", err_col="Metric_sd", overrides_applied=ovs, work_dir="/app/work")
+cv.embed_svg("/app/work/panel_b.svg", 260, 26, 235, 165, panel_id="b", data_meta=mf); cv.legend(18, 200); cv.save("/app/output/figure.svg")
+```
+- **Relation rules**: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual. Loss perturbation raising target => `-|`, lowering => `->` (`basis="perturbation"`). Speculative => `basis="hedged"` (dashed). Containment => nest with `parent=`, never an edge.
+- **Data edits & comparisons**: never clone tables; `verify --script` re-runs with `FIG_DATA_OVERRIDE` -> `versions/v2_data_update.svg` + `before_after.png` + `difference.png` (for any two SVGs, run `fig.py compare v1.svg v2.svg`). Use `cv.add_calc(...)` for derived deltas and `cv.add_gap("missing"|"conflict", ...)` for honest partial status.
 
-## Ledger Syntax Card (One Claim Per Line, Citations After `@`)
-- `figure  kind=mechanism|workflow|structure|concept size=single|double [journal=<preset>] [width_mm=180] [panels="a/(b|c)"] font=Arial title="..." scale=none|proportional`
-- `group   <id> "Label" [in=<pgid>] [style=bilayer|nucleus|slab] at=1-2,1-3 @<unit_id>`
-- `node    <id> "Label" type=protein|kinase|drug|ligand|gene|entity|catalyst|material|process|layer|output [shape=pill|ellipse|diamond|hexagon] [ptm="P"] [in=<gid>] [at=1,2] [qty=N unit="u"] [aka="a"] @<unit_id>`
-- `edge    <src> <op> <dst> verb="<word>" [basis=direct|perturbation|hedged|figure|workorder] [cond="..."] [show=cond] [why="..."] [ok=sign|direction|negation|hedge|perturbation] @<unit_id>`
-- Ops: `->` activates | `-|` inhibits | `--` binds | `=>` converts/next | `..>` hedged | `<->` mutual
-- `data    <id> file="rel.csv|.xlsx" [sheet="S1"] [cols="A:C"] [block="Panel B"] key=<col> value=<col> [err=<err_col>] unit="<u>" [map=fill] legend="..."`
-- `panel   b chart=bar|hbar|line|scatter|box|stacked_bar data=<id> x=<col> y="<c1[,c2]>" [err=<e>] [scale=log] [fit=ols] [color_by=<c>] [hline="v:lbl"] [vline="v:lbl"] [sig="A:B:***"] [xlabel=".."] [ylabel=".."] unit="<u>" @B:r1-rN`
-- `calc    <id> op=diff|ratio|fold|pct_change|pct_decrease|pp a=<B:r1.col|num> b=<B:r2.col|num> value=<num> @<s1>,<s2>`
-- `caption "Text ... Schematic, not to scale." @<unit_id>`
-- `edit    rename|recolor|retype|relabel <id> "new_value" @W:/edit_request`
-- `gap     missing|conflict about=<id> note="reason" @<id1>,<id2>`
-- **Modeling**: concise labels; model excess inhibiting Y as a condition node (not `-|` on X); `>10:1` stacks use `scale=none` + `"not to scale"`.
-
-## Provided SVG Patch Syntax Card (`/app/work/patch.txt`)
-- `protect <id1> <id2> ...`
-- `set <id> old="<exact_old>" new="<new_text>"` | `add <id> tag=text` | `add-box <id> text=".." x=10 y=20 [w=90 h=34 shape=pill]` | `add-arrow <id> from=<a> to=<b> op=->|-|` | `remove <id>` `@<src>,W:/required_edits`
-- `style <id> fill=#HEX [stroke=#HEX]` | `style-rule .cls fill=#HEX` | `attr <id> k=v` | `move <id> dx=10 dy=0 [reattach=true]` | `swap-marker <id> [from=#a to=#b sync-color=true]` | `rebar <id> ticks="0:0,1:1" value=V` `@<src>,W:/required_edits` (non-text IDs in `svg_inventory.json`)
-
-## Relation Reading Protocol (5 Bases)
-- `direct`: solid edge when cited sentence states relation directly.
-- `perturbation`: solid; **loss** (KO/KD/del/inhibitor) raising target => `-|`, lowering => `->`; **gain** keeps sign. Set `verb=` to observed change and `why="..."` naming **perturbed entity and measured outcome**.
-- `hedged`: dashed stroke in `uncertainty`. Keep known polarity (`-|`, `->`, `=>` with `basis=hedged`; legend matches dashes); `..>` if unspecified.
-- `figure` / `workorder`: solid edge grounded in caption/label or work order (`W:/...`).
-- **Containment**: NEVER draw "located in / part of / subunit of" as an edge; use `in=<group_id>`.
-
-## Hard Rules & Exceptions
-- Names, numbers, units & paired conditions MUST co-occur in one source sentence/row (`PR1`-`PR5`) or `calc` (`DT6`). Never swap conditions, mix error cols, invent data/citations, or deliver a plan alone.
-- `gap missing` -> `exceptions.missing_material` (`partial`); `gap conflict` -> `exceptions.undecidable`.
-- Fallback (`FN1=warn`): Chromium -> CLI -> CairoSVG/rsvg -> PyMuPDF -> matplotlib -> stdlib -> SVG-only.
-- Budget: `<420 s`: fix warnings if needed; `420-660 s`: fix `FAIL` only; `>=660 s`: run `fig.py check` now.
-
-## On-Demand Docs (Troubleshooting Only)
-- `docs/{USAGE,METHOD,GRAMMAR,EXPORT,EXCEPTIONS,EVIDENCE,MAINTENANCE,LESSONS}.md` | `templates/chart.ledger.txt`
+## Guardrails & Reference Docs
+- Never invent citations, numbers, or data; never skip `fig.py verify` / `fig.py check`; never read `figkit/*.py`.
+- Quick reference (1 read, <4 KB): `docs/API_CARD.md` | Full docs: `docs/{USAGE,METHOD,GRAMMAR,EXPORT,EXCEPTIONS,EVIDENCE,MAINTENANCE,LESSONS}.md` | Starters: `templates/{draw_schematic.py,draw_chart.py,svg.patch.txt}`

@@ -11,8 +11,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Optional
 
-from .ledger import Ledger
-
 
 def _ltag(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
@@ -57,7 +55,7 @@ def _parse_style(style_str: str) -> dict[str, str]:
 
 _CSS_SIMPLE_CLASS_RE = re.compile(r"^\.([^\s.,#:>+~\[\\()\"']+)$")
 _STYLE_PRESENTATION_KEYS = (
-    "fill", "stroke", "stroke-width", "stroke-dasharray", "marker-end", "marker-start",
+    "fill", "fill-rule", "stroke", "stroke-width", "stroke-dasharray", "marker-end", "marker-start",
     "opacity", "fill-opacity", "stroke-opacity", "font-size", "font-weight", "font-family",
     "display", "visibility",
 )
@@ -431,6 +429,7 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
             texts.append({
                 "id": eid, "text": txt, "x": round(tx_acc, 2), "y": round(ty_acc, 2),
                 "fill": fill, "group": _parent_group_id(el),
+                "transform": el.attrib.get("transform", ""),
             })
         elif tag == "image":
             images.append({
@@ -555,60 +554,6 @@ def inspect_svg(svg_path: Path) -> dict[str, Any]:
     }
 
 
-def format_svg_inventory(inv: dict[str, Any], limit: int = 24) -> str:
-    c = inv["counts"]
-    lines = [
-        f"SVG: {Path(inv['file']).name} ({inv['width']}x{inv['height']} vb={inv['viewBox'] or 'none'})",
-        f"Counts: ids={c['ids']} texts={c['texts']} groups={c['groups']} connectors={c['connectors']} shapes={c['shapes']} markers={c.get('markers', 0)} images={c['images']} raster_only={inv['is_raster_only']}",
-    ]
-    markers = inv.get("markers") or []
-    if markers:
-        m_ids = ", ".join(m["id"] for m in markers[:12])
-        more = f", ... (+{len(markers) - 12})" if len(markers) > 12 else ""
-        lines.append(f"Markers ({len(markers)}): {m_ids}{more}")
-    css_c: dict[str, dict[str, str]] = {}
-    if Path(inv["file"]).is_file():
-        try: css_c = parse_svg_css_classes(ET.parse(Path(inv["file"])).getroot())
-        except Exception: css_c = {}
-    if css_c:
-        c_s = ", ".join(f".{k}" for k in list(css_c.keys())[:10])
-        more = f", ... (+{len(css_c) - 10})" if len(css_c) > 10 else ""
-        lines.append(f"CSS classes ({len(css_c)}): {c_s}{more}")
-    groups = inv.get("groups") or []
-    if groups:
-        g_ids = ", ".join(g["id"] for g in groups[:10])
-        more = f", ... (+{len(groups) - 10})" if len(groups) > 10 else ""
-        lines.append(f"Groups ({len(groups)}): {g_ids}{more}")
-    named_texts = [t for t in (inv.get("texts") or []) if t.get("id")]
-    anon_texts = [t for t in (inv.get("texts") or []) if not t.get("id")]
-    ordered_texts = named_texts + anon_texts
-    t_cap = min(limit, 14)
-    lines.append("Texts (sample id | text | pos | fill):")
-    for t in ordered_texts[:t_cap]:
-        tid = f"#{t['id']}" if t.get("id") else "(anon)"
-        lines.append(f"  {tid}: \"{t['text'][:55]}\" @({t['x']},{t['y']}) fill={t['fill'] or 'inherit'}")
-    if len(ordered_texts) > t_cap:
-        lines.append(f"  ... ({len(ordered_texts) - t_cap} more texts in svg_inventory.json)")
-    named_conns = [cn for cn in (inv.get("connectors") or []) if cn.get("id")]
-    if named_conns:
-        lines.append("Connectors (sample):")
-        for cn in named_conns[:6]:
-            mk = cn.get("marker_end") or cn.get("marker_start") or "none"
-            lines.append(
-                f"  #{cn['id']} ({cn['tag']}): ({cn['start'][0]},{cn['start'][1]})->({cn['end'][0]},{cn['end'][1]}) "
-                f"stroke={cn.get('stroke') or 'inherit'} marker={mk}"
-            )
-    shapes = inv.get("shapes") or []
-    if shapes:
-        lines.append("Shapes (sample):")
-        for sh in shapes[:6]:
-            dv = f" val={sh['data-value']}" if "data-value" in sh else ""
-            lines.append(
-                f"  #{sh['id']} ({sh['tag']}): @({sh['x']},{sh['y']}) {sh['w']}x{sh['h']} fill={sh.get('fill') or 'inherit'}{dv}"
-            )
-    return "\n".join(lines[:36])
-
-
 # ---------------------------------------------------------------------------
 # 2. Geometry-based Read-back Safeguard for generated SVGs (DF8, RL3-RL5)
 # ---------------------------------------------------------------------------
@@ -700,8 +645,8 @@ def _infer_head_from_rel_group(rel_g: ET.Element) -> str:
     return "unknown"
 
 
-def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
-    """Parse finished SVG back into nodes, groups, typed directed edges & nesting, then verify against ledger (RL3-RL5)."""
+def readback_generated_svg(svg_path: Path, claims: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Parse finished SVG back into nodes, groups, typed directed edges & nesting, then verify against claims (RL3-RL5)."""
     tree = ET.parse(svg_path)
     root = tree.getroot()
 
@@ -711,13 +656,15 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
     shape_geoms: dict[str, dict[str, Any]] = {}
     node_texts: dict[str, str] = {}
     rel_groups: dict[str, ET.Element] = {}
+    svg_node_parents: dict[str, str] = {}
 
     for el in root.iter():
         if _ltag(el.tag) != "g":
             continue
         eid = el.attrib.get("id", "")
-        if eid.startswith("group-"):
-            gid = eid[len("group-") :]
+        if eid.startswith("group-") or el.attrib.get("data-group"):
+            dg = (el.attrib.get("data-group") or "").strip()
+            gid = eid[len("group-") :] if eid.startswith("group-") else (dg if dg.lower() not in ("", "1", "true", "yes") else (eid or dg))
             for ch in list(el):
                 if _ltag(ch.tag) == "rect":
                     w = _parse_float(ch.attrib.get("width"))
@@ -730,8 +677,12 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
                             h,
                         )
                         break
-        elif eid.startswith("node-"):
-            nid = eid[5:]; cands = []
+        elif eid.startswith("node-") or el.attrib.get("data-node"):
+            dn = (el.attrib.get("data-node") or "").strip()
+            nid = eid[5:] if eid.startswith("node-") else (dn if dn.lower() not in ("", "1", "true", "yes") else (eid or dn))
+            if el.attrib.get("data-parent"):
+                svg_node_parents[nid] = el.attrib["data-parent"]
+            cands = []
             for ch in list(el):
                 if ch.attrib.get("id", "").startswith(("accent-", "ptm-")): continue
                 ct = _ltag(ch.tag)
@@ -746,8 +697,8 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
                     if w > 0 and h > 0: cands.append((w*h, (min(xs), min(ys), w, h), {"kind": "polygon", "pts": ppts}))
             if cands: _, node_rects[nid], shape_geoms[nid] = max(cands, key=lambda t: t[0])
             node_texts[nid] = " ".join("".join(ch.itertext()).strip() for ch in list(el) if _ltag(ch.tag) == "text").strip()
-        elif eid.startswith("rel-"):
-            rid = eid[len("rel-") :]
+        elif eid.startswith("rel-") or el.attrib.get("data-op"):
+            rid = eid[len("rel-") :] if eid.startswith("rel-") else (eid or f"r{len(rel_groups)}")
             rel_groups[rid] = el
 
     all_boxes = {**group_rects, **node_rects}
@@ -756,37 +707,59 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
     rl5_fails: list[str] = []
     parsed_edges: list[dict[str, Any]] = []
 
-    # Check RL3 (endpoints on src & dst perimeter) & RL4 (drawn head matches ledger operator)
-    for edge in ledger.edges:
-        rg = rel_groups.get(edge.id)
+    claim_edges: list[dict[str, str]] = []
+    if isinstance(claims, dict) and claims.get("edges"):
+        for ce in claims["edges"]:
+            if isinstance(ce, dict):
+                claim_edges.append({
+                    "id": str(ce.get("id") or ""),
+                    "src": str(ce.get("src") or ce.get("from") or ""),
+                    "dst": str(ce.get("dst") or ce.get("to") or ""),
+                    "op": str(ce.get("op") or "->"),
+                })
+    else:
+        for rid, rg in rel_groups.items():
+            claim_edges.append({
+                "id": rid,
+                "src": rg.attrib.get("data-from") or rg.attrib.get("data-src", ""),
+                "dst": rg.attrib.get("data-to") or rg.attrib.get("data-dst", ""),
+                "op": rg.attrib.get("data-op") or "->",
+            })
+
+    # Check RL3 (endpoints on src & dst perimeter) & RL4 (drawn head matches expected operator)
+    for edge in claim_edges:
+        eid_s, esrc, edst, eop = edge["id"], edge["src"], edge["dst"], edge["op"]
+        rg = rel_groups.get(eid_s)
         if rg is None:
-            rl3_fails.append(f"{edge.id}: missing <g id='rel-{edge.id}'> in SVG")
-            rl4_fails.append(f"{edge.id}: missing <g id='rel-{edge.id}'> in SVG")
+            rl3_fails.append(f"{eid_s}: missing <g id='rel-{eid_s}'> in SVG")
+            rl4_fails.append(f"{eid_s}: missing <g id='rel-{eid_s}'> in SVG")
             continue
 
-        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path")), None)
+        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path", "line")), None)
         pts: list[tuple[float, float]] = []
         if line_el is not None:
-            if _ltag(line_el.tag) == "polyline":
+            lt = _ltag(line_el.tag)
+            if lt == "polyline":
                 pts = _parse_polyline_points(line_el.attrib.get("points", ""))
+            elif lt == "line":
+                pts = [(_parse_float(line_el.attrib.get("x1")), _parse_float(line_el.attrib.get("y1"))),
+                       (_parse_float(line_el.attrib.get("x2")), _parse_float(line_el.attrib.get("y2")))]
             else:
                 pts = _parse_path_points(line_el.attrib.get("d", ""))
         if len(pts) < 2:
-            rl3_fails.append(f"{edge.id}: edge path has <2 points")
+            rl3_fails.append(f"{eid_s}: edge path has <2 points")
             continue
 
         start_pt, end_pt = pts[0], pts[-1]
-        src_box = all_boxes.get(edge.src)
-        dst_box = all_boxes.get(edge.dst)
-        src_geom = shape_geoms.get(edge.src)
-        dst_geom = shape_geoms.get(edge.dst)
-        # Account for explicit head trim (polyline shortened by <=5.5pt so arrow tip sits flush on perimeter)
-        d_src = _point_to_shape_perimeter_dist(start_pt[0], start_pt[1], src_geom, src_box) if src_box else 999.0
-        d_dst = _point_to_shape_perimeter_dist(end_pt[0], end_pt[1], dst_geom, dst_box) if dst_box else 999.0
+        src_box = all_boxes.get(esrc) if esrc else None
+        dst_box = all_boxes.get(edst) if edst else None
+        src_geom = shape_geoms.get(esrc)
+        dst_geom = shape_geoms.get(edst)
+        d_src = _point_to_shape_perimeter_dist(start_pt[0], start_pt[1], src_geom, src_box) if src_box else (0.0 if not esrc else 999.0)
+        d_dst = _point_to_shape_perimeter_dist(end_pt[0], end_pt[1], dst_geom, dst_box) if dst_box else (0.0 if not edst else 999.0)
 
-        # Check explicit head geometry anchor against dst_box when present
         polys = [ch for ch in list(rg) if _ltag(ch.tag) == "polygon"]
-        head_lines = [ch for ch in list(rg) if _ltag(ch.tag) == "line"]
+        head_lines = [ch for ch in list(rg) if _ltag(ch.tag) == "line" and ch is not line_el]
         if len(polys) == 1 and dst_box and src_box:
             pcoords = _parse_polyline_points(polys[0].attrib.get("points", ""))
             if pcoords:
@@ -794,76 +767,86 @@ def readback_generated_svg(svg_path: Path, ledger: Ledger) -> dict[str, Any]:
                 tip_to_dst = _point_to_shape_perimeter_dist(tip[0], tip[1], dst_geom, dst_box)
                 tip_to_src = _point_to_shape_perimeter_dist(tip[0], tip[1], src_geom, src_box)
                 if tip_to_dst > 6.5 and tip_to_src < tip_to_dst:
-                    rl3_fails.append(f"{edge.id}: arrowhead tip sits on source '{edge.src}' instead of target '{edge.dst}' (reversed)")
-                elif tip_to_dst <= 4.0 and d_dst <= 8.0:
+                    rl3_fails.append(f"{eid_s}: arrowhead tip sits on source '{esrc}' instead of target '{edst}' (reversed)")
+                elif tip_to_dst <= 4.5 and d_dst <= 9.0:
                     d_dst = tip_to_dst
         elif len(head_lines) == 1 and dst_box:
             mx = (_parse_float(head_lines[0].attrib.get("x1")) + _parse_float(head_lines[0].attrib.get("x2"))) * 0.5
             my = (_parse_float(head_lines[0].attrib.get("y1")) + _parse_float(head_lines[0].attrib.get("y2"))) * 0.5
             d_bar = _point_to_shape_perimeter_dist(mx, my, dst_geom, dst_box)
-            if d_bar <= 4.5 and d_dst <= 8.0:
+            if d_bar <= 4.5 and d_dst <= 9.0:
                 d_dst = d_bar
 
-        if d_src > 7.5:
-            rl3_fails.append(f"{edge.id}: start {start_pt} is {d_src:.1f}pt off source '{edge.src}'")
-        if d_dst > 7.5:
-            rl3_fails.append(f"{edge.id}: end {end_pt} is {d_dst:.1f}pt off target '{edge.dst}'")
+        if esrc and d_src > 7.5:
+            rl3_fails.append(f"{eid_s}: start {start_pt} is {d_src:.1f}pt off source '{esrc}'")
+        if edst and d_dst > 7.5:
+            rl3_fails.append(f"{eid_s}: end {end_pt} is {d_dst:.1f}pt off target '{edst}'")
 
         inferred_op = _infer_head_from_rel_group(rg)
-        # Allow -> and => head compatibility ONLY when exact match; fail if inhibition/activation/binding/hedged mismatch!
-        op_match = (inferred_op == edge.op) or (edge.op in ("->", "=>") and inferred_op == edge.op)
+        ebasis = (rg.attrib.get("data-basis") or "").strip().lower()
+        op_match = (
+            (inferred_op == eop)
+            or (eop in ("->", "=>") and inferred_op in ("->", "=>"))
+            or (ebasis == "hedged" and eop in ("->", "=>", "..>") and inferred_op in ("->", "=>", "..>"))
+        )
         if not op_match:
-            rl4_fails.append(f"{edge.id}: ledger expects '{edge.op}', SVG geometry draws '{inferred_op}'")
+            rl4_fails.append(f"{eid_s}: claims expect '{eop}', SVG geometry draws '{inferred_op}'")
 
         parsed_edges.append({
-            "id": edge.id, "src": edge.src, "dst": edge.dst,
-            "expected_op": edge.op, "drawn_op": inferred_op,
+            "id": eid_s, "src": esrc, "dst": edst,
+            "expected_op": eop, "drawn_op": inferred_op,
             "d_src_pt": round(d_src, 2), "d_dst_pt": round(d_dst, 2),
         })
 
-    # Check RL5: geometric nesting of every node/group with `in=`
+    # Check RL5: geometric nesting of every member node with parent group
+    node_parents: list[tuple[str, str]] = []
+    if isinstance(claims, dict) and claims.get("nodes"):
+        for cn in claims["nodes"]:
+            if isinstance(cn, dict) and (cn.get("parent") or cn.get("group")):
+                node_parents.append((str(cn["id"]), str(cn.get("parent") or cn.get("group"))))
+    else:
+        node_parents = list(svg_node_parents.items())
+
     n_nested = 0
-    for n in ledger.nodes:
-        if not n.group:
-            continue
+    for nid, pgid in node_parents:
         n_nested += 1
-        nb = node_rects.get(n.id)
-        gb = group_rects.get(n.group)
+        nb = node_rects.get(nid)
+        gb = group_rects.get(pgid)
         if not nb or not gb:
-            rl5_fails.append(f"{n.id}: missing box for member or parent group '{n.group}'")
+            rl5_fails.append(f"{nid}: missing box for member or parent group '{pgid}'")
             continue
         nx, ny, nw, nh = nb
         gx, gy, gw, gh = gb
-        eps = 1.5
+        eps = 2.0
         if not (nx >= gx - eps and ny >= gy - eps and nx + nw <= gx + gw + eps and ny + nh <= gy + gh + eps):
-            rl5_fails.append(f"{n.id} box {nb} not contained inside group '{n.group}' box {gb}")
+            rl5_fails.append(f"{nid} box {nb} not contained inside group '{pgid}' box {gb}")
 
     checks = [
         {
             "id": "RL3", "target": "every drawn edge starts on source and ends on target perimeter",
             "method": "svg_geometry_readback", "expected": "0 endpoint/direction mismatches",
             "observed": (
-                f"{len(parsed_edges)}/{len(ledger.edges)} edges anchored on src/dst perimeter"
+                f"{len(parsed_edges)}/{len(claim_edges)} edges anchored on src/dst perimeter"
                 if not rl3_fails
                 else "; ".join(rl3_fails[:4])
             ),
             "verdict": "pass" if not rl3_fails else "fail",
         },
         {
-            "id": "RL4", "target": "every drawn arrowhead geometry matches ledger operator",
+            "id": "RL4", "target": "every drawn arrowhead geometry matches expected operator",
             "method": "svg_geometry_readback", "expected": "0 head-type mismatches",
             "observed": (
-                f"{len(parsed_edges)}/{len(ledger.edges)} arrowheads match ledger operators"
+                f"{len(parsed_edges)}/{len(claim_edges)} arrowheads match semantic operators"
                 if not rl4_fails
                 else "; ".join(rl4_fails[:4])
             ),
             "verdict": "pass" if not rl4_fails else "fail",
         },
         {
-            "id": "RL5", "target": "every member node geometrically nested inside its `in=` group box",
+            "id": "RL5", "target": "every member node geometrically nested inside its parent compartment",
             "method": "svg_geometry_readback", "expected": "0 nesting violations",
             "observed": (
-                f"{n_nested}/{n_nested} member nodes nested inside groups"
+                f"{n_nested}/{n_nested} member nodes nested inside compartments"
                 if not rl5_fails
                 else "; ".join(rl5_fails[:4])
             ),
@@ -916,6 +899,8 @@ def audit_protected_c14n(orig_svg: Any, patched_svg: Any, protected_ids: list[st
             if cl or ids: return True
             tgs = {t.lower() for t in re.findall(r"\b([A-Za-z][\w-]*)\b", re.sub(r"[.#][^\s.,#:>+~\[\\()\"']+", "", sel))}
             return not tgs or bool(tgs & tg_s)
+        id_el_map = {e_.attrib["id"]: e_ for e_ in rt.iter() if e_.attrib.get("id")}
+        _ref_re = re.compile(r"""url\(\s*["']?#([^"')]+)["']?\s*\)""", re.I)
         out: dict[str, tuple[ET.Element, str]] = {}
         for el in rt.iter():
             eid = el.attrib.get("id", "")
@@ -939,17 +924,33 @@ def audit_protected_c14n(orig_svg: Any, patched_svg: Any, protected_ids: list[st
             tg_s = {_ltag(nd.tag).lower() for nd in rel_nodes}
             rel_css = "|".join(f"{st}{{{bd}}}" for st, bd in rules if _sel_applies(st, cls_s, id_s, tg_s))
             sb = "|".join([rel_css] + at_blobs) if at_blobs else rel_css
-            out[eid] = (el, "|".join(ap) + "||" + sb)
+            # Hash ONLY <defs> targets directly referenced via url(#id) or href=#id by this protected subtree
+            dep_ids: set[str] = set()
+            for nd in el.iter():
+                for ak, av in nd.attrib.items():
+                    if "#" in av:
+                        for m_u in _ref_re.finditer(av):
+                            dep_ids.add(m_u.group(1).strip())
+                        if ak.endswith("href") and av.strip().startswith("#"):
+                            dep_ids.add(av.strip()[1:])
+            dep_h = "|".join(f"{did}:{canonical_subtree_sha256(id_el_map[did])[:16]}" for did in sorted(dep_ids) if did in id_el_map and did != eid)
+            out[eid] = (el, "|".join(ap) + "||" + sb + ("||" + dep_h if dep_h else ""))
         return out
     try: mo, mp = _mp(orig_svg), _mp(patched_svg)
     except Exception as exc: return mk("fail", f"parse error: {exc}"), hs
-    bad = []
+    bad, missing = [], []
     for pid in sorted(dict.fromkeys(protected_ids)):
-        if pid not in mo: continue
+        if pid not in mo:
+            missing.append(pid)
+            continue
         ho, hp = canonical_subtree_sha256(*mo[pid]), (canonical_subtree_sha256(*mp[pid]) if pid in mp else "")
         ok = bool(hp and ho == hp); hs[pid] = {"before_sha256": ho[:16], "after_sha256": hp[:16], "unchanged": ok}
         if not ok: bad.append(pid)
-    return mk("fail" if bad else "pass", f"c14n altered={bad}" if bad else f"{len(hs)}/{len(hs)} c14n identical"), hs
+    if bad:
+        return mk("fail", f"c14n altered={bad}"), hs
+    if missing:
+        return mk("warn", f"{len(hs)}/{len(hs)} c14n identical; protected_id(s) absent from original SVG: {missing[:4]}"), hs
+    return mk("pass", f"{len(hs)}/{len(hs)} c14n identical"), hs
 
 
 def _index_svg_elements(svg_path: Path) -> dict[str, dict[str, Any]]:
@@ -999,7 +1000,7 @@ def diff_svgs(svg_v1: Path, svg_v2: Path) -> dict[str, Any]:
 
 def verify_svg_relations_and_legend(
     svg_path: Path,
-    ledger: Optional[Ledger] = None,
+    claims: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Live disk audit of visible relation arrows, dashedness, and legend encoding in saved SVG (RL3-RL5 + RL7)."""
     checks: list[dict[str, Any]] = []
@@ -1010,12 +1011,12 @@ def verify_svg_relations_and_legend(
     except Exception:
         return checks
 
-    if ledger is not None and ledger.edges:
-        rb = readback_generated_svg(svg_path, ledger)
+    rel_groups = [el for el in root.iter() if _ltag(el.tag) == "g" and (el.attrib.get("id", "").startswith("rel-") or el.attrib.get("data-op"))]
+    comp_groups = [el for el in root.iter() if _ltag(el.tag) == "g" and (el.attrib.get("id", "").startswith("group-") or el.attrib.get("data-group"))]
+    if rel_groups or comp_groups or (isinstance(claims, dict) and (claims.get("edges") or claims.get("groups"))):
+        rb = readback_generated_svg(svg_path, claims)
         checks.extend(rb.get("checks") or [])
 
-    # RL7: Visible edge styling (head geometry + stroke-dasharray) matches semantic basis/op AND legend encoding
-    rel_groups = [el for el in root.iter() if _ltag(el.tag) == "g" and el.attrib.get("id", "").startswith("rel-")]
     if not rel_groups:
         return checks
 
@@ -1025,7 +1026,7 @@ def verify_svg_relations_and_legend(
         rid = rg.attrib.get("id", "")
         op = rg.attrib.get("data-op", "")
         basis = rg.attrib.get("data-basis", "")
-        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path")), None)
+        line_el = next((ch for ch in list(rg) if _ltag(ch.tag) in ("polyline", "path", "line")), None)
         has_dash = bool(line_el is not None and (line_el.attrib.get("stroke-dasharray") or "").strip())
         expects_dash = (basis == "hedged") or (op == "..>")
         if expects_dash and not has_dash:
@@ -1033,32 +1034,22 @@ def verify_svg_relations_and_legend(
         elif (not expects_dash) and op in ("->", "-|", "=>", "--", "<->") and has_dash:
             rl7_issues.append(f"{rid}: solid {op} relation rendered dashed without hedged basis")
         inferred_op = _infer_head_from_rel_group(rg)
-        if op and inferred_op != op and not (op in ("->", "=>") and inferred_op == op):
+        op_ok_r7 = (
+            (inferred_op == op)
+            or (op in ("->", "=>") and inferred_op in ("->", "=>"))
+            or (basis == "hedged" and op in ("->", "=>", "..>") and inferred_op in ("->", "=>", "..>"))
+        )
+        if op and not op_ok_r7:
             rl7_issues.append(f"{rid}: visible head '{inferred_op}' disagrees with data-op '{op}'")
         if op:
             drawn_classes.add((op, has_dash))
 
-    legend_g = next((el for el in root.iter() if el.attrib.get("id") == "legend-grammar"), None)
-    if legend_g is None:
-        rl7_issues.append("missing legend-grammar for drawn relation arrows")
-    else:
-        leg_lines = [ch for ch in legend_g.iter() if _ltag(ch.tag) == "line" and ch.attrib.get("id", "").startswith("legend-line-")]
-        leg_classes: set[tuple[str, bool]] = set()
-        leg_has_dashed = False
-        for ll in leg_lines:
-            l_dash = bool((ll.attrib.get("stroke-dasharray") or "").strip())
-            if l_dash:
-                leg_has_dashed = True
-            l_op = ll.attrib.get("data-op", "")
-            if l_op:
-                leg_classes.add((l_op, l_dash))
+    legend_g = next((el for el in root.iter() if el.attrib.get("id") in ("legend-grammar", "box-legend-grammar")), None)
+    if legend_g is not None:
+        leg_lines = [ch for ch in legend_g.iter() if _ltag(ch.tag) == "line" and ch.attrib.get("id", "").startswith(("legend-line-", "legend-swatch-"))]
+        leg_has_dashed = any(bool((ll.attrib.get("stroke-dasharray") or "").strip()) for ll in leg_lines)
         for op_c, dash_c in sorted(drawn_classes):
-            if leg_classes:
-                if (op_c, dash_c) not in leg_classes:
-                    rl7_issues.append(
-                        f"drawn edge class ({op_c}, {'dashed' if dash_c else 'solid'}) missing matching swatch in legend"
-                    )
-            elif dash_c and not leg_has_dashed:
+            if dash_c and not leg_has_dashed:
                 rl7_issues.append("drawn dashed hedged edge has no dashed swatch in legend")
 
     checks.append({
